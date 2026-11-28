@@ -114,7 +114,6 @@ useEffect(() => {
 jitsiLocalParticipantIdRef.current = null;
   }
 }, [viewMode, showJitsi]);
-// Automatically switch Jitsi between speaker and gallery layouts.
 useEffect(() => {
   const api = jitsiApiRef.current;
 
@@ -275,17 +274,20 @@ const handleScreenSharingChanged = (event: any) => {
     api.addListener(event, callback);
   });
 
-  jitsiCleanupRef.current = () => {
-    listeners.forEach(([event, callback]) => {
-      api.removeListener(event, callback);
-    });
+jitsiCleanupRef.current = () => {
+  listeners.forEach(([event, callback]) => {
+    api.removeListener(event, callback);
+  });
 
-    if (jitsiApiRef.current === api) {
-      jitsiApiRef.current = null;
-      jitsiLocalParticipantIdRef.current = null;
-    
-    }
-  };
+  if (jitsiApiRef.current === api) {
+    jitsiApiRef.current = null;
+    jitsiLocalParticipantIdRef.current = null;
+
+    setJitsiParticipants([]);
+    setIsJitsiModerator(false);
+    setIsScreenSharing(false);
+  }
+};
 
   void refreshParticipants();
 
@@ -301,7 +303,6 @@ const handleScreenSharingChanged = (event: any) => {
     })
     .catch(console.error);
 };
-
 
   const sampleSlides = [
     {
@@ -856,7 +857,7 @@ useEffect(() => {
     jitsiLocalParticipantIdRef.current = null;
   };
 }, []);
-// Stop recording resources when the classroom component unmounts.
+// Stop recording resources safely when the component unmounts.
 useEffect(() => {
   return () => {
     if (recordingTimerRef.current !== null) {
@@ -864,19 +865,18 @@ useEffect(() => {
       recordingTimerRef.current = null;
     }
 
-    if (
-      mediaRecorderRef.current &&
-      mediaRecorderRef.current.state !== "inactive"
-    ) {
-      mediaRecorderRef.current.onstop = null;
-      mediaRecorderRef.current.stop();
+    const recorder = mediaRecorderRef.current;
+
+    if (recorder && recorder.state !== "inactive") {
+      // Keep the onstop handler so it can finalize the recording.
+      recorder.stop();
+    } else {
+      recordingStreamRef.current?.getTracks().forEach((track) => {
+        track.stop();
+      });
+
+      recordingStreamRef.current = null;
     }
-
-    recordingStreamRef.current?.getTracks().forEach((track) => {
-      track.stop();
-    });
-
-    recordingStreamRef.current = null;
   };
 }, []);
 
@@ -1297,12 +1297,23 @@ if (!isInstructor && admissionStatus !== "ADMITTED") {
                 <span>Open in Zoom</span>
                 <ExternalLink className="w-3.5 h-3.5" />
               </a>
-              <button
-                onClick={onClose}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-              >
-                <X className="w-4 h-4" />
-              </button>
+<button
+  type="button"
+  onClick={() => {
+    if (isRecording) {
+      setRecordingError(
+        "Please stop the recording before closing the classroom."
+      );
+      return;
+    }
+
+    onClose();
+  }}
+  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+  title={isRecording ? "Stop recording before closing" : "Close classroom"}
+>
+  <X className="w-4 h-4" />
+</button>
             </div>
           </div>
 
@@ -1453,15 +1464,19 @@ if (!isInstructor && admissionStatus !== "ADMITTED") {
     <div className="flex items-center space-x-2">
       <button
         type="button"
-        onClick={() => {
-jitsiCleanupRef.current?.();
-jitsiCleanupRef.current = null;
-jitsiApiRef.current = null;
-jitsiLocalParticipantIdRef.current = null;
-setJitsiParticipants([]);
-setIsJitsiModerator(false);
-setJitsiOpenCount((c) => c + 1);
-        }}
+onClick={() => {
+  jitsiCleanupRef.current?.();
+  jitsiCleanupRef.current = null;
+
+  jitsiApiRef.current = null;
+  jitsiLocalParticipantIdRef.current = null;
+
+  setJitsiParticipants([]);
+  setIsJitsiModerator(false);
+  setIsScreenSharing(false);
+
+  setJitsiOpenCount((count) => count + 1);
+}}
         className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
       >
         Reload Video
@@ -1469,12 +1484,19 @@ setJitsiOpenCount((c) => c + 1);
 
       <button
         type="button"
-        onClick={() => {
-          jitsiCleanupRef.current?.();
-          jitsiCleanupRef.current = null;
-          setJitsiParticipants([]);
-          setShowJitsi(false);
-        }}
+onClick={() => {
+  jitsiCleanupRef.current?.();
+  jitsiCleanupRef.current = null;
+
+  jitsiApiRef.current = null;
+  jitsiLocalParticipantIdRef.current = null;
+
+  setJitsiParticipants([]);
+  setIsJitsiModerator(false);
+  setIsScreenSharing(false);
+
+  setShowJitsi(false);
+}}
         className="px-2 py-0.5 rounded bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40"
       >
         Slides / PDF
@@ -1958,14 +1980,20 @@ onReadyToClose={() => {
 {!isInstructor && pdfUrl && (
   <button
     type="button"
-    onClick={() => {
-      jitsiCleanupRef.current?.();
-      jitsiCleanupRef.current = null;
-      jitsiApiRef.current = null;
-      setJitsiParticipants([]);
-      setShowJitsi(false);
-      setViewMode("speaker");
-    }}
+onClick={() => {
+  jitsiCleanupRef.current?.();
+  jitsiCleanupRef.current = null;
+
+  jitsiApiRef.current = null;
+  jitsiLocalParticipantIdRef.current = null;
+
+  setJitsiParticipants([]);
+  setIsJitsiModerator(false);
+  setIsScreenSharing(false);
+
+  setShowJitsi(false);
+  setViewMode("speaker");
+}}
     className="px-3 py-2 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 text-xs font-medium flex flex-col items-center min-w-[54px]"
   >
     <FileText className="w-4 h-4 mb-0.5" />
@@ -1984,13 +2012,20 @@ onReadyToClose={() => {
 
     <button
       type="button"
-      onClick={() => {
-        jitsiCleanupRef.current?.();
-        jitsiCleanupRef.current = null;
-        setJitsiParticipants([]);
-        setShowJitsi(false);
-        pdfInputRef.current?.click();
-      }}
+onClick={() => {
+  jitsiCleanupRef.current?.();
+  jitsiCleanupRef.current = null;
+
+  jitsiApiRef.current = null;
+  jitsiLocalParticipantIdRef.current = null;
+
+  setJitsiParticipants([]);
+  setIsJitsiModerator(false);
+  setIsScreenSharing(false);
+
+  setShowJitsi(false);
+  pdfInputRef.current?.click();
+}}
       className="px-3 py-2 rounded-xl bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium flex flex-col items-center min-w-[54px]"
     >
       <FileText className="w-4 h-4 mb-0.5" />
@@ -2001,13 +2036,24 @@ onReadyToClose={() => {
 
               <button
                 type="button"
-                onClick={() => {
-                  setShowJitsi((prev) => {
-                    const next = !prev;
-                    if (next) setJitsiOpenCount((c) => c + 1);
-                    return next;
-                  });
-                }}
+onClick={() => {
+  if (showJitsi) {
+    jitsiCleanupRef.current?.();
+    jitsiCleanupRef.current = null;
+
+    jitsiApiRef.current = null;
+    jitsiLocalParticipantIdRef.current = null;
+
+    setJitsiParticipants([]);
+    setIsJitsiModerator(false);
+    setIsScreenSharing(false);
+
+    setShowJitsi(false);
+  } else {
+    setJitsiOpenCount((count) => count + 1);
+    setShowJitsi(true);
+  }
+}}
                 className={`px-3 py-2 rounded-xl border text-xs font-medium flex flex-col items-center min-w-[54px] ${
                   showJitsi
                     ? "bg-emerald-950/60 border-emerald-500/40 text-emerald-300"
