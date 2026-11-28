@@ -474,9 +474,12 @@ class CampusMediaPostSerializer(serializers.ModelSerializer):
         return obj.video_url
 
 
-
 # ---------- ZOOM CLASS SESSION ----------
 class ZoomClassSessionSerializer(serializers.ModelSerializer):
+    instructor_name = serializers.CharField(read_only=True)
+    course_code = serializers.CharField(read_only=True)
+    course_title = serializers.CharField(read_only=True)
+
     class Meta:
         model = ZoomClassSession
         fields = '__all__'
@@ -484,20 +487,32 @@ class ZoomClassSessionSerializer(serializers.ModelSerializer):
             'id',
             'created_at',
             'updated_at',
-            'presentation_pdf_url',
-            'presentation_pdf_name',
-            'presentation_pdf_public_id',
-            'recording_url',
-            'recording_duration',
         ]
-        extra_kwargs = {
-            'course': {'required': False, 'allow_null': True},
-            'passcode': {'required': False, 'allow_blank': True, 'allow_null': True},
-            'topic': {'required': False, 'allow_blank': True, 'allow_null': True},
-            'lecture_notes': {'required': False, 'allow_blank': True, 'allow_null': True},
-            'host_url': {'required': False, 'allow_blank': True, 'allow_null': True},
-        }
+# ---------- ZOOM CLASS ADMISSION ----------
+class ZoomClassAdmissionSerializer(serializers.ModelSerializer):
+    student_name = serializers.CharField(
+        source='student.full_name',
+        read_only=True
+    )
+    student_username = serializers.CharField(
+        source='student.username',
+        read_only=True
+    )
 
+    class Meta:
+        model = ZoomClassAdmission
+        fields = [
+            'id',
+            'session',
+            'student',
+            'student_name',
+            'student_username',
+            'status',
+            'requested_at',
+            'decided_at',
+            'decided_by',
+        ]
+        read_only_fields = fields
 
 # ---------- EXAM MONITORING EVENT ----------
 class ExamMonitoringEventSerializer(serializers.ModelSerializer):

@@ -1488,6 +1488,273 @@ class ZoomClassSessionViewSet(BaseViewSet):
 
         return Response(self.get_serializer(session).data)
 
+    # ---------- WAITING ROOM / STUDENT ADMISSION ----------
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='request-join',
+    )
+    def request_join(self, request, pk=None):
+        if request.user.role != 'STUDENT':
+            return Response(
+                {'error': 'Only students can request classroom admission.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        session = self.get_object()
+
+        if session.status not in ('UPCOMING', 'LIVE'):
+            return Response(
+                {'error': 'This classroom is not accepting admission requests.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not session.course_id:
+            return Response(
+                {'error': 'This classroom is not linked to a course.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Follow the project's existing Grade-based enrollment convention.
+        if not Grade.objects.filter(
+            student=request.user,
+            course_id=session.course_id,
+        ).exists():
+            return Response(
+                {'error': 'You are not registered for this course.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        with transaction.atomic():
+            # Serialize admission requests for this session.
+            locked_session = (
+                ZoomClassSession.objects
+                .select_for_update()
+                .get(pk=session.pk)
+            )
+
+            if locked_session.status not in ('UPCOMING', 'LIVE'):
+                return Response(
+                    {'error': 'This classroom is no longer accepting requests.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            admission, created = ZoomClassAdmission.objects.get_or_create(
+                session=locked_session,
+                student=request.user,
+                defaults={'status': 'WAITING'},
+            )
+
+            # Allow a previously rejected student to request again.
+            if admission.status == 'REJECTED':
+                admission.status = 'WAITING'
+                admission.decided_at = None
+                admission.decided_by = None
+                admission.save(update_fields=[
+                    'status',
+                    'decided_at',
+                    'decided_by',
+                ])
+
+        return Response(
+            {
+                'message': (
+                    'Admission request submitted.'
+                    if created or admission.status == 'WAITING'
+                    else 'Your admission status is already available.'
+                ),
+                'admission': ZoomClassAdmissionSerializer(admission).data,
+            },
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+    @action(
+        detail=True,
+        methods=['get'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='my-admission',
+    )
+    def my_admission(self, request, pk=None):
+        if request.user.role != 'STUDENT':
+            return Response(
+                {'error': 'Only students can check their admission status.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        session = self.get_object()
+
+        admission = ZoomClassAdmission.objects.filter(
+            session=session,
+            student=request.user,
+        ).first()
+
+        if admission is None:
+            return Response(
+                {'status': 'NOT_REQUESTED'},
+                status=status.HTTP_200_OK,
+            )
+
+        return Response(
+            ZoomClassAdmissionSerializer(admission).data,
+            status=status.HTTP_200_OK,
+        )
+
+    @action(
+        detail=True,
+        methods=['get'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='waiting-room',
+    )
+    def waiting_room(self, request, pk=None):
+        session = self.get_object()
+
+        if not self._can_manage_presentation(request.user, session):
+            return Response(
+                {'error': 'You are not allowed to manage this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        admissions = (
+            ZoomClassAdmission.objects
+            .filter(session=session, status='WAITING')
+            .select_related('student', 'session')
+            .order_by('requested_at')
+        )
+
+        return Response(
+            ZoomClassAdmissionSerializer(admissions, many=True).data
+        )
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='admit',
+    )
+    def admit_student(self, request, pk=None):
+        session = self.get_object()
+
+        if not self._can_manage_presentation(request.user, session):
+            return Response(
+                {'error': 'You are not allowed to manage this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if session.status not in ('UPCOMING', 'LIVE'):
+            return Response(
+                {'error': 'Admission decisions are not allowed for this classroom.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        admission_id = request.data.get('admission_id')
+
+        if not admission_id:
+            return Response(
+                {'error': 'admission_id is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            admission = (
+                ZoomClassAdmission.objects
+                .select_for_update()
+                .filter(
+                    pk=admission_id,
+                    session=session,
+                )
+                .first()
+            )
+
+            if admission is None:
+                return Response(
+                    {'error': 'Admission request not found.'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            if admission.status != 'WAITING':
+                return Response(
+                    {'error': 'This admission request has already been decided.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            admission.status = 'ADMITTED'
+            admission.decided_at = timezone.now()
+            admission.decided_by = request.user
+            admission.save(update_fields=[
+                'status',
+                'decided_at',
+                'decided_by',
+            ])
+
+        return Response({
+            'message': 'Student admitted successfully.',
+            'admission': ZoomClassAdmissionSerializer(admission).data,
+        })
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='reject',
+    )
+    def reject_student(self, request, pk=None):
+        session = self.get_object()
+
+        if not self._can_manage_presentation(request.user, session):
+            return Response(
+                {'error': 'You are not allowed to manage this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if session.status not in ('UPCOMING', 'LIVE'):
+            return Response(
+                {'error': 'Admission decisions are not allowed for this classroom.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        admission_id = request.data.get('admission_id')
+
+        if not admission_id:
+            return Response(
+                {'error': 'admission_id is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            admission = (
+                ZoomClassAdmission.objects
+                .select_for_update()
+                .filter(
+                    pk=admission_id,
+                    session=session,
+                )
+                .first()
+            )
+
+            if admission is None:
+                return Response(
+                    {'error': 'Admission request not found.'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            if admission.status != 'WAITING':
+                return Response(
+                    {'error': 'This admission request has already been decided.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            admission.status = 'REJECTED'
+            admission.decided_at = timezone.now()
+            admission.decided_by = request.user
+            admission.save(update_fields=[
+                'status',
+                'decided_at',
+                'decided_by',
+            ])
+
+        return Response({
+            'message': 'Student admission request rejected.',
+            'admission': ZoomClassAdmissionSerializer(admission).data,
+        })
+
 # ---------- AI ----------
 class AIViewSet(viewsets.GenericViewSet):
     permission_classes = [permissions.IsAuthenticated]

@@ -1,6 +1,15 @@
 import { useState, useEffect, useRef, FormEvent } from "react";
 import type { User, ZoomClassSession, ZoomChatMessage, ZoomAttendee } from "../types";
-import { CampusDatabase } from "../services/api";
+import {
+  CampusDatabase,
+  requestZoomSessionJoin,
+  getMyZoomAdmission,
+  getZoomWaitingRoom,
+  admitZoomStudent,
+  rejectZoomStudent,
+} from "../services/api";
+
+import type { ZoomClassAdmission } from "../services/api";
 import {
   Mic, MicOff, Video, VideoOff, MonitorUp, Users, MessageSquare, Hand, X, Copy,
   Check, ExternalLink, ShieldCheck, CircleDot, Send, ChevronLeft, ChevronRight,
@@ -23,7 +32,15 @@ export function ZoomClassroomModal({
 }: ZoomClassroomModalProps) {
   const [session, setSession] = useState<ZoomClassSession>(initialSession);
   const isInstructor = currentUser.role === "INSTRUCTOR" || currentUser.role === "DEPARTMENT_HEAD";
+// Waiting Room state
+const [admissionStatus, setAdmissionStatus] = useState<
+  "NOT_REQUESTED" | "WAITING" | "ADMITTED" | "REJECTED"
+>("NOT_REQUESTED");
 
+const [waitingAdmissions, setWaitingAdmissions] = useState<ZoomClassAdmission[]>([]);
+const [isAdmissionLoading, setIsAdmissionLoading] = useState(false);
+const [admissionError, setAdmissionError] = useState<string | null>(null);
+const [processingAdmissionId, setProcessingAdmissionId] = useState<number | null>(null);
 const [isMuted, setIsMuted] = useState(true);
 const [isVideoOn, setIsVideoOn] = useState(true);
 const [isScreenSharing, setIsScreenSharing] = useState(false);
@@ -325,7 +342,180 @@ const handleScreenSharingChanged = (event: any) => {
     const t = setInterval(() => setElapsedSeconds((p) => p + 1), 1000);
     return () => clearInterval(t);
   }, [isOpen]);
+// ---------- WAITING ROOM WORKFLOW ----------
 
+
+// Reset admission state when the classroom or user changes.
+useEffect(() => {
+  if (!isOpen) return;
+
+  setAdmissionStatus("NOT_REQUESTED");
+  setWaitingAdmissions([]);
+  setAdmissionError(null);
+  setIsAdmissionLoading(false);
+}, [isOpen, initialSession.id, currentUser.id]);
+
+// Student: request admission and check the current admission status.
+useEffect(() => {
+  if (!isOpen || isInstructor) return;
+
+  let cancelled = false;
+
+  const checkAdmission = async () => {
+    try {
+      setIsAdmissionLoading(true);
+      setAdmissionError(null);
+
+      const result = await getMyZoomAdmission(String(initialSession.id));
+
+      if (cancelled) return;
+
+      if (result.status === "NOT_REQUESTED") {
+        const requested = await requestZoomSessionJoin(
+          String(initialSession.id)
+        );
+
+        if (cancelled) return;
+
+        setAdmissionStatus(requested.status || "WAITING");
+      } else {
+        setAdmissionStatus(result.status);
+      }
+    } catch (error: any) {
+      if (!cancelled) {
+        console.error("[WAITING ROOM] Admission check failed:", error);
+        setAdmissionError(
+          error?.response?.data?.detail ||
+          error?.response?.data?.error ||
+          "Could not check classroom admission. Please try again."
+        );
+      }
+    } finally {
+      if (!cancelled) setIsAdmissionLoading(false);
+    }
+  };
+
+  void checkAdmission();
+
+  return () => {
+    cancelled = true;
+  };
+}, [isOpen, isInstructor, initialSession.id, currentUser.id]);
+
+// Student: refresh admission status while waiting.
+useEffect(() => {
+  if (
+    !isOpen ||
+    isInstructor ||
+    admissionStatus !== "WAITING"
+  ) {
+    return;
+  }
+
+  let cancelled = false;
+
+  const intervalId = window.setInterval(async () => {
+    try {
+      const result = await getMyZoomAdmission(String(initialSession.id));
+
+      if (!cancelled && result.status !== "NOT_REQUESTED") {
+        setAdmissionStatus(result.status);
+      }
+    } catch (error) {
+      console.error("[WAITING ROOM] Status refresh failed:", error);
+    }
+  }, 3000);
+
+  return () => {
+    cancelled = true;
+    window.clearInterval(intervalId);
+  };
+}, [isOpen, isInstructor, admissionStatus, initialSession.id]);
+
+// Instructor: refresh the pending admission list.
+useEffect(() => {
+  if (!isOpen || !isInstructor) return;
+
+  let cancelled = false;
+
+const loadWaitingRoom = async () => {
+  try {
+    const admissions = await getZoomWaitingRoom(
+      String(initialSession.id)
+    );
+
+    if (!cancelled) {
+      setWaitingAdmissions(admissions);
+      setAdmissionError(null);
+    }
+  } catch (error: any) {
+    console.error("[WAITING ROOM] Could not load waiting students:", error);
+
+    if (!cancelled) {
+      setAdmissionError(
+        error?.response?.data?.detail ||
+        error?.response?.data?.error ||
+        "Could not load the waiting room. Please check your connection."
+      );
+    }
+  }
+};
+
+  void loadWaitingRoom();
+
+  const intervalId = window.setInterval(() => {
+    void loadWaitingRoom();
+  }, 3000);
+
+  return () => {
+    cancelled = true;
+    window.clearInterval(intervalId);
+  };
+}, [isOpen, isInstructor, initialSession.id]);
+
+const handleAdmitStudent = async (admissionId: number) => {
+  try {
+    setProcessingAdmissionId(admissionId);
+    setAdmissionError(null);
+
+    await admitZoomStudent(String(session.id), admissionId);
+
+    setWaitingAdmissions((previous) =>
+      previous.filter((item) => item.id !== admissionId)
+    );
+  } catch (error: any) {
+    console.error("[WAITING ROOM] Admit failed:", error);
+    setAdmissionError(
+      error?.response?.data?.detail ||
+      error?.response?.data?.error ||
+      "Could not admit this student."
+    );
+  } finally {
+    setProcessingAdmissionId(null);
+  }
+};
+
+const handleRejectStudent = async (admissionId: number) => {
+  try {
+    setProcessingAdmissionId(admissionId);
+    setAdmissionError(null);
+
+    await rejectZoomStudent(String(session.id), admissionId);
+
+    setWaitingAdmissions((previous) =>
+      previous.filter((item) => item.id !== admissionId)
+    );
+  } catch (error: any) {
+    console.error("[WAITING ROOM] Reject failed:", error);
+    setAdmissionError(
+      error?.response?.data?.detail ||
+      error?.response?.data?.error ||
+      "Could not reject this student."
+    );
+  } finally {
+    setProcessingAdmissionId(null);
+  }
+};
   const formatTimer = (totalSec: number) => {
     const hrs = Math.floor(totalSec / 3600);
     const mins = Math.floor((totalSec % 3600) / 60);
@@ -336,9 +526,15 @@ const handleScreenSharingChanged = (event: any) => {
     return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
   };
 
-  useEffect(() => {
-    if (!isOpen) return;
-    setSession(initialSession);
+useEffect(() => {
+  if (
+    !isOpen ||
+    (!isInstructor && admissionStatus !== "ADMITTED")
+  ) {
+    return;
+  }
+
+  setSession(initialSession);
     setPdfUrl(initialSession.presentationPdfUrl ?? null);
 setPdfName(initialSession.presentationPdfName ?? "");
     if (typeof (initialSession as any).jitsiEnabled === "boolean") {
@@ -369,16 +565,27 @@ setPdfName(initialSession.presentationPdfName ?? "");
     } else if (deduped.length !== currentAttendees.length) {
       setSession({ ...initialSession, activeAttendees: deduped });
     }
-  }, [isOpen, initialSession.id, currentUser.id]);
+}, [
+  isOpen,
+  initialSession.id,
+  currentUser.id,
+  isInstructor,
+  admissionStatus,
+]);
 
   useEffect(() => {
     if (activeDrawer === "chat") {
       chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
     }
   }, [session.chatMessages?.length, activeDrawer]);
-// Sync shared classroom PDF from the backend every 5 seconds
+// Sync shared classroom PDF only after classroom access is granted.
 useEffect(() => {
-  if (!isOpen) return;
+  if (
+    !isOpen ||
+    (!isInstructor && admissionStatus !== "ADMITTED")
+  ) {
+    return;
+  }
 
   let cancelled = false;
 
@@ -425,7 +632,7 @@ useEffect(() => {
     cancelled = true;
     window.clearInterval(intervalId);
   };
-}, [isOpen, initialSession.id]);
+}, [isOpen, isInstructor, admissionStatus, initialSession.id]);
 const handlePdfUpload = async (
   e: React.ChangeEvent<HTMLInputElement>
 ) => {
@@ -886,7 +1093,155 @@ onClose();
     setTimeout(() => setCopiedId(false), 2000);
   };
 
-  if (!isOpen) return null;
+ if (!isOpen) return null;
+
+// Students cannot access the classroom until admitted.
+if (!isInstructor && admissionStatus !== "ADMITTED") {
+  const handleRetryAdmission = async () => {
+    try {
+      setIsAdmissionLoading(true);
+      setAdmissionError(null);
+
+      const result = await getMyZoomAdmission(String(initialSession.id));
+
+      if (result.status === "NOT_REQUESTED" || result.status === "REJECTED") {
+        const requested = await requestZoomSessionJoin(
+          String(initialSession.id)
+        );
+
+        setAdmissionStatus(requested.status || "WAITING");
+      } else {
+        setAdmissionStatus(result.status);
+      }
+    } catch (error: any) {
+      setAdmissionError(
+        error?.response?.data?.detail ||
+        error?.response?.data?.error ||
+        "Could not request classroom access. Please try again."
+      );
+    } finally {
+      setIsAdmissionLoading(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/95 backdrop-blur-xl p-4">
+      <motion.div
+        initial={{ opacity: 0, y: 20, scale: 0.97 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        className="w-full max-w-md overflow-hidden rounded-3xl border border-slate-800 bg-slate-900 shadow-2xl"
+      >
+        <div className="border-b border-slate-800 bg-gradient-to-br from-blue-950/70 to-slate-900 px-7 py-8 text-center">
+          <div className="mx-auto mb-5 flex h-20 w-20 items-center justify-center rounded-2xl border border-blue-500/30 bg-blue-500/10">
+            <ShieldCheck className="h-10 w-10 text-blue-400" />
+          </div>
+
+          <h2 className="text-2xl font-bold text-white">
+            Classroom Waiting Room
+          </h2>
+
+          <p className="mt-2 text-sm text-slate-400">
+            {initialSession.courseCode}: {initialSession.title}
+          </p>
+        </div>
+
+        <div className="px-7 py-8 text-center">
+          {isAdmissionLoading ? (
+            <>
+              <div className="mx-auto mb-5 h-10 w-10 animate-spin rounded-full border-4 border-slate-700 border-t-blue-500" />
+              <h3 className="text-lg font-semibold text-white">
+                Checking admission...
+              </h3>
+              <p className="mt-2 text-sm text-slate-400">
+                Please wait while we check your classroom access.
+              </p>
+            </>
+          ) : admissionStatus === "WAITING" ? (
+            <>
+              <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-amber-500/10">
+                <CircleDot className="h-8 w-8 animate-pulse text-amber-400" />
+              </div>
+
+              <h3 className="text-lg font-semibold text-white">
+                Waiting for instructor approval
+              </h3>
+
+              <p className="mt-3 text-sm leading-6 text-slate-400">
+                Your admission request has been sent. Your instructor must
+                approve your request before you can enter the live classroom.
+              </p>
+
+              <div className="mt-5 rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-xs text-amber-300">
+                <span className="inline-block mr-2 h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+                Automatically checking your admission status...
+              </div>
+            </>
+          ) : admissionStatus === "REJECTED" ? (
+            <>
+              <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-red-500/10">
+                <X className="h-8 w-8 text-red-400" />
+              </div>
+
+              <h3 className="text-lg font-semibold text-white">
+                Request not approved
+              </h3>
+
+              <p className="mt-3 text-sm text-slate-400">
+                Your previous admission request was declined. You can submit
+                another request if appropriate.
+              </p>
+            </>
+          ) : (
+            <>
+              <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-blue-500/10">
+                <ShieldCheck className="h-8 w-8 text-blue-400" />
+              </div>
+
+              <h3 className="text-lg font-semibold text-white">
+                Classroom access required
+              </h3>
+
+              <p className="mt-3 text-sm text-slate-400">
+                Request permission from your instructor to join this class.
+              </p>
+            </>
+          )}
+
+          {admissionError && (
+            <div className="mt-5 rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-left text-xs text-red-300">
+              {admissionError}
+            </div>
+          )}
+
+          {(admissionStatus === "REJECTED" ||
+            admissionError ||
+            admissionStatus === "NOT_REQUESTED") &&
+            !isAdmissionLoading && (
+              <button
+                type="button"
+                onClick={handleRetryAdmission}
+                className="mt-6 w-full rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-blue-500"
+              >
+                Request Classroom Access
+              </button>
+            )}
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="mt-3 w-full rounded-xl border border-slate-700 px-5 py-3 text-sm font-medium text-slate-300 transition hover:bg-slate-800"
+          >
+            Leave Waiting Room
+          </button>
+        </div>
+
+        <div className="border-t border-slate-800 px-6 py-4 text-center text-[11px] text-slate-500">
+          Mekdela Amba University · Secure Classroom Access
+        </div>
+      </motion.div>
+    </div>
+  );
+}
 
   return (
     <AnimatePresence>
@@ -1344,6 +1699,81 @@ onReadyToClose={() => {
                         </button>
                       </div>
                     )}
+                    {/* Instructor Waiting Room */}
+{isInstructor && (
+  <div className="mb-3 pb-3 border-b border-slate-800">
+    <div className="flex items-center justify-between mb-2">
+      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
+        Waiting Room
+      </span>
+
+      <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-400">
+        {waitingAdmissions.length} waiting
+      </span>
+    </div>
+
+    {admissionError && (
+      <div className="mb-2 rounded-lg border border-red-500/20 bg-red-500/10 p-2 text-[11px] text-red-300">
+        {admissionError}
+      </div>
+    )}
+
+    {waitingAdmissions.length === 0 ? (
+      <p className="py-3 text-center text-[11px] text-slate-500">
+        No students waiting for admission.
+      </p>
+    ) : (
+      waitingAdmissions.map((admission) => (
+        <div
+          key={admission.id}
+          className="mb-2 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3"
+        >
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-500/10 font-bold text-amber-300">
+              {admission.student_name.charAt(0).toUpperCase()}
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-semibold text-slate-100">
+                {admission.student_name}
+              </p>
+
+              <p className="truncate text-[10px] text-slate-400">
+                @{admission.student_username}
+              </p>
+
+              <p className="text-[10px] text-slate-500">
+                Requested: {new Date(admission.requested_at).toLocaleTimeString()}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-3 flex gap-2">
+            <button
+              type="button"
+              disabled={processingAdmissionId !== null}
+              onClick={() => handleAdmitStudent(admission.id)}
+              className="flex-1 rounded-lg bg-emerald-600 px-3 py-2 text-[11px] font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {processingAdmissionId === admission.id
+                ? "Processing..."
+                : "Admit"}
+            </button>
+
+            <button
+              type="button"
+              disabled={processingAdmissionId !== null}
+              onClick={() => handleRejectStudent(admission.id)}
+              className="flex-1 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11px] font-semibold text-red-300 transition hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Reject
+            </button>
+          </div>
+        </div>
+      ))
+    )}
+  </div>
+)}
 {/* Live Jitsi participants */}
 <div className="pb-2 border-b border-slate-800">
   <div className="flex items-center justify-between mb-2">

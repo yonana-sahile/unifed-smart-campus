@@ -873,6 +873,57 @@ class ZoomClassSession(models.Model):
     def __str__(self):
         return f"{self.course_code} - {self.title}"
 
+# ---------- ZOOM CLASS WAITING ROOM ----------
+class ZoomClassAdmission(models.Model):
+    STATUS_CHOICES = (
+        ('WAITING', 'Waiting'),
+        ('ADMITTED', 'Admitted'),
+        ('REJECTED', 'Rejected'),
+    )
+
+    session = models.ForeignKey(
+        ZoomClassSession,
+        on_delete=models.CASCADE,
+        related_name='admission_requests',
+    )
+
+    student = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='zoom_admission_requests',
+        limit_choices_to={'role': 'STUDENT'},
+    )
+
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default='WAITING',
+        db_index=True,
+    )
+
+    requested_at = models.DateTimeField(auto_now_add=True)
+    decided_at = models.DateTimeField(null=True, blank=True)
+
+    decided_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='zoom_admission_decisions',
+    )
+
+    class Meta:
+        ordering = ['requested_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['session', 'student'],
+                name='unique_zoom_session_student_admission',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.student.username} - {self.session.title} ({self.status})"
+
 
 # ---------- EXAM MONITORING EVENT ----------
 class ExamMonitoringEvent(models.Model):

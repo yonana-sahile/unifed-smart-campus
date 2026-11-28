@@ -799,7 +799,73 @@ export const clearZoomSessionPresentation = async (
 };
 export const deleteZoomSession = (id: string): Promise<void> => api.delete(`/zoom-sessions/${numericId(id)}/`).then(() => undefined);
 
+// ---------- ZOOM CLASS WAITING ROOM ----------
 
+export interface ZoomClassAdmission {
+  id: number;
+  session: number;
+  student: number;
+  student_name: string;
+  student_username: string;
+  status: 'WAITING' | 'ADMITTED' | 'REJECTED';
+  requested_at: string;
+  decided_at: string | null;
+  decided_by: number | null;
+}
+
+// Student: request classroom admission
+export const requestZoomSessionJoin = async (
+  sessionId: string
+): Promise<any> => {
+  const { data } = await api.post(
+    `/zoom-sessions/${numericId(sessionId)}/request-join/`
+  );
+  return data;
+};
+
+// Student: check own admission status
+export const getMyZoomAdmission = async (
+  sessionId: string
+): Promise<ZoomClassAdmission | { status: 'NOT_REQUESTED' }> => {
+  const { data } = await api.get(
+    `/zoom-sessions/${numericId(sessionId)}/my-admission/`
+  );
+  return data;
+};
+
+// Instructor / department head: retrieve waiting students
+export const getZoomWaitingRoom = async (
+  sessionId: string
+): Promise<ZoomClassAdmission[]> => {
+  const { data } = await api.get(
+    `/zoom-sessions/${numericId(sessionId)}/waiting-room/`
+  );
+  return data;
+};
+
+// Instructor / department head: admit a student
+export const admitZoomStudent = async (
+  sessionId: string,
+  admissionId: number
+): Promise<any> => {
+  const { data } = await api.post(
+    `/zoom-sessions/${numericId(sessionId)}/admit/`,
+    { admission_id: admissionId }
+  );
+  return data;
+};
+
+// Instructor / department head: reject a student
+export const rejectZoomStudent = async (
+  sessionId: string,
+  admissionId: number
+): Promise<any> => {
+  const { data } = await api.post(
+    `/zoom-sessions/${numericId(sessionId)}/reject/`,
+    { admission_id: admissionId }
+  );
+  return data;
+};
 // =====================================================================
 // ✅ REAL API CALLS FOR MMS (Material Management System)
 // =====================================================================
