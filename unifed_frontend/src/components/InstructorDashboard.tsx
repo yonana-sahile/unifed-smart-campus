@@ -155,7 +155,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   >([]);
   const [loadingStudents, setLoadingStudents] = useState(false);
 
-  // ✅ NEW: Store Requisitions State
+  // ✅ Store Requisitions State
   const [storeCatalog, setStoreCatalog] = useState<MaterialInventoryItem[]>([]);
   const [myStoreRequisitions, setMyStoreRequisitions] = useState<MaterialRequisition[]>([]);
   const [showNewRequisitionModal, setShowNewRequisitionModal] = useState(false);
@@ -167,8 +167,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const [reqSelectedItemId, setReqSelectedItemId] = useState("");
   const [reqItemQty, setReqItemQty] = useState<number>(5);
   const [reqRemarks, setReqRemarks] = useState("");
+  const [reqSubmitting, setReqSubmitting] = useState(false);
 
-  // ✅ NEW: unified confirm dialog state
+  // ✅ unified confirm dialog state
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
   const [confirmLoading, setConfirmLoading] = useState(false);
 
@@ -181,6 +182,31 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     examAttempts,
     attendanceRecords,
   });
+
+  // ✅ FIX: safely filter this instructor's / department's requisitions
+  const filterMyRequisitions = (list: any): MaterialRequisition[] => {
+    const arr: any[] = Array.isArray(list) ? list : [];
+    const dept = (user.department || "software").toLowerCase();
+    return arr.filter(
+      (r: any) =>
+        String(r?.requesterId ?? "") === String(user.id) ||
+        String(r?.department ?? "").toLowerCase().includes(dept)
+    );
+  };
+
+  // ✅ FIX: getInventoryItems() returns a Promise — always await it
+  const refreshStoreData = async () => {
+    try {
+      const [reqData, catalogData] = await Promise.all([
+        Promise.resolve(CampusDatabase.getMaterialRequisitions()).catch(() => []),
+        Promise.resolve(CampusDatabase.getInventoryItems()).catch(() => []),
+      ]);
+      setMyStoreRequisitions(filterMyRequisitions(reqData));
+      setStoreCatalog(Array.isArray(catalogData) ? (catalogData as MaterialInventoryItem[]) : []);
+    } catch (err) {
+      console.error("❌ [refreshStoreData] failed:", err);
+    }
+  };
 
   useEffect(() => {
     loadData();
@@ -197,15 +223,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       const data = await CampusDatabase.getExamAttempts();
       setExamAttempts(Array.isArray(data) ? data : []);
     };
-    // ✅ NEW: Listen for requisition and inventory changes
-    const handleRequisitionsChange = async () => {
-      const data = await CampusDatabase.getMaterialRequisitions();
-      setMyStoreRequisitions(
-        data.filter(
-          (r) => r.requesterId === user.id || r.department.toLowerCase().includes(user.department?.toLowerCase() || "software")
-        )
-      );
-      setStoreCatalog(CampusDatabase.getInventoryItems());
+    // ✅ Listen for requisition and inventory changes
+    const handleRequisitionsChange = () => {
+      void refreshStoreData();
     };
 
     window.addEventListener("uscms_materials_changed", handleMaterialsChange);
@@ -286,8 +306,8 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         CampusDatabase.getGrades().catch(() => []),
         CampusDatabase.getExamAttempts().catch(() => []),
         CampusDatabase.getAttendance().catch(() => []),
-        CampusDatabase.getMaterialRequisitions().catch(() => []),
-        Promise.resolve(CampusDatabase.getInventoryItems())
+        Promise.resolve(CampusDatabase.getMaterialRequisitions()).catch(() => []),
+        Promise.resolve(CampusDatabase.getInventoryItems()).catch(() => [])
       ]);
 
       setMaterials(Array.isArray(materialsData) ? materialsData : []);
@@ -299,13 +319,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       setExamAttempts(Array.isArray(attemptsData) ? attemptsData : []);
       setAttendanceRecords(Array.isArray(attendanceData) ? attendanceData : []);
 
-      // ✅ NEW: Set Requisitions Data
-      setMyStoreRequisitions(
-        reqData.filter(
-          (r: any) => r.requesterId === user.id || r.department.toLowerCase().includes(user.department?.toLowerCase() || "software")
-        )
-      );
-      setStoreCatalog(catalogData);
+      // ✅ Requisitions + catalog
+      setMyStoreRequisitions(filterMyRequisitions(reqData));
+      setStoreCatalog(Array.isArray(catalogData) ? (catalogData as MaterialInventoryItem[]) : []);
     } catch (err) {
       console.error("❌ [loadData] Failed to load secondary data:", err);
     }
@@ -1103,29 +1119,34 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     }
   };
 
-  // ✅ NEW: Submit Material Requisition
-  const handleSubmitStoreRequisition = (e: FormEvent) => {
+  // ✅ FIXED: Submit Material Requisition (async, string-safe ids, real error handling)
+  const handleSubmitStoreRequisition = async (e: FormEvent) => {
     e.preventDefault();
+    if (reqSubmitting) return;
+
     if (!reqSelectedItemId) {
       alert("Please choose an item from the university store catalog.");
       return;
     }
-    const itemObj = storeCatalog.find((i) => i.id === reqSelectedItemId);
-    if (!itemObj) return;
 
-    const newReq: MaterialRequisition = {
-      id: "REQ_" + Date.now(),
-      requisitionNumber: `REQ-2026-${Math.floor(Math.random() * 9000 + 1000)}`,
-      requesterId: user.id,
+    // select values are strings, backend ids may be numbers → compare as strings
+    const itemObj = storeCatalog.find((i) => String(i.id) === String(reqSelectedItemId));
+    if (!itemObj) {
+      alert("Selected item was not found in the store catalog. Please reselect the item.");
+      return;
+    }
+
+    // Let the backend generate id / requisitionNumber / requestedDate
+    const payload: any = {
+      requesterId: String(user.id),
       requesterName: user.fullName,
       requesterRole: user.role,
       department: user.department || "Software Engineering",
-      requestedDate: new Date().toISOString().split("T")[0],
       urgency: reqUrgency,
       purpose: reqPurpose.trim() || `Course Materials for ${getActiveCourse()?.courseCode || "Department"}`,
       items: [
         {
-          itemId: itemObj.id,
+          itemId: String(itemObj.id),
           itemCode: itemObj.itemCode,
           itemName: itemObj.name,
           quantityRequested: Number(reqItemQty),
@@ -1136,31 +1157,43 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       remarks: reqRemarks.trim() || undefined
     };
 
-    // Using Mock function from API
-    CampusDatabase.addMaterialRequisition(newReq);
+    setReqSubmitting(true);
+    try {
+      const saved: any = await Promise.resolve(CampusDatabase.addMaterialRequisition(payload));
 
-    setMyStoreRequisitions([newReq, ...myStoreRequisitions]);
-    setShowNewRequisitionModal(false);
-    setReqRemarks("");
+      await refreshStoreData();
+      setShowNewRequisitionModal(false);
+      setReqRemarks("");
+      setReqSelectedItemId("");
 
-    CampusDatabase.addAuditLog(
-      user.id,
-      user.fullName,
-      "INSTRUCTOR",
-      "Submit Store Requisition",
-      "MaterialRequisition",
-      newReq.id,
-      `Submitted Model 20 Requisition ${newReq.requisitionNumber} for ${itemObj.name} (${reqItemQty} ${itemObj.unit}) to Property & Store Administration.`
-    );
+      void CampusDatabase.addAuditLog(
+        user.id,
+        user.fullName,
+        "INSTRUCTOR",
+        "Submit Store Requisition",
+        "MaterialRequisition",
+        String(saved?.id ?? "NEW"),
+        `Submitted Model 20 Requisition ${saved?.requisitionNumber ?? ""} for ${itemObj.name} (${reqItemQty} ${itemObj.unit}) to Property & Store Administration.`
+      );
 
-    alert(`Model 20 Requisition ${newReq.requisitionNumber} submitted to Store Manager! Status: PENDING_APPROVAL`);
+      alert(`Model 20 Requisition ${saved?.requisitionNumber || ""} submitted to Store Manager! Status: PENDING_APPROVAL`);
+    } catch (error: any) {
+      console.error("[Requisition] submit failed:", error);
+      alert(
+        `Failed to submit requisition: ${
+          error?.response?.data ? JSON.stringify(error.response.data) : error?.message || "Unknown error"
+        }`
+      );
+    } finally {
+      setReqSubmitting(false);
+    }
   };
 
   const navItems = [
     { id: "dashboard", label: "Bulletin & Syllabus", shortLabel: "Bulletin", Icon: Layout },
     { id: "zoom", label: "Zoom Live Teaching", shortLabel: "Zoom Live", Icon: Video, isZoom: true },
     { id: "materials", label: "Course Materials", shortLabel: "Materials", Icon: FileText },
-    { id: "store_requisitions", label: "Store Requisitions", shortLabel: "Store Reqs", Icon: Boxes }, // ✅ NEW
+    { id: "store_requisitions", label: "Store Requisitions", shortLabel: "Store Reqs", Icon: Boxes },
     { id: "assignments", label: "Grade Submissions", shortLabel: "Grading", Icon: PlusCircle },
     { id: "exams", label: "Exams & Push Portal", shortLabel: "Push Exams", Icon: CheckSquare, isExams: true },
     { id: "grades", label: "Submit Final Grades", shortLabel: "Final Grades", Icon: Award },
@@ -1736,7 +1769,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
               </motion.div>
             )}
 
-            {/* ✅ NEW: STORE REQUISITIONS TAB */}
+            {/* ✅ STORE REQUISITIONS TAB */}
             {activeTab === "store_requisitions" && (
               <motion.div
                 initial={{ opacity: 0, y: 15 }}
@@ -1758,6 +1791,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                   </div>
 
                   <button
+                    type="button"
                     onClick={() => setShowNewRequisitionModal(true)}
                     className="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold transition flex items-center space-x-1.5 shadow-xs cursor-pointer whitespace-nowrap"
                   >
@@ -1842,7 +1876,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                             </div>
                             <div className="font-semibold text-slate-800">{req.purpose}</div>
                             <div className="text-[11px] text-slate-500 flex items-center space-x-2">
-                              <span>Items: {req.items.map((i) => `${i.itemName} (${i.quantityRequested} ${i.unit})`).join(", ")}</span>
+                              <span>Items: {(req.items || []).map((i) => `${i.itemName} (${i.quantityRequested} ${i.unit})`).join(", ")}</span>
                               <span>·</span>
                               <span className="font-mono">{req.requestedDate}</span>
                               {req.dispatchVoucherNumber && (
@@ -1855,6 +1889,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                           </div>
 
                           <button
+                            type="button"
                             onClick={() => setActiveRequisitionVoucher(req)}
                             className="px-3 py-1.5 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-semibold flex items-center space-x-1 shrink-0"
                           >
@@ -1888,11 +1923,12 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                           <p className="text-[11px] text-slate-400 truncate">{item.warehouseLocation}</p>
                         </div>
                         <button
+                          type="button"
                           onClick={() => {
-                            setReqSelectedItemId(item.id);
+                            setReqSelectedItemId(String(item.id));
                             setShowNewRequisitionModal(true);
                           }}
-                          className="w-full py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-lg text-xs font-bold transition flex items-center justify-center space-x-1 mt-2"
+                          className="w-full py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-lg text-xs font-bold transition flex items-center justify-center space-x-1 mt-2 cursor-pointer"
                         >
                           <Plus className="w-3.5 h-3.5" />
                           <span>Request This Item</span>
@@ -3239,10 +3275,10 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         }}
       />
 
-      {/* ✅ NEW: NEW REQUISITION MODAL FOR INSTRUCTOR */}
+      {/* ✅ NEW REQUISITION MODAL FOR INSTRUCTOR (z-[999] so assistants/top bars can never cover it) */}
       <AnimatePresence>
         {showNewRequisitionModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs">
+          <div className="fixed inset-0 z-[999] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -3258,6 +3294,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                   </div>
                 </div>
                 <button
+                  type="button"
                   onClick={() => setShowNewRequisitionModal(false)}
                   className="p-1 rounded-lg text-slate-300 hover:text-white"
                 >
@@ -3265,7 +3302,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                 </button>
               </div>
 
-              <form onSubmit={handleSubmitStoreRequisition} className="p-6 space-y-4 text-xs">
+              <form onSubmit={handleSubmitStoreRequisition} className="p-6 space-y-4 text-xs max-h-[80vh] overflow-y-auto">
                 <div className="space-y-1">
                   <label className="font-bold text-slate-800">Select Item From University Store *</label>
                   <select
@@ -3276,7 +3313,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                   >
                     <option value="">-- Choose item --</option>
                     {storeCatalog.map((it) => (
-                      <option key={it.id} value={it.id}>
+                      <option key={it.id} value={String(it.id)}>
                         {it.itemCode} - {it.name} (Stock: {it.quantityInStock} {it.unit})
                       </option>
                     ))}
@@ -3337,15 +3374,16 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                   <button
                     type="button"
                     onClick={() => setShowNewRequisitionModal(false)}
-                    className="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-bold"
+                    className="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-bold cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold transition shadow-xs"
+                    disabled={reqSubmitting}
+                    className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold transition shadow-xs cursor-pointer"
                   >
-                    Send to Store Manager
+                    {reqSubmitting ? "Sending..." : "Send to Store Manager"}
                   </button>
                 </div>
               </form>
@@ -3354,10 +3392,10 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         )}
       </AnimatePresence>
 
-      {/* ✅ NEW: PRINTABLE VOUCHER MODAL FOR INSTRUCTOR */}
+      {/* ✅ PRINTABLE VOUCHER MODAL FOR INSTRUCTOR */}
       <AnimatePresence>
         {activeRequisitionVoucher && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs">
+          <div className="fixed inset-0 z-[999] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -3371,13 +3409,15 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                 </div>
                 <div className="flex items-center space-x-2">
                   <button
+                    type="button"
                     onClick={() => window.print()}
-                    className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-bold transition flex items-center space-x-1"
+                    className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-bold transition flex items-center space-x-1 cursor-pointer"
                   >
                     <Printer className="w-3.5 h-3.5" />
                     <span>Print Voucher</span>
                   </button>
                   <button
+                    type="button"
                     onClick={() => setActiveRequisitionVoucher(null)}
                     className="p-1 rounded-lg text-slate-400 hover:text-white"
                   >
@@ -3426,7 +3466,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {activeRequisitionVoucher.items.map((item, idx) => (
+                    {(activeRequisitionVoucher.items || []).map((item, idx) => (
                       <tr key={idx}>
                         <td className="py-2 px-3 border-r border-slate-300 font-mono font-bold">{item.itemCode}</td>
                         <td className="py-2 px-3 border-r border-slate-300">{item.itemName}</td>
@@ -3442,8 +3482,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
 
               <div className="bg-slate-50 p-4 border-t border-slate-200 flex justify-end">
                 <button
+                  type="button"
                   onClick={() => setActiveRequisitionVoucher(null)}
-                  className="px-5 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold"
+                  className="px-5 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold cursor-pointer"
                 >
                   Close Document
                 </button>
