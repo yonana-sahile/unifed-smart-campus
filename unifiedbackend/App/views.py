@@ -2237,6 +2237,44 @@ class InterStoreTransferRecordViewSet(BaseViewSet):
     queryset = InterStoreTransferRecord.objects.all().order_by('-id')
     serializer_class = InterStoreTransferRecordSerializer
 
+    @transaction.atomic
+    def perform_create(self, serializer):
+        transfer = serializer.save()
+
+        # Loop through the items being transferred
+        for item in transfer.items.all():
+            inv = MaterialInventoryItem.objects.filter(id=item.itemId).first()
+            if inv:
+                # 1. Log the OUT transaction (Source Warehouse)
+                StockBinCardEntry.objects.create(
+                    itemId=str(inv.id),
+                    itemCode=inv.itemCode,
+                    itemName=inv.name,
+                    voucherType='MODEL_21_TRANSFER_OUT',
+                    voucherNumber=transfer.transferNumber,
+                    warehouseLocation=transfer.sourceWarehouse,
+                    quantityIn=0,
+                    quantityOut=item.quantity,
+                    balanceStock=inv.quantityInStock,  # Global stock stays the same
+                    performedBy=transfer.initiatedBy,
+                    remarks=f"Transferred to {transfer.destinationWarehouse}",
+                )
+
+                # 2. Log the IN transaction (Destination Warehouse)
+                StockBinCardEntry.objects.create(
+                    itemId=str(inv.id),
+                    itemCode=inv.itemCode,
+                    itemName=inv.name,
+                    voucherType='MODEL_21_TRANSFER_IN',
+                    voucherNumber=transfer.transferNumber,
+                    warehouseLocation=transfer.destinationWarehouse,
+                    quantityIn=item.quantity,
+                    quantityOut=0,
+                    balanceStock=inv.quantityInStock,
+                    performedBy=transfer.initiatedBy,
+                    remarks=f"Transferred from {transfer.sourceWarehouse}",
+                )
+
 
 class PropertyReturnRecordViewSet(BaseViewSet):
     queryset = PropertyReturnRecord.objects.all().order_by('-id')
