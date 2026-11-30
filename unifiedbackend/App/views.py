@@ -2,6 +2,7 @@ from rest_framework import viewsets, status, permissions
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import authenticate
 from django.db.models import Avg, Count, Q, F
@@ -11,6 +12,7 @@ from django.conf import settings
 from .models import *
 from .serializers import *
 from .permissions import *
+from django.db import transaction
 import json
 import random
 import secrets
@@ -2082,8 +2084,108 @@ class MaterialInventoryItemViewSet(BaseViewSet):
 
 
 class MaterialRequisitionViewSet(BaseViewSet):
+    """
+    Model 20 / 22 requisitions.
+
+    When a requisition moves from PENDING_APPROVAL to APPROVED (or straight to
+    DISPATCHED), stock is deducted from the catalog and an OUT entry is written
+    to the Stock Bin Card. Stock is deducted only ONCE per requisition.
+    If any requested item has insufficient stock, nothing is changed and a
+    clear validation error is returned.
+    """
     queryset = MaterialRequisition.objects.all().order_by('-id')
     serializer_class = MaterialRequisitionSerializer
+
+    @staticmethod
+    def _find_inventory(raw_item_id):
+        """Safely look up an inventory item; old/demo ids may not be numeric."""
+        try:
+            return MaterialInventoryItem.objects.select_for_update().filter(id=raw_item_id).first()
+        except (ValueError, TypeError):
+            return None
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        # Status BEFORE this update
+        old_status = serializer.instance.status
+
+        # Save the update (e.g. status -> APPROVED)
+        requisition = serializer.save()
+
+        issuing_now = (
+            requisition.status in ("APPROVED", "DISPATCHED")
+            and old_status not in ("APPROVED", "DISPATCHED")
+        )
+        if not issuing_now:
+            return
+
+        # Official Model 22 issue-note number
+        if hasattr(requisition, 'dispatchVoucherNumber') and not requisition.dispatchVoucherNumber:
+            requisition.dispatchVoucherNumber = f"M22-{timezone.now().year}-{requisition.id:04d}"
+            requisition.save(update_fields=['dispatchVoucherNumber'])
+
+        voucher_number = (
+            getattr(requisition, 'dispatchVoucherNumber', None)
+            or f"M22-{timezone.now().year}-{requisition.id:04d}"
+        )
+        approver = (
+            getattr(requisition, 'approvedBy', None)
+            or getattr(self.request.user, 'full_name', None)
+            or "Store Manager"
+        )
+
+        lines = list(requisition.items.all())
+
+        # 1) Validate ALL lines first so we never half-issue a requisition
+        shortages = []
+        resolved = []
+        for line in lines:
+            inv = self._find_inventory(line.itemId)
+            if inv is None:
+                # Item not found in catalog: skip stock movement for this line
+                continue
+            if (inv.quantityInStock or 0) < line.quantityRequested:
+                shortages.append(
+                    f"{inv.itemCode} - {inv.name}: only {inv.quantityInStock} in stock, "
+                    f"{line.quantityRequested} requested"
+                )
+            resolved.append((line, inv))
+
+        if shortages:
+            # Raising inside @transaction.atomic rolls back the status change too
+            raise DRFValidationError({
+                'error': 'Insufficient stock to issue this requisition.',
+                'details': shortages,
+            })
+
+        # 2) Deduct stock + write OUT bin-card entries
+        for line, inv in resolved:
+            qty = line.quantityRequested
+            inv.quantityInStock = (inv.quantityInStock or 0) - qty
+
+            if inv.quantityInStock <= 0:
+                inv.status = 'OUT_OF_STOCK'
+            elif inv.quantityInStock <= (inv.minThreshold or 0):
+                inv.status = 'LOW_STOCK'
+            else:
+                inv.status = 'IN_STOCK'
+
+            inv.totalValueETB = inv.quantityInStock * (inv.unitCostETB or 0)
+            inv.save(update_fields=['quantityInStock', 'status', 'totalValueETB'])
+
+            StockBinCardEntry.objects.create(
+                itemId=str(inv.id),
+                itemCode=inv.itemCode,
+                itemName=inv.name,
+                voucherType='MODEL_20_ISSUE',
+                voucherNumber=voucher_number,
+                warehouseLocation=inv.warehouseLocation,
+                quantityIn=0,
+                quantityOut=qty,
+                balanceStock=inv.quantityInStock,
+                performedBy=approver,
+                remarks=f"Issued via Model 22 to {requisition.requesterName}",
+            )
 
 
 class FixedAssetItemViewSet(BaseViewSet):
