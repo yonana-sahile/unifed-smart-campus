@@ -2280,6 +2280,56 @@ class PropertyReturnRecordViewSet(BaseViewSet):
     queryset = PropertyReturnRecord.objects.all().order_by('-id')
     serializer_class = PropertyReturnRecordSerializer
 
+    @transaction.atomic
+    def perform_create(self, serializer):
+        record = serializer.save()
+        items = list(record.items.all())
+
+        if not items:
+            raise DRFValidationError({'items': 'No returned items were saved.'})
+
+        for index, item in enumerate(items, start=1):
+            if item.restockDecision == 'SEND_TO_MAINTENANCE':
+                notes = getattr(record, 'notes', None) or 'Needs bench testing'
+                MaintenanceWorkOrder.objects.create(
+                    orderNumber=f"WO-{timezone.now().year}-{record.id:04d}-{index}",
+                    equipmentName=item.itemName,
+                    location=record.warehouseLocation,
+                    reportedBy=record.receivedBy,
+                    reportedDepartment=record.department,
+                    faultDescription=f"Returned in condition: {item.condition}. Notes: {notes}",
+                    urgency='MEDIUM',
+                    status='REPORTED',
+                    estimatedCostETB=0,  # not estimated yet
+                )
+
+            elif item.restockDecision == 'RESTOCK_TO_STORE':
+                inv = MaterialRequisitionViewSet._find_inventory(item.itemId)
+                if inv is None:
+                    raise DRFValidationError({'items': f"Item in row {index} was not found in the catalog."})
+                if item.quantity <= 0:
+                    raise DRFValidationError({'items': f"Quantity must be above 0 in row {index}."})
+
+                inv.quantityInStock = (inv.quantityInStock or 0) + item.quantity
+                inv.status = 'IN_STOCK' if inv.quantityInStock > (inv.minThreshold or 0) else 'LOW_STOCK'
+                inv.totalValueETB = inv.quantityInStock * (inv.unitCostETB or 0)
+                inv.save(update_fields=['quantityInStock', 'status', 'totalValueETB'])
+
+                StockBinCardEntry.objects.create(
+                    itemId=str(inv.id),
+                    itemCode=inv.itemCode,
+                    itemName=inv.name,
+                    voucherType='MODEL_23_RETURN',
+                    voucherNumber=record.voucherNumber,
+                    warehouseLocation=record.warehouseLocation,
+                    quantityIn=item.quantity,
+                    quantityOut=0,
+                    balanceStock=inv.quantityInStock,
+                    performedBy=record.receivedBy,
+                    remarks=f"Returned by {record.returnerName}",
+                )
+
+
 
 class CampusGatePassRecordViewSet(BaseViewSet):
     queryset = CampusGatePassRecord.objects.all().order_by('-id')
