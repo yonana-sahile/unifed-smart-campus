@@ -2345,6 +2345,29 @@ class PhysicalAuditEntryViewSet(BaseViewSet):
     queryset = PhysicalAuditEntry.objects.all().order_by('-id')
     serializer_class = PhysicalAuditEntrySerializer
 
+    @action(detail=False, methods=['post'])
+    def generate_audit(self, request):
+        # Loop through all inventory and create a pending audit entry for each
+        items = MaterialInventoryItem.objects.all()
+        created_count = 0
+        for item in items:
+            # Only create if there isn't already a pending audit for this item
+            if not PhysicalAuditEntry.objects.filter(itemId=str(item.id), reconciliationStatus="PENDING_REVIEW").exists():
+                PhysicalAuditEntry.objects.create(
+                    itemId=str(item.id),
+                    itemCode=item.itemCode,
+                    itemName=item.name,
+                    warehouse=item.warehouseLocation,
+                    systemStock=item.quantityInStock,
+                    physicalCount=item.quantityInStock, # Default to system stock for now
+                    variance=0,
+                    unitCostETB=item.unitCostETB,
+                    varianceValueETB=0,
+                    auditorName=request.user.full_name or "Store Manager",
+                    reconciliationStatus="PENDING_REVIEW"
+                )
+                created_count += 1
+        return Response({'message': f'{created_count} audit entries generated.'})
 
 # =====================================================================
 # HARDWARE & IOT VIEWSETS
