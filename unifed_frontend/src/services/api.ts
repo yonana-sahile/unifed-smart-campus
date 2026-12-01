@@ -1162,3 +1162,4 @@ export const getUCSPaymentMethods = async (): Promise<any[]> => {
   const { data } = await ucsApi.get('/payment/methods');
   return data;
 };
+export const generateAudit = (): Promise<any> => api.post('/mms/audits/generate_audit/').then(r => r.data);
