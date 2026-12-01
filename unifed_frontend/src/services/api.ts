@@ -774,6 +774,8 @@ export const getMaintenanceOrders = (): Promise<any[]> => api.get('/mms/maintena
 export const addMaintenanceOrder = (w: any): Promise<any> => api.post('/mms/maintenance/', w).then(r => r.data);
 export const updateMaintenanceOrderStatus = (id: string, s: string, n: string, c?: number): Promise<any> => api.patch(`/mms/maintenance/${id}/`, { status: s, technicianNotes: n, actualCostETB: c }).then(r => r.data);
 export const getPhysicalAudits = (): Promise<any[]> => api.get('/mms/audits/').then(r => unwrapList(r.data));
+// ✅ MOVED UP: must be declared before `CampusDatabase` reads it (avoids TDZ ReferenceError)
+export const generateAudit = (): Promise<any> => api.post('/mms/audits/generate_audit/').then(r => r.data);
 export const updatePhysicalAuditEntry = (e: any): Promise<any> => api.patch(`/mms/audits/${e.itemId}/`, e).then(r => r.data);
 export const getPurchaseOrders = (): Promise<any[]> => api.get('/mms/purchase-orders/').then(r => unwrapList(r.data));
 export const addPurchaseOrder = (p: any): Promise<any> => api.post('/mms/purchase-orders/', p).then(r => r.data);
@@ -1087,7 +1089,7 @@ export const CampusDatabase = {
   getZoomSessions, addZoomSession, updateZoomSession, deleteZoomSession,
 
   // 👇 MMS (Now using real Django API) 👇
-  getInventoryItems, addInventoryItem, adjustStock, getMaterialRequisitions, addMaterialRequisition, updateMaterialRequisitionStatus, getGoodsReceivingRecords, addGoodsReceivingRecord, getFixedAssets, addFixedAsset, getInterStoreTransfers, addInterStoreTransfer, updateInterStoreTransferStatus, getPropertyReturns, addPropertyReturn, getCampusGatePasses, addCampusGatePass, updateGatePassStatus, getMaintenanceOrders, addMaintenanceOrder, updateMaintenanceOrderStatus, getPhysicalAudits, updatePhysicalAuditEntry, getPurchaseOrders, addPurchaseOrder, updatePurchaseOrderStatus, getVendors, addVendor, getAssetDisposals, addAssetDisposal, updateDisposalStatus, getHazardousMaterials, addHazardousMaterial, getStockBinCards, getDepartmentBudgets, updateDepartmentBudget, getDonationGrantAssets, addDonationGrantAsset,
+  getInventoryItems, addInventoryItem, adjustStock, getMaterialRequisitions, addMaterialRequisition, updateMaterialRequisitionStatus, getGoodsReceivingRecords, addGoodsReceivingRecord, getFixedAssets, addFixedAsset, getInterStoreTransfers, addInterStoreTransfer, updateInterStoreTransferStatus, getPropertyReturns, addPropertyReturn, getCampusGatePasses, addCampusGatePass, updateGatePassStatus, getMaintenanceOrders, addMaintenanceOrder, updateMaintenanceOrderStatus, getPhysicalAudits, generateAudit, updatePhysicalAuditEntry, getPurchaseOrders, addPurchaseOrder, updatePurchaseOrderStatus, getVendors, addVendor, getAssetDisposals, addAssetDisposal, updateDisposalStatus, getHazardousMaterials, addHazardousMaterial, getStockBinCards, getDepartmentBudgets, updateDepartmentBudget, getDonationGrantAssets, addDonationGrantAsset,
 
   // 👇 HARDWARE & IOT (Now using real Django API) 👇
   getCameraFeeds, getIoTDevices, getBiometricEvents, getHardwareAlerts, updateDeviceRelay, acknowledgeHardwareAlert, addBiometricEvent,
@@ -1162,4 +1164,3 @@ export const getUCSPaymentMethods = async (): Promise<any[]> => {
   const { data } = await ucsApi.get('/payment/methods');
   return data;
 };
-export const generateAudit = (): Promise<any> => api.post('/mms/audits/generate_audit/').then(r => r.data);
