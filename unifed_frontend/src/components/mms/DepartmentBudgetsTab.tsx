@@ -4,7 +4,7 @@ import {
   DonationGrantAsset,
   User
 } from "../../types";
-import { CampusDatabase } from "../../services/api"; // 👈 UPDATED THIS LINE
+import { CampusDatabase } from "../../services/api";
 import { EthiopianFlag, UniversitySeal } from "../UniversityHeader";
 import {
   PieChart,
@@ -79,14 +79,20 @@ export function DepartmentBudgetsTab({
     );
   });
 
-  const handleCreateBudget = (e: FormEvent) => {
+  // ✅ FIXED: async + await
+  const handleCreateBudget = async (e: FormEvent) => {
     e.preventDefault();
-    CampusDatabase.updateDepartmentBudget(bDept, bAllocated, bFiscalYear);
-    setShowBudgetModal(false);
-    onRefresh();
+    try {
+      await CampusDatabase.updateDepartmentBudget(bDept, bAllocated, bFiscalYear);
+      setShowBudgetModal(false);
+      onRefresh();
+    } catch (error) {
+      alert("Failed to update department budget.");
+    }
   };
 
-  const handleCreateDonation = (e: FormEvent) => {
+  // ✅ FIXED: async + await
+  const handleCreateDonation = async (e: FormEvent) => {
     e.preventDefault();
     if (!grantCode.trim() || !itemName.trim()) return;
 
@@ -104,9 +110,13 @@ export function DepartmentBudgetsTab({
       custodianLab: custodianLab.trim()
     };
 
-    CampusDatabase.addDonationGrantAsset(newDonation);
-    setShowDonationModal(false);
-    onRefresh();
+    try {
+      await CampusDatabase.addDonationGrantAsset(newDonation);
+      setShowDonationModal(false);
+      onRefresh();
+    } catch (error) {
+      alert("Failed to register grant asset.");
+    }
   };
 
   const totalAllocated = budgets.reduce((acc, b) => acc + b.allocatedBudgetETB, 0);
@@ -426,10 +436,11 @@ export function DepartmentBudgetsTab({
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Allocated Store Budget (ETB)
                   </label>
+                  {/* ✅ FIXED: Changed step to 1000 and min to 0 */}
                   <input
                     type="number"
-                    min="1000"
-                    step="5000"
+                    min="0"
+                    step="1000"
                     value={bAllocated}
                     onChange={(e) => setBAllocated(parseFloat(e.target.value) || 0)}
                     className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-mono"
