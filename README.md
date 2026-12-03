@@ -75,8 +75,8 @@ It is built on a **microservice architecture**: each business domain runs as its
 |---|---|---|
 | 🧠 **Core Campus Service** | Academics, users, finance, media, AI | Paper registration, manual grading, notice boards |
 | 📝 **Clearance Service** | Graduation clearance across 12 departments | Walking from office to office for signatures |
-| 📦 **Material Management Service (MMS)** | Procurement, stores, assets, gate passes | Paper store ledgers and bin cards |
-| 🏥 **Clinic Management Service** | Patient records, visits, pharmacy | Paper patient cards and logbooks |
+| 📦 **Material Management (MMS)** | Procurement, stores, assets, gate passes (module of the Core Service) | Paper store ledgers and bin cards |
+| 🏥 **Clinic Management** | Patient records, visits, pharmacy (module of the Core Service) | Paper patient cards and logbooks |
 
 ---
 
@@ -235,36 +235,30 @@ flowchart LR
 
     GW{{"🔐 JWT / API-key auth<br/>REST /api/"}}
 
-    subgraph SERVICES["🐍 Django REST microservices"]
-        CORE["🧠 Core Campus Service<br/>unifiedbackend"]
-        CLR["📝 Clearance Service<br/>clearance_backend"]
-        MMS["📦 MMS Service<br/>material management"]
-        CLN["🏥 Clinic Service<br/>clinic management"]
+    subgraph SERVICES["🐍 Django REST services"]
+        CORE["🧠 Core Campus Service · unifiedbackend/App<br/>Academic · MMS · Clinic · Media · AI"]
+        CLR["📝 Clearance Service · clearance_backend"]
     end
 
     DB1[("Core DB")]
     DB2[("Clearance DB")]
-    DB3[("MMS DB")]
-    DB4[("Clinic DB")]
     M[/"media/<br/>receipts · avatars · videos · attachments"/]
+    AI[/"aiKnowledge.json<br/>AI assistant knowledge"/]
 
     UI --> GW
-    GW --> CORE & CLR & MMS & CLN
+    GW --> CORE & CLR
     CORE --> DB1
     CLR --> DB2
-    MMS --> DB3
-    CLN --> DB4
-    CORE & CLR & MMS --> M
-    CLR -. "property returns" .-> MMS
-    CLR -. "medical clearance" .-> CLN
+    CORE & CLR --> M
+    CORE --> AI
 ```
 
 **Design principles**
 
-- **One service per domain**: each service owns its models, API and database, and can be developed, tested and deployed independently.
+- **Separate services per domain**: the Clearance Service owns its own models, API and database; MMS and Clinic are modules of the Core Campus Service and can be split into their own services as the platform grows.
 - **Single sign-on**: the same JWT works across services; role checks are enforced server-side in each service.
 - **Container-first**: every service and the frontend ships with a `Dockerfile`; `docker-compose.yml` runs the whole platform together.
-- **Loose coupling**: services talk over REST (e.g. clearance checks MMS for unreturned property) instead of sharing databases.
+- **Loose coupling**: services talk over REST instead of sharing databases.
 
 ---
 
@@ -349,8 +343,6 @@ unifedsamrt campus/
 │   │   │   │   ├── ProcurementOrdersTab.tsx
 │   │   │   │   ├── PropertyReturnsTab.tsx
 │   │   │   │   └── StockBinCardTab.tsx
-│   │   │   ├── clearance/           # 📝 Clearance UI (auth, forms, certificates, staff pages, payments, chat)
-│   │   │   ├── clinic/              # 🏥 Clinic management UI
 │   │   │   ├── AdminDashboard.tsx
 │   │   │   ├── AuditorDashboard.tsx
 │   │   │   ├── CampusMediaBroadcast.tsx
@@ -371,29 +363,66 @@ unifedsamrt campus/
 │   │   ├── context/                 # ThemeContext, LanguageContext
 │   │   ├── services/api.ts          # API client (JWT)
 │   │   ├── App.tsx · main.tsx · types.ts
-│   ├── .env · Dockerfile · package.json · vite.config.ts
+│   ├── .env · .gitignore · Dockerfile
+│   ├── eslint.config.js · index.html · package.json
+│   ├── tsconfig.json · tsconfig.app.json · tsconfig.node.json
+│   ├── vite.config.ts
+│   └── README.md
 │
 ├── unifiedbackend/                  # 🧠 Core Campus Service (Django)
-│   ├── App/                         # models · serializers · views · permissions · utils · urls
-│   ├── unifiedbackend/              # settings · urls · asgi · wsgi
-│   ├── media/
-│   ├── Dockerfile · manage.py · requirements.txt
+│   ├── App/                         # Main Django app (academic · MMS · clinic · media · AI)
+│   │   ├── management/              # Custom management commands
+│   │   ├── migrations/              # Database migrations
+│   │   ├── __init__.py
+│   │   ├── admin.py                 # Django admin registrations
+│   │   ├── apps.py                  # App configuration
+│   │   ├── models.py                # Database models
+│   │   ├── permissions.py           # Role-based permission classes
+│   │   ├── serializers.py           # DRF serializers
+│   │   ├── tests.py                 # Backend tests
+│   │   ├── urls.py                  # API routes
+│   │   ├── utils.py                 # Helper functions
+│   │   └── views.py                 # API views / business logic
+│   ├── media/                       # User-uploaded files (gitignored)
+│   ├── staticfiles/                 # Collected static files
+│   ├── unifiedbackend/              # Django project package
+│   │   ├── __init__.py
+│   │   ├── asgi.py
+│   │   ├── settings.py
+│   │   ├── urls.py
+│   │   └── wsgi.py
+│   ├── .env                         # Secrets (gitignored)
+│   ├── aiKnowledge.json             # Knowledge base for the AI assistant
+│   ├── db.sqlite3                   # Local dev database (gitignored)
+│   ├── Dockerfile
+│   ├── manage.py
+│   └── requirements.txt
 │
-├── clearance_backend/               # 📝 Clearance Service (Django)
-│   ├── accounts/                    # Users, auth, colleges, departments, buildings
-│   ├── admincsv/                    # Valid-students CSV registry (+ seed_data command)
-│   ├── apikeys/                     # API keys & key-based authentication
-│   ├── chat/                        # Chat rooms & messages
-│   ├── clearance_app/               # Clearance forms & workflow
-│   ├── payments/                    # Payment methods, records, dues
-│   ├── config/                      # Project settings
-│   ├── Dockerfile · entrypoint.sh · manage.py · requirements.txt
-│
-├── mms_backend/                     # 📦 MMS Service (Django)   ← adjust to your folder name
-└── clinic_backend/                  # 🏥 Clinic Service (Django) ← adjust to your folder name
+└── clearance_backend/               # 📝 Clearance Service (Django), see structure below
 ```
 
-> 📝 Folder names for the MMS and Clinic services are placeholders. Rename them to match your repository.
+<details>
+<summary><b>📝 Clearance Service, <code>clearance_backend/</code></b></summary>
+
+```
+clearance_backend/
+├── accounts/        # Users, auth, colleges, departments, buildings
+├── admincsv/        # Valid-students CSV registry (+ management/commands/seed_data.py)
+├── apikeys/         # API keys & key-based authentication (authentication.py)
+├── chat/            # Chat rooms & messages
+├── clearance_app/   # Clearance forms & workflow
+├── payments/        # Payment methods, records, dues
+├── config/          # Project settings (settings, urls, asgi, wsgi)
+├── media/           # Receipts, avatars, attachments (gitignored)
+├── staticfiles/     # Collected static files
+├── .dockerignore · .env · .env.example
+├── Dockerfile · entrypoint.sh
+└── manage.py · requirements.txt
+```
+
+Each app follows the standard layout: `migrations/`, `admin.py`, `apps.py`, `models.py`, `serializers.py`, `tests.py`, `urls.py`, `views.py`.
+
+</details>
 
 ---
 
@@ -428,7 +457,7 @@ python -m venv unifed
 source unifed/bin/activate          # Windows: unifed\Scripts\activate
 ```
 
-**Core Campus Service** (port 8000)
+**Core Campus Service** (port 8000; includes the MMS and Clinic modules)
 ```bash
 cd unifiedbackend
 pip install -r requirements.txt
@@ -447,12 +476,6 @@ python manage.py seed_data          # demo colleges, students and staff
 python manage.py runserver 8001
 ```
 
-**MMS Service** (port 8002) and **Clinic Service** (port 8003)
-```bash
-cd mms_backend && pip install -r requirements.txt && python manage.py migrate && python manage.py runserver 8002
-cd clinic_backend && pip install -r requirements.txt && python manage.py migrate && python manage.py runserver 8003
-```
-
 **Frontend** (port 5173)
 ```bash
 cd unifed_frontend
@@ -467,8 +490,6 @@ npm run dev
 | 🖥️ Frontend | http://localhost:5173 |
 | 🧠 Core API | http://localhost:8000/api |
 | 📝 Clearance API | http://localhost:8001/api |
-| 📦 MMS API | http://localhost:8002/api |
-| 🏥 Clinic API | http://localhost:8003/api |
 | 🛡️ Django Admin | http://localhost:8000/admin |
 
 > Ports are a suggested layout. Change them to match your `docker-compose.yml`, and update the frontend `.env` accordingly.
@@ -495,8 +516,6 @@ CORS_ALLOWED_ORIGINS=http://localhost:5173,http://localhost:3000
 ```env
 VITE_CORE_API_URL=http://localhost:8000/api/
 VITE_CLEARANCE_API_URL=http://localhost:8001/api/
-VITE_MMS_API_URL=http://localhost:8002/api/
-VITE_CLINIC_API_URL=http://localhost:8003/api/
 ```
 
 </details>
@@ -581,7 +600,7 @@ The `apikeys` app provides API key management and key-based authentication. See 
 </details>
 
 <details>
-<summary><b>📦 Material Management Service</b></summary>
+<summary><b>📦 Material Management (MMS module)</b></summary>
 
 > Replace these with your actual routes from the MMS `urls.py`.
 
@@ -602,7 +621,7 @@ The `apikeys` app provides API key management and key-based authentication. See 
 </details>
 
 <details>
-<summary><b>🏥 Clinic Management Service</b></summary>
+<summary><b>🏥 Clinic Management (module)</b></summary>
 
 > Replace these with your actual routes from the clinic `urls.py`.
 
