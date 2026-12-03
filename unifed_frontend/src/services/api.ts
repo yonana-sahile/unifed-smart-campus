@@ -789,7 +789,21 @@ export const getHazardousMaterials = (): Promise<any[]> => api.get('/mms/hazardo
 export const addHazardousMaterial = (h: any): Promise<any> => api.post('/mms/hazardous-materials/', h).then(r => r.data);
 export const getStockBinCards = (): Promise<any[]> => api.get('/mms/bin-cards/').then(r => unwrapList(r.data));
 export const getDepartmentBudgets = (): Promise<any[]> => api.get('/mms/budgets/').then(r => unwrapList(r.data));
-export const updateDepartmentBudget = (dept: string, b: number, y: string): Promise<any> => api.post('/mms/budgets/', { departmentName: dept, allocatedBudgetETB: b, fiscalYear: y }).then(r => r.data);
+
+// ✅ FIXED: Now sends all required fields to prevent 400 Bad Request
+export const updateDepartmentBudget = (dept: string, college: string, hod: string, b: number, y: string): Promise<any> =>
+  api.post('/mms/budgets/', {
+    departmentId: dept.toLowerCase().replace(/\s+/g, '_'),
+    departmentName: dept,
+    college: college,
+    fiscalYear: y,
+    allocatedBudgetETB: b,
+    utilizedBudgetETB: 0,
+    reservedBudgetETB: 0,
+    remainingBudgetETB: b,
+    hodApprover: hod
+  }).then(r => r.data);
+
 export const getDonationGrantAssets = (): Promise<any[]> => api.get('/mms/donations/').then(r => unwrapList(r.data));
 export const addDonationGrantAsset = (a: any): Promise<any> => api.post('/mms/donations/', a).then(r => r.data);
 
