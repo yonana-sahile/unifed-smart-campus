@@ -93,15 +93,50 @@ class UserViewSet(BaseViewSet):
             return [permissions.AllowAny()]
         return super().get_permissions()
 
+    def update(self, request, *args, **kwargs):
+        target = self.get_object()
+        user = request.user
+        if user.role not in ('ADMIN', 'REGISTRAR') and target.id != user.id:
+            return Response(
+                {'error': 'You can only update your own profile.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        target = self.get_object()
+        user = request.user
+        if user.role not in ('ADMIN', 'REGISTRAR') and target.id != user.id:
+            return Response(
+                {'error': 'You can only update your own profile.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().partial_update(request, *args, **kwargs)
+
     @action(detail=True, methods=['put'], permission_classes=[permissions.IsAuthenticated])
     def update_user(self, request, pk=None):
-        user = self.get_object()
-        serializer = UserSerializer(user, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        target_user = self.get_object()
+        current_user = request.user
 
+        if (
+            current_user.role not in ('ADMIN', 'REGISTRAR')
+            and target_user.id != current_user.id
+        ):
+            return Response(
+                {'error': 'You can only update your own profile.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = self.get_serializer(
+            target_user,
+            data=request.data,
+            partial=True,
+        )
+
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        return Response(serializer.data)
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def upload_avatar(self, request, pk=None):
         if request.user.role in ('ADMIN', 'REGISTRAR'):
@@ -420,21 +455,55 @@ class ExamViewSet(BaseViewSet):
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def push(self, request, pk=None):
         exam = self.get_object()
-        is_pushed = bool(request.data.get('is_pushed', True))
+        user = request.user
+
+        if user.role == 'INSTRUCTOR':
+            if exam.course.instructor_id != user.id:
+                return Response(
+                    {'error': 'You can only manage exams for your own courses.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        elif user.role == 'DEPARTMENT_HEAD':
+            user_department = (user.department or '').strip()
+            course_department = (exam.course.department or '').strip()
+
+            if (
+                not user_department
+                or not course_department
+                or user_department.casefold() != course_department.casefold()
+            ):
+                return Response(
+                    {'error': 'You can only manage exams in your department.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        elif user.role not in ('ADMIN', 'REGISTRAR', 'DEAN'):
+            return Response(
+                {'error': 'You are not authorized to publish or unpublish exams.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        is_pushed = request.data.get('is_pushed', True)
+
+        if not isinstance(is_pushed, bool):
+            return Response(
+                {'error': 'is_pushed must be true or false.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         exam.is_pushed = is_pushed
         exam.status = 'ACTIVE' if is_pushed else 'DRAFT'
+
         if is_pushed:
             exam.pushed_at = timezone.now()
             if not exam.created_by:
-                exam.created_by = request.user.full_name
+                exam.created_by = user.full_name
         else:
             exam.pushed_at = None
         exam.save()
 
         return Response(self.get_serializer(exam).data)
-
-
 # ---------- EXAM ATTEMPT ----------
 class ExamAttemptViewSet(BaseViewSet):
     serializer_class = ExamAttemptSerializer
@@ -1090,15 +1159,158 @@ class CampusMediaPostViewSet(BaseViewSet):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
-# ---------- ZOOM CLASS SESSION ----------
 
 # ---------- ZOOM CLASS SESSION ----------
 class ZoomClassSessionViewSet(BaseViewSet):
-    queryset = ZoomClassSession.objects.all().order_by('-start_time')
-    serializer_class = ZoomClassSessionSerializer
+    def get_queryset(self):
+        user = self.request.user
+        qs = ZoomClassSession.objects.all().order_by('-start_time')
+        if not user.is_authenticated:
+            return qs.none()
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN'):
+            return qs
 
+        if user.role == 'DEPARTMENT_HEAD':
+            department = (user.department or '').strip()
+            if not department:
+                return qs.none()
+
+            return qs.filter(
+                course__department__iexact=department
+            ).distinct()
+
+        if user.role == 'INSTRUCTOR':
+            return qs.filter(
+                Q(instructor=user) | Q(course__instructor=user)
+            ).distinct()
+        if user.role == 'STUDENT':
+            enrolled = Grade.objects.filter(student=user).values_list('course_id', flat=True)
+            admitted = ZoomClassAdmission.objects.filter(
+                student=user, status='ADMITTED'
+            ).values_list('session_id', flat=True)
+            return qs.filter(Q(course_id__in=enrolled) | Q(id__in=admitted)).distinct()
+        return qs.none()
+    serializer_class = ZoomClassSessionSerializer
+    def perform_create(self, serializer):
+        from rest_framework.exceptions import PermissionDenied
+
+        user = self.request.user
+        course = serializer.validated_data.get('course')
+
+        if user.role == 'INSTRUCTOR':
+            if not course:
+                raise PermissionDenied(
+                    'You must select a course to create a classroom.'
+                )
+
+            if course.instructor_id != user.id:
+                raise PermissionDenied(
+                    'You can only create classrooms for your own courses.'
+                )
+
+            serializer.save(
+                instructor=user,
+                instructor_name=user.full_name,
+            )
+            return
+
+        if user.role == 'DEPARTMENT_HEAD':
+            if not course:
+                raise PermissionDenied(
+                    'You must select a course to create a classroom.'
+                )
+
+            user_department = (user.department or '').strip()
+            course_department = (course.department or '').strip()
+
+            if (
+                not user_department
+                or not course_department
+                or user_department.casefold() != course_department.casefold()
+            ):
+                raise PermissionDenied(
+                    'You cannot create a classroom for another department.'
+                )
+
+            serializer.save(
+                instructor=user,
+                instructor_name=user.full_name,
+            )
+            return
+
+        if user.role in ('ADMIN', 'REGISTRAR'):
+            serializer.save()
+            return
+
+        raise PermissionDenied(
+            'You are not authorized to create classroom sessions.'
+        )
     MAX_PDF_SIZE = 20 * 1024 * 1024  # 20 MB
     MAX_RECORDING_SIZE = 250 * 1024 * 1024  # 250 MB
+
+    def perform_update(self, serializer):
+        from rest_framework.exceptions import PermissionDenied
+
+        user = self.request.user
+        course = serializer.validated_data.get(
+            'course',
+            serializer.instance.course,
+        )
+
+        if user.role == 'INSTRUCTOR':
+            if not course or course.instructor_id != user.id:
+                raise PermissionDenied(
+                    'You can only assign classrooms to your own courses.'
+                )
+
+        elif user.role == 'DEPARTMENT_HEAD':
+            user_department = (user.department or '').strip()
+            course_department = (
+                (course.department or '').strip() if course else ''
+            )
+
+            if (
+                not user_department
+                or not course_department
+                or user_department.casefold() != course_department.casefold()
+            ):
+                raise PermissionDenied(
+                    'You can only assign classrooms to courses in your department.'
+                )
+
+        elif user.role not in ('ADMIN', 'REGISTRAR'):
+            raise PermissionDenied(
+                'You are not authorized to update classroom sessions.'
+            )
+
+        serializer.save()
+    def update(self, request, *args, **kwargs):
+        session = self.get_object()
+        if not self._can_manage_presentation(request.user, session):
+            return Response(
+                {'error': 'You are not allowed to edit this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        session = self.get_object()
+        if not self._can_manage_presentation(request.user, session):
+            return Response(
+                {'error': 'You are not allowed to edit this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().partial_update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        session = self.get_object()
+        if not self._can_manage_presentation(request.user, session):
+            return Response(
+                {'error': 'You are not allowed to delete this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().destroy(request, *args, **kwargs)
+
 
     def _can_manage_presentation(self, user, session):
         role = getattr(user, 'role', None)
@@ -1116,20 +1328,19 @@ class ZoomClassSessionViewSet(BaseViewSet):
             )
 
         if role == 'DEPARTMENT_HEAD':
-            if session.instructor_id == user.id:
-                return True
+            user_department = (user.department or '').strip()
+            course_department = (
+                (session.course.department or '').strip()
+                if session.course_id else ''
+            )
 
-            if session.course is not None:
-                user_department = (getattr(user, 'department', '') or '').strip()
-                course_department = (session.course.department or '').strip()
-
-                return (
-                    bool(user_department)
-                    and user_department.lower() == course_department.lower()
-                )
+            return bool(
+                user_department
+                and course_department
+                and user_department.casefold() == course_department.casefold()
+            )
 
         return False
-
     def _check_presentation_permission(self, request, session):
         if not self._can_manage_presentation(request.user, session):
             return Response(
@@ -1139,6 +1350,228 @@ class ZoomClassSessionViewSet(BaseViewSet):
                 status=status.HTTP_403_FORBIDDEN,
             )
         return None
+
+    def _can_join_classroom(self, user, session):
+        if self._can_manage_presentation(user, session):
+            return True
+        return (
+            user.role == 'STUDENT'
+            and ZoomClassAdmission.objects.filter(
+                session=session,
+                student=user,
+                status='ADMITTED',
+            ).exists()
+        )
+
+    def _classroom_participant(self, user, session):
+        is_moderator = self._can_manage_presentation(user, session)
+        name = (
+            getattr(user, 'full_name', '')
+            or user.get_full_name()
+            or user.username
+        )
+        return {
+            'id': str(user.pk),
+            'name': name,
+            'role': 'INSTRUCTOR' if is_moderator else 'STUDENT',
+        }
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='attend',
+    )
+    def attend(self, request, pk=None):
+        session = self.get_object()
+        if not self._can_join_classroom(request.user, session):
+            return Response(
+                {'error': 'You are not authorized to join this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if session.status not in ('UPCOMING', 'LIVE'):
+            return Response(
+                {'error': 'This classroom is not available.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        participant = self._classroom_participant(request.user, session)
+        with transaction.atomic():
+            session = ZoomClassSession.objects.select_for_update().get(pk=session.pk)
+            if session.status not in ('UPCOMING', 'LIVE'):
+                return Response(
+                    {'error': 'This classroom is no longer available.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            attendees = list(session.active_attendees or [])
+            attendee = next(
+                (
+                    item for item in attendees
+                    if isinstance(item, dict)
+                    and str(item.get('id')) == participant['id']
+                ),
+                None,
+            )
+            if attendee is None:
+                attendee = {
+                    **participant,
+                    'joinedAt': timezone.localtime().strftime('%H:%M'),
+                    'isMuted': True,
+                    'isVideoOn': False,
+                    'isHandRaised': False,
+                }
+                attendees.append(attendee)
+            else:
+                attendee.update(participant)
+
+            session.active_attendees = attendees
+            session.save(update_fields=['active_attendees', 'updated_at'])
+
+        return Response({'active_attendees': attendees})
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='leave-class',
+    )
+    def leave_class(self, request, pk=None):
+        session = self.get_object()
+        if not self._can_join_classroom(request.user, session):
+            return Response(
+                {'error': 'You are not authorized to leave this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        participant_id = str(request.user.pk)
+        with transaction.atomic():
+            session = ZoomClassSession.objects.select_for_update().get(pk=session.pk)
+            attendees = [
+                attendee for attendee in (session.active_attendees or [])
+                if not (
+                    isinstance(attendee, dict)
+                    and str(attendee.get('id')) == participant_id
+                )
+            ]
+            session.active_attendees = attendees
+            session.save(update_fields=['active_attendees', 'updated_at'])
+
+        return Response({'active_attendees': attendees})
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='chat',
+    )
+    def classroom_chat(self, request, pk=None):
+        session = self.get_object()
+        if not self._can_join_classroom(request.user, session):
+            return Response(
+                {'error': 'You are not authorized to send messages in this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        message_text = request.data.get('message')
+        if not isinstance(message_text, str) or not message_text.strip():
+            return Response(
+                {'error': 'A non-empty message is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        message_text = message_text.strip()
+        if len(message_text) > 2000:
+            return Response(
+                {'error': 'Messages cannot exceed 2000 characters.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        participant = self._classroom_participant(request.user, session)
+        message = {
+            'id': str(uuid.uuid4()),
+            'senderId': participant['id'],
+            'senderName': participant['name'],
+            'senderRole': participant['role'],
+            'message': message_text,
+            'timestamp': timezone.localtime().strftime('%H:%M'),
+        }
+        with transaction.atomic():
+            session = ZoomClassSession.objects.select_for_update().get(pk=session.pk)
+            messages = list(session.chat_messages or [])
+            messages.append(message)
+            session.chat_messages = messages
+            session.save(update_fields=['chat_messages', 'updated_at'])
+
+        return Response({'ok': True, 'message': message})
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='hand',
+    )
+    def set_classroom_hand(self, request, pk=None):
+        session = self.get_object()
+        if not self._can_join_classroom(request.user, session):
+            return Response(
+                {'error': 'You are not authorized to update your hand in this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        raised = request.data.get('raised')
+        if not isinstance(raised, bool):
+            return Response(
+                {'error': 'raised must be a boolean.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        participant_id = str(request.user.pk)
+        with transaction.atomic():
+            session = ZoomClassSession.objects.select_for_update().get(pk=session.pk)
+            attendees = list(session.active_attendees or [])
+            attendee = next(
+                (
+                    item for item in attendees
+                    if isinstance(item, dict)
+                    and str(item.get('id')) == participant_id
+                ),
+                None,
+            )
+            if attendee is None:
+                return Response(
+                    {'error': 'Join the classroom before changing your raised hand.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            attendee['isHandRaised'] = raised
+            session.active_attendees = attendees
+            session.save(update_fields=['active_attendees', 'updated_at'])
+
+        return Response({'isHandRaised': raised})
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='lower-hands',
+    )
+    def lower_classroom_hands(self, request, pk=None):
+        session = self.get_object()
+        if not self._can_manage_presentation(request.user, session):
+            return Response(
+                {'error': 'You are not allowed to lower hands in this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        with transaction.atomic():
+            session = ZoomClassSession.objects.select_for_update().get(pk=session.pk)
+            attendees = list(session.active_attendees or [])
+            for attendee in attendees:
+                if isinstance(attendee, dict):
+                    attendee['isHandRaised'] = False
+            session.active_attendees = attendees
+            session.save(update_fields=['active_attendees', 'updated_at'])
+
+        return Response({'active_attendees': attendees})
 
     @action(
         detail=True,
@@ -1446,14 +1879,14 @@ class ZoomClassSessionViewSet(BaseViewSet):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        if session.status == 'COMPLETED':
-            return Response(
-                {'error': 'This classroom session has already been completed.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         if session.status == 'LIVE':
             return Response(self.get_serializer(session).data)
+
+        if session.status != 'UPCOMING':
+            return Response(
+                {'error': 'Only upcoming classroom sessions can be started.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         session.status = 'LIVE'
         session.save(update_fields=['status', 'updated_at'])
@@ -1477,9 +1910,14 @@ class ZoomClassSessionViewSet(BaseViewSet):
         if session.status == 'COMPLETED':
             return Response(self.get_serializer(session).data)
 
-        if session.status != 'LIVE':
+        if session.status not in ('UPCOMING', 'LIVE'):
             return Response(
-                {'error': 'Only a live classroom session can be ended.'},
+                {
+                    'error': (
+                        'Only an upcoming or live classroom session can be '
+                        f'ended. Current status: {session.status}'
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -1487,6 +1925,128 @@ class ZoomClassSessionViewSet(BaseViewSet):
         session.save(update_fields=['status', 'updated_at'])
 
         return Response(self.get_serializer(session).data)
+
+    # ---------- JAAS SECURE MEETING TOKEN ----------
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path='jaas-token',
+    )
+    def jaas_token(self, request, pk=None):
+        import hashlib
+        import hmac
+        import jwt
+
+        session = self.get_object()
+        user = request.user
+
+        # Only authorized classroom managers or admitted students may join.
+        is_moderator = self._can_manage_presentation(user, session)
+
+        if user.role == 'STUDENT':
+            admission = ZoomClassAdmission.objects.filter(
+                session=session,
+                student=user,
+                status='ADMITTED',
+            ).first()
+
+            if not admission:
+                return Response(
+                    {'error': 'You must be admitted before joining this classroom.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+        elif not is_moderator:
+            return Response(
+                {'error': 'You are not authorized to join this classroom.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if session.status not in ('UPCOMING', 'LIVE'):
+            return Response(
+                {'error': 'This classroom is not available.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            app_id = settings.JAAS_APP_ID
+            api_key_id = settings.JAAS_API_KEY_ID
+            print("[JAAS DEBUG] SETTINGS KEY ID:", api_key_id)
+            ttl = int(settings.JAAS_TOKEN_TTL_SECONDS)
+
+            # Stable, private room name derived from the Django secret.
+            room_digest = hmac.new(
+                settings.SECRET_KEY.encode('utf-8'),
+                f'jaas-room:{session.pk}'.encode('utf-8'),
+                hashlib.sha256,
+            ).hexdigest()[:32]
+
+            room_name = f'mau-class-{session.pk}-{room_digest}'
+
+            with open(
+                settings.JAAS_PRIVATE_KEY_PATH,
+                'r',
+                encoding='utf-8',
+            ) as key_file:
+                private_key = key_file.read()
+
+            now = timezone.now()
+            expires_at = now + timedelta(seconds=ttl)
+
+
+            payload = {
+                'aud': 'jitsi',
+                'iss': 'chat',
+                'sub': app_id,
+                'room': room_name,
+                'iat': int(now.timestamp()),
+                'nbf': int(now.timestamp()) - 5,
+                'exp': int(expires_at.timestamp()),
+                'context': {
+                    'user': {
+                        'id': str(user.pk),
+                        'name': (
+                            getattr(user, 'full_name', '')
+                            or user.get_full_name()
+                            or user.username
+                        ),
+                        'email': user.email or '',
+                        'avatar': getattr(user, 'avatar_url', '') or '',
+                        'moderator': 'true' if is_moderator else 'false',
+                    },
+                    'features': {},
+                },
+            }
+
+            meeting_token = jwt.encode(
+                payload,
+                private_key,
+                algorithm='RS256',
+                headers={
+                    'kid': api_key_id,
+                    'typ': 'JWT',
+                },
+            )
+
+            print(
+                "[JAAS DEBUG] GENERATED JWT KID:",
+                jwt.get_unverified_header(meeting_token).get("kid")
+            )
+
+            return Response({
+                'app_id': app_id,
+                'room_name': room_name,
+                'jwt': meeting_token,
+                'expires_at': expires_at.isoformat(),
+                'moderator': is_moderator,
+            })
+
+        except Exception as e:
+            print("[JAAS DEBUG] TOKEN GENERATION ERROR:", repr(e))
+            return Response(
+                {'error': 'Unable to generate the classroom meeting token.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
     # ---------- WAITING ROOM / STUDENT ADMISSION ----------
 
@@ -1560,11 +2120,15 @@ class ZoomClassSessionViewSet(BaseViewSet):
 
         return Response(
             {
-                'message': (
-                    'Admission request submitted.'
-                    if created or admission.status == 'WAITING'
-                    else 'Your admission status is already available.'
-                ),
+'message': (
+    'Admission request submitted.'
+    if created
+    else (
+        'Your admission request is waiting.'
+        if admission.status == 'WAITING'
+        else 'Your admission status is already available.'
+    )
+),
                 'admission': ZoomClassAdmissionSerializer(admission).data,
             },
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
@@ -1641,11 +2205,6 @@ class ZoomClassSessionViewSet(BaseViewSet):
                 {'error': 'You are not allowed to manage this classroom.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if session.status not in ('UPCOMING', 'LIVE'):
-            return Response(
-                {'error': 'Admission decisions are not allowed for this classroom.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
         admission_id = request.data.get('admission_id')
 
         if not admission_id:
@@ -1655,6 +2214,18 @@ class ZoomClassSessionViewSet(BaseViewSet):
             )
 
         with transaction.atomic():
+            session = (
+                ZoomClassSession.objects
+                .select_for_update()
+                .get(pk=session.pk)
+            )
+
+            if session.status not in ('UPCOMING', 'LIVE'):
+                return Response(
+                    {'error': 'Admission decisions are not allowed for this classroom.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             admission = (
                 ZoomClassAdmission.objects
                 .select_for_update()
@@ -1705,11 +2276,6 @@ class ZoomClassSessionViewSet(BaseViewSet):
                 {'error': 'You are not allowed to manage this classroom.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if session.status not in ('UPCOMING', 'LIVE'):
-            return Response(
-                {'error': 'Admission decisions are not allowed for this classroom.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
         admission_id = request.data.get('admission_id')
 
         if not admission_id:
@@ -1719,6 +2285,18 @@ class ZoomClassSessionViewSet(BaseViewSet):
             )
 
         with transaction.atomic():
+            session = (
+                ZoomClassSession.objects
+                .select_for_update()
+                .get(pk=session.pk)
+            )
+
+            if session.status not in ('UPCOMING', 'LIVE'):
+                return Response(
+                    {'error': 'Admission decisions are not allowed for this classroom.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             admission = (
                 ZoomClassAdmission.objects
                 .select_for_update()

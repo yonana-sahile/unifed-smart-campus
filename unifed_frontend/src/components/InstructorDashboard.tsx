@@ -1,10 +1,9 @@
-import { useState, useEffect, ChangeEvent, FormEvent } from "react";
+import { useState, useEffect, ChangeEvent } from "react";
 import {
-  User, Course, CourseMaterial, Announcement, Assignment, Submission, Exam, ExamAttempt, Grade, Question,
-  MaterialInventoryItem, MaterialRequisition
+  User, Course, CourseMaterial, Announcement, Assignment, Submission, Exam, ExamAttempt, Grade, Question
 } from "../types";
 import { CampusDatabase } from "../services/api";
-import { UniversityTopBar, AcademicFooter, UniversitySeal } from "./UniversityHeader";
+import { UniversityTopBar, AcademicFooter } from "./UniversityHeader";
 import { SmartCampusFacilities } from "./SmartCampusFacilities";
 import { SmartCampusAlerts } from "./SmartCampusAlerts";
 import { CourseMaterialModal } from "./CourseMaterialModal";
@@ -15,16 +14,17 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { DashboardTab } from "./DashboardTab";
 import { useInstructorNotifications } from "../hooks/useInstructorNotifications";
 import {
-  BookOpen, FileText, PlusCircle, Award, AlertTriangle, Users, Volume2, Calendar, CheckCircle2,
-  ChevronRight, Activity, BrainCircuit, Sparkles, Send, Trash, Layout, Check, Shield, Cpu,
-  Radio, Video, Clock, Upload, Eye, Download, Play, Pause, HelpCircle, CheckCircle, FileUp,
-  FilePlus, Copy, Rocket, CheckSquare, Layers, Search, Filter, Plus, ListChecks, X,
-  Package, Boxes, Printer
+  FileText, PlusCircle, Award, AlertTriangle, Users, Volume2, CheckCircle2,
+  ChevronRight, Activity, BrainCircuit, Sparkles, Send, Trash, Layout, Check, Cpu,
+  Radio, Video, Clock, Upload, Eye, Download, FileUp,
+  FilePlus, CheckSquare, Plus, ListChecks, X, Boxes
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { InstructorZoomManager } from "./InstructorZoomManager";
 import { InstructorAttendanceManager } from "./InstructorAttendanceManager";
-
+import { StoreRequisitionsTab } from "./StoreRequisitionsTab";
+import { findAttendance, normalizeId, toApiId, computeContinuousAssessment, createQuestionsWithRollback, defaultDueDate, validateUpload } from "../utils/instructorUtils";
+import { ATTENDANCE_MINIMUM, EXAM_CATEGORIES, type ExamCategory } from "../utils/instructorConstants";
 interface InstructorDashboardProps {
   user: User;
   onLogout: () => void;
@@ -33,7 +33,7 @@ interface InstructorDashboardProps {
 type ConfirmAction =
   | { kind: "delete-material"; materialId: string; title: string }
   | { kind: "delete-exam"; examId: string; title: string }
-  | { kind: "override-attendance"; gradeId: string; studentName: string }
+  | { kind: "override-attendance"; gradeId: string; studentName: string; percentage: number }
   | { kind: "toggle-exam-push"; examId: string; examTitle: string; nextPushed: boolean }
   | null;
 
@@ -65,12 +65,12 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const [newAnnounceContent, setNewAnnounceContent] = useState("");
 
   const [newAssignTitle, setNewAssignTitle] = useState("");
-  const [newAssignDueDate, setNewAssignDueDate] = useState("2026-07-15T23:59");
+  const [newAssignDueDate, setNewAssignDueDate] = useState(defaultDueDate);
   const [newAssignDesc, setNewAssignDesc] = useState("");
 
   const [examSubTab, setExamSubTab] = useState<"author" | "manage" | "ai">("author");
   const [authorExamTitle, setAuthorExamTitle] = useState("");
-  const [authorExamCategory, setAuthorExamCategory] = useState<"MID_EXAM" | "FINAL_EXAM" | "QUIZ" | "PRACTICE">("MID_EXAM");
+  const [authorExamCategory, setAuthorExamCategory] = useState<ExamCategory>("MID_EXAM");
   const [authorExamDuration, setAuthorExamDuration] = useState<number>(30);
   const [authorExamInstructions, setAuthorExamInstructions] = useState("Answer all questions carefully. The countdown timer runs in real-time. Continuous auto-save is enabled.");
   const [authorQuestions, setAuthorQuestions] = useState<Question[]>([
@@ -119,23 +119,11 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     }
   ]);
   const [selectedExamForSubmissions, setSelectedExamForSubmissions] = useState<Exam | null>(null);
-
-  const [newExamTitle, setNewExamTitle] = useState("");
-  const [newExamDuration, setNewExamDuration] = useState(45);
-  const [newExamInstructions, setNewExamInstructions] = useState("");
-
   const [smartTopic, setSmartTopic] = useState("");
   const [smartQty, setSmartQty] = useState(4);
   const [smartDifficulty, setSmartDifficulty] = useState("Medium");
   const [generatingExam, setGeneratingExam] = useState(false);
   const [generatedQuestions, setGeneratedQuestions] = useState<any[]>([]);
-
-  const [attendanceDate, setAttendanceDate] = useState(new Date().toISOString().split("T")[0]);
-  const [attendanceMap, setAttendanceMap] = useState<{ [studentId: string]: boolean }>({
-    "U_ST01": true,
-    "U_ST02": true,
-    "U_ST03": false
-  });
 
   const [attendanceRecords, setAttendanceRecords] = useState<any[]>([]);
   const [editingAttendance, setEditingAttendance] = useState<any | null>(null);
@@ -154,19 +142,6 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     { id: string; studentId: string; name: string }[]
   >([]);
   const [loadingStudents, setLoadingStudents] = useState(false);
-
-  // ✅ NEW: Store Requisitions State
-  const [storeCatalog, setStoreCatalog] = useState<MaterialInventoryItem[]>([]);
-  const [myStoreRequisitions, setMyStoreRequisitions] = useState<MaterialRequisition[]>([]);
-  const [showNewRequisitionModal, setShowNewRequisitionModal] = useState(false);
-  const [activeRequisitionVoucher, setActiveRequisitionVoucher] = useState<MaterialRequisition | null>(null);
-
-  // New Requisition Form State
-  const [reqPurpose, setReqPurpose] = useState("Course Lab Practical Sessions & Hardware Prototyping");
-  const [reqUrgency, setReqUrgency] = useState<"ROUTINE" | "URGENT" | "CRITICAL">("ROUTINE");
-  const [reqSelectedItemId, setReqSelectedItemId] = useState("");
-  const [reqItemQty, setReqItemQty] = useState<number>(5);
-  const [reqRemarks, setReqRemarks] = useState("");
 
   // ✅ NEW: unified confirm dialog state
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
@@ -197,29 +172,13 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       const data = await CampusDatabase.getExamAttempts();
       setExamAttempts(Array.isArray(data) ? data : []);
     };
-    // ✅ NEW: Listen for requisition and inventory changes
-    const handleRequisitionsChange = async () => {
-      const data = await CampusDatabase.getMaterialRequisitions();
-      setMyStoreRequisitions(
-        data.filter(
-          (r) => r.requesterId === user.id || r.department.toLowerCase().includes(user.department?.toLowerCase() || "software")
-        )
-      );
-      setStoreCatalog(CampusDatabase.getInventoryItems());
-    };
-
     window.addEventListener("uscms_materials_changed", handleMaterialsChange);
     window.addEventListener("uscms_exams_changed", handleExamsChange);
     window.addEventListener("uscms_exam_attempts_changed", handleAttemptsChange);
-    window.addEventListener("uscms_requisitions_changed", handleRequisitionsChange);
-    window.addEventListener("uscms_inventory_changed", handleRequisitionsChange);
-
     return () => {
       window.removeEventListener("uscms_materials_changed", handleMaterialsChange);
       window.removeEventListener("uscms_exams_changed", handleExamsChange);
       window.removeEventListener("uscms_exam_attempts_changed", handleAttemptsChange);
-      window.removeEventListener("uscms_requisitions_changed", handleRequisitionsChange);
-      window.removeEventListener("uscms_inventory_changed", handleRequisitionsChange);
     };
   }, [user.id, user.department]);
 
@@ -258,14 +217,15 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     try {
       const coursesData = await CampusDatabase.getCourses();
       const allCourses = Array.isArray(coursesData) ? coursesData : [];
-      const normalizeId = (v: any) => String(v ?? "").replace(/^U_/, "");
       const myCourses = allCourses.filter(
         (c) => normalizeId(c.instructorId) === normalizeId(user.id)
       );
       setCourses(myCourses);
       const firstCourse = myCourses[0];
       if (firstCourse) {
-        setSelectedCourseId(String(firstCourse.id));
+               setSelectedCourseId((prev) =>
+          myCourses.some((c) => String(c.id) === prev) ? prev : String(firstCourse.id)
+        );
       }
     } catch (err) {
       console.error("❌ [loadData] Failed to load courses:", err);
@@ -275,8 +235,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     try {
       const [
         materialsData, announcementsData, assignmentsData,
-        submissionsData, examsData, gradesData, attemptsData, attendanceData,
-        reqData, catalogData
+        submissionsData, examsData, gradesData, attemptsData, attendanceData
       ] = await Promise.all([
         CampusDatabase.getMaterials().catch(() => []),
         CampusDatabase.getAnnouncements().catch(() => []),
@@ -286,8 +245,6 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         CampusDatabase.getGrades().catch(() => []),
         CampusDatabase.getExamAttempts().catch(() => []),
         CampusDatabase.getAttendance().catch(() => []),
-        CampusDatabase.getMaterialRequisitions().catch(() => []),
-        Promise.resolve(CampusDatabase.getInventoryItems())
       ]);
 
       setMaterials(Array.isArray(materialsData) ? materialsData : []);
@@ -298,14 +255,6 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       setGrades(Array.isArray(gradesData) ? gradesData : []);
       setExamAttempts(Array.isArray(attemptsData) ? attemptsData : []);
       setAttendanceRecords(Array.isArray(attendanceData) ? attendanceData : []);
-
-      // ✅ NEW: Set Requisitions Data
-      setMyStoreRequisitions(
-        reqData.filter(
-          (r: any) => r.requesterId === user.id || r.department.toLowerCase().includes(user.department?.toLowerCase() || "software")
-        )
-      );
-      setStoreCatalog(catalogData);
     } catch (err) {
       console.error("❌ [loadData] Failed to load secondary data:", err);
     }
@@ -372,7 +321,12 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const handleMaterialFileUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
+    const uploadError = validateUpload(file);
+    if (uploadError) {
+      notify.error("Invalid file", uploadError);
+      e.target.value = "";
+      return;
+    }
     const sizeInMb = (file.size / (1024 * 1024)).toFixed(1);
     const formattedSize = file.size >= 1024 * 1024 ? `${sizeInMb} MB` : `${Math.round(file.size / 1024)} KB`;
 
@@ -592,27 +546,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     const totalMarks = authorQuestions.reduce((sum, q) => sum + (q.marks || 5), 0);
 
     try {
-      const questionIds: number[] = [];
-      for (const q of authorQuestions) {
-        const createdQ: any = await CampusDatabase.addQuestion({
-          question_text: q.questionText,
-          question_type: q.questionType,
-          options: q.options,
-          correct_answer: q.correctAnswer,
-          marks: q.marks || 5,
-        });
-        if (createdQ?.id) questionIds.push(Number(createdQ.id));
-      }
-
-      if (questionIds.length === 0) {
-        notify.error("Question creation failed", "Please check the form and try again.");
-        return;
-      }
-
+     const questionIds = await createQuestionsWithRollback(CampusDatabase, authorQuestions);
       const created: any = await CampusDatabase.createExam({
-        course:
-          parseInt(String(activeCourse.id).replace(/\D/g, "")) ||
-          activeCourse.id,
+        course: toApiId(activeCourse.id),
         course_title: activeCourse.courseTitle,
         exam_title: authorExamTitle,
         exam_date: new Date().toISOString(),
@@ -625,7 +561,6 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         created_by: user.fullName,
         category: authorExamCategory,
       });
-
       const normalized: Exam = {
         id: String(created?.id ?? "EX_" + Date.now()),
         courseId: String(created?.course ?? activeCourse.id),
@@ -679,7 +614,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       kind: "toggle-exam-push",
       examId: exam.id,
       examTitle: exam.examTitle,
-      nextPushed: !exam.isPushed,
+      nextPushed: !(exam.isPushed || exam.status === "ACTIVE"),
     });
   };
 
@@ -802,15 +737,20 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         status: updatedSub?.status ?? "GRADED",
       };
       setSubmissions((prev) => prev.map((s) => (s.id === normalizedSub.id ? normalizedSub : s)));
-
+      const nextSubs = submissions.map((s) => (s.id === normalizedSub.id ? normalizedSub : s));
       const currentGrades = await CampusDatabase.getGrades();
       const gradeList = Array.isArray(currentGrades) ? currentGrades : [];
       const studentGrade = gradeList.find(
-        (g) => g.studentId === selectedSubmission.studentId && g.courseId === selectedSubmission.courseId
+        (g) => normalizeId(g.studentId) === normalizeId(selectedSubmission.studentId) && String(g.courseId) === String(selectedSubmission.courseId)
       );
 
       if (studentGrade) {
-        const nextCAScore = parseFloat(((gradingScore / 100) * 50).toFixed(1));
+        const nextCAScore = computeContinuousAssessment(
+          nextSubs,
+          assignments,
+          selectedSubmission.studentId,
+          selectedSubmission.courseId
+        );
         const updatedGrade: any = await CampusDatabase.updateGrade(studentGrade.id, {
           continuous_assessment_score: nextCAScore,
         });
@@ -858,21 +798,21 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     const gradeObj = grades.find((g) => g.id === gradeId);
     if (!gradeObj) return;
 
-    const needsAttendanceOverride =
-      gradeObj.studentName.includes("Tarekegn") || gradeObj.studentId === "U_ST03";
+    const rec = findAttendance(attendanceRecords, gradeObj.studentId, gradeObj.courseId);
+    const pct = rec ? Number(rec.attendancePercentage) : null;
 
-    if (needsAttendanceOverride) {
+    if (pct !== null && pct < ATTENDANCE_MINIMUM) {
       setConfirmAction({
         kind: "override-attendance",
         gradeId,
         studentName: gradeObj.studentName,
+        percentage: pct,
       });
       return;
     }
 
     executeSubmitFinalGrade(gradeId);
   };
-
   const executeSubmitFinalGrade = async (gradeId: string) => {
     const gradeObj = grades.find((g) => g.id === gradeId);
     if (!gradeObj) return;
@@ -952,25 +892,14 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     const totalMarks = generatedQuestions.reduce((sum, q) => sum + (q.marks || 5), 0);
 
     try {
-      const questionIds: number[] = [];
-      for (const q of generatedQuestions) {
-        const createdQ: any = await CampusDatabase.addQuestion({
-          question_text: q.questionText,
-          question_type: q.questionType || "MCQ",
-          options: q.options || [],
-          correct_answer: q.correctAnswer,
-          marks: q.marks || 5,
-        });
-        if (createdQ?.id) questionIds.push(Number(createdQ.id));
-      }
-
+      const questionIds = await createQuestionsWithRollback(CampusDatabase, generatedQuestions);
       if (questionIds.length === 0) {
         notify.error("No questions saved", "Please try again.");
         return;
       }
 
       const created: any = await CampusDatabase.createExam({
-        course: parseInt(String(activeCourse.id).replace(/\D/g, "")) || activeCourse.id,
+course: toApiId(activeCourse.id),
         course_title: activeCourse.courseTitle,
         exam_title: `Smart Exam: ${smartTopic} (${smartDifficulty})`,
         exam_date: new Date(Date.now() + 86400000).toISOString(),
@@ -978,7 +907,10 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         total_marks: totalMarks,
         instructions: "This exam was dynamically modeled using the server-side AI engine. All standard testing regulations apply.",
         question_ids: questionIds,
-        status: "SCHEDULED",
+        status: "DRAFT",
+        is_pushed: false,
+        created_by: user.fullName,
+        category: "QUIZ",
       });
 
       const normalized: Exam = {
@@ -991,10 +923,10 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         totalMarks: created?.total_marks ?? totalMarks,
         instructions: created?.instructions ?? "",
         questions: generatedQuestions,
-        status: created?.status ?? "SCHEDULED",
+status: created?.status ?? "DRAFT",
         isPushed: false,
         createdBy: created?.created_by ?? user.fullName,
-        category: "EXAM",
+       category: "QUIZ",
       };
       setExams((prev) => [normalized, ...prev]);
 
@@ -1032,12 +964,11 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         attended_sessions: attendedInput,
         total_sessions: totalInput,
         attendance_percentage: parseFloat(percentage.toFixed(2)),
-        meets_minimum: percentage >= 80,
+       meets_minimum: percentage >= ATTENDANCE_MINIMUM,
       });
 
       const refreshed = await CampusDatabase.getAttendance();
       setAttendanceRecords(Array.isArray(refreshed) ? refreshed : []);
-
       await CampusDatabase.addAuditLog(
         user.id,
         user.fullName,
@@ -1102,60 +1033,6 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       setCalculatingPredictor(false);
     }
   };
-
-  // ✅ NEW: Submit Material Requisition
-  const handleSubmitStoreRequisition = (e: FormEvent) => {
-    e.preventDefault();
-    if (!reqSelectedItemId) {
-      alert("Please choose an item from the university store catalog.");
-      return;
-    }
-    const itemObj = storeCatalog.find((i) => i.id === reqSelectedItemId);
-    if (!itemObj) return;
-
-    const newReq: MaterialRequisition = {
-      id: "REQ_" + Date.now(),
-      requisitionNumber: `REQ-2026-${Math.floor(Math.random() * 9000 + 1000)}`,
-      requesterId: user.id,
-      requesterName: user.fullName,
-      requesterRole: user.role,
-      department: user.department || "Software Engineering",
-      requestedDate: new Date().toISOString().split("T")[0],
-      urgency: reqUrgency,
-      purpose: reqPurpose.trim() || `Course Materials for ${getActiveCourse()?.courseCode || "Department"}`,
-      items: [
-        {
-          itemId: itemObj.id,
-          itemCode: itemObj.itemCode,
-          itemName: itemObj.name,
-          quantityRequested: Number(reqItemQty),
-          unit: itemObj.unit
-        }
-      ],
-      status: "PENDING_APPROVAL",
-      remarks: reqRemarks.trim() || undefined
-    };
-
-    // Using Mock function from API
-    CampusDatabase.addMaterialRequisition(newReq);
-
-    setMyStoreRequisitions([newReq, ...myStoreRequisitions]);
-    setShowNewRequisitionModal(false);
-    setReqRemarks("");
-
-    CampusDatabase.addAuditLog(
-      user.id,
-      user.fullName,
-      "INSTRUCTOR",
-      "Submit Store Requisition",
-      "MaterialRequisition",
-      newReq.id,
-      `Submitted Model 20 Requisition ${newReq.requisitionNumber} for ${itemObj.name} (${reqItemQty} ${itemObj.unit}) to Property & Store Administration.`
-    );
-
-    alert(`Model 20 Requisition ${newReq.requisitionNumber} submitted to Store Manager! Status: PENDING_APPROVAL`);
-  };
-
   const navItems = [
     { id: "dashboard", label: "Bulletin & Syllabus", shortLabel: "Bulletin", Icon: Layout },
     { id: "zoom", label: "Zoom Live Teaching", shortLabel: "Zoom Live", Icon: Video, isZoom: true },
@@ -1186,7 +1063,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         user={user}
         onLogout={onLogout}
         portalTitle="Faculty Academic Management Console"
-        portalSubtitle="Department of Software Engineering • Academic Staff Directorate"
+        portalSubtitle={`${user.department || "Academic Staff"} • Academic Staff Directorate`}
         badgeText={user.department ? `${user.department} FACULTY` : "FACULTY"}
         badgeType="faculty"
         onToggleMobileNav={() => setIsMobileNavOpen((prev) => !prev)}
@@ -1305,7 +1182,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
               </nav>
 
               <div className="p-3 border-t border-slate-800/80 bg-slate-950/60 text-xs font-mono text-slate-400">
-                <p>Faculty ID: <span className="text-amber-400">INST001</span></p>
+                <p>Faculty ID: <span className="text-amber-400">{normalizeId(user.id)}</span></p>
                 <p className="text-[10px] text-slate-500 pt-1 border-t border-slate-800/50">Status: Teaching Active</p>
               </div>
             </motion.div>
@@ -1400,8 +1277,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
           </nav>
 
           <div className="p-4 border-t border-slate-800/80 bg-slate-950/60 text-xs font-mono text-slate-400 space-y-1">
-            <p>Faculty ID: <span className="text-amber-400">INST001</span></p>
-            <p>Dept Chair: Dr. Befekadu</p>
+            <p>Faculty ID: <span className="text-amber-400">{normalizeId(user.id)}</span></p>
             <p className="text-[10px] text-slate-500 pt-1 border-t border-slate-800/50">Status: Teaching Active</p>
           </div>
         </aside>
@@ -1409,7 +1285,12 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         <main className="flex-1 p-3.5 sm:p-6 md:p-8 overflow-y-auto min-w-0">
           <AnimatePresence mode="wait">
             {activeTab === "dashboard" && (
-              <>
+              <motion.div
+                key="instructor-dashboard-tab"
+                initial={{ opacity: 0, y: 15 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -15 }}
+              >
                 <DashboardTab
                   user={user}
                   courses={courses}
@@ -1469,10 +1350,8 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                     </div>
                   </div>
                 </div>
-              </>
+              </motion.div>
             )}
-
-
             {activeTab === "materials" && (
               <motion.div
                 initial={{ opacity: 0, y: 15 }}
@@ -1737,173 +1616,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
             )}
 
             {/* ✅ NEW: STORE REQUISITIONS TAB */}
-            {activeTab === "store_requisitions" && (
-              <motion.div
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -15 }}
-                key="instructor-store-requisitions-tab"
-                className="space-y-6"
-              >
-                {/* Header Banner */}
-                <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-                  <div>
-                    <h3 className="font-bold text-slate-900 text-base flex items-center space-x-2">
-                      <Boxes className="w-5 h-5 text-amber-600" />
-                      <span>Laboratory & Course Material Requisitions (የዕቃ መጠየቂያ)</span>
-                    </h3>
-                    <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-                      Submit Model 20 requisitions for laboratory microcontrollers, sensors, cables, exam printing paper, and classroom teaching aids directly to Property & Store Administration.
-                    </p>
-                  </div>
-
-                  <button
-                    onClick={() => setShowNewRequisitionModal(true)}
-                    className="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold transition flex items-center space-x-1.5 shadow-xs cursor-pointer whitespace-nowrap"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Submit New Requisition (M20)</span>
-                  </button>
-                </div>
-
-                {/* KPI Metrics */}
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-                  <div className="p-4 bg-white border border-slate-200 rounded-2xl shadow-xs space-y-1">
-                    <span className="text-[11px] text-slate-500">My Total Requisitions</span>
-                    <div className="text-xl font-bold font-mono text-slate-900 tabular-nums">
-                      {myStoreRequisitions.length}
-                    </div>
-                    <span className="text-[10px] text-slate-400">Software Engineering</span>
-                  </div>
-
-                  <div className="p-4 bg-white border border-slate-200 rounded-2xl shadow-xs space-y-1">
-                    <span className="text-[11px] text-slate-500">Pending Review</span>
-                    <div className="text-xl font-bold font-mono text-amber-600 tabular-nums">
-                      {myStoreRequisitions.filter((r) => r.status === "PENDING_APPROVAL").length}
-                    </div>
-                    <span className="text-[10px] text-slate-400">At Store Directorate</span>
-                  </div>
-
-                  <div className="p-4 bg-white border border-slate-200 rounded-2xl shadow-xs space-y-1">
-                    <span className="text-[11px] text-slate-500">Approved & Dispatched</span>
-                    <div className="text-xl font-bold font-mono text-emerald-600 tabular-nums">
-                      {myStoreRequisitions.filter((r) => r.status === "APPROVED" || r.status === "DISPATCHED").length}
-                    </div>
-                    <span className="text-[10px] text-slate-400">With Model 22 Vouchers</span>
-                  </div>
-
-                  <div className="p-4 bg-white border border-slate-200 rounded-2xl shadow-xs space-y-1">
-                    <span className="text-[11px] text-slate-500">Store Catalog Items</span>
-                    <div className="text-xl font-bold font-mono text-blue-600 tabular-nums">
-                      {storeCatalog.length}
-                    </div>
-                    <span className="text-[10px] text-slate-400">Available to Request</span>
-                  </div>
-                </div>
-
-                {/* Requisitions List */}
-                <div className="bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden">
-                  <div className="p-4 border-b border-slate-100 flex items-center justify-between">
-                    <h4 className="font-bold text-xs text-slate-800 uppercase tracking-wider font-mono">
-                      Department Requisition History & Status
-                    </h4>
-                    <span className="text-xs text-slate-400 font-mono">
-                      Store Officer: Solomon Kassa
-                    </span>
-                  </div>
-
-                  {myStoreRequisitions.length === 0 ? (
-                    <div className="p-8 text-center text-slate-400 text-xs">
-                      No requisitions submitted yet. Click "Submit New Requisition" to request lab kits or teaching supplies.
-                    </div>
-                  ) : (
-                    <div className="divide-y divide-slate-100">
-                      {myStoreRequisitions.map((req) => (
-                        <div key={req.id} className="p-4 hover:bg-slate-50/50 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
-                          <div className="space-y-1 min-w-0">
-                            <div className="flex items-center space-x-2">
-                              <span className="font-mono font-bold text-slate-900">{req.requisitionNumber}</span>
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-slate-100 text-slate-700">
-                                {req.urgency}
-                              </span>
-                              <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
-                                  req.status === "PENDING_APPROVAL"
-                                    ? "bg-amber-100 text-amber-800"
-                                    : req.status === "APPROVED"
-                                    ? "bg-blue-100 text-blue-800"
-                                    : req.status === "DISPATCHED"
-                                    ? "bg-emerald-100 text-emerald-800"
-                                    : "bg-red-100 text-red-800"
-                                }`}
-                              >
-                                {req.status}
-                              </span>
-                            </div>
-                            <div className="font-semibold text-slate-800">{req.purpose}</div>
-                            <div className="text-[11px] text-slate-500 flex items-center space-x-2">
-                              <span>Items: {req.items.map((i) => `${i.itemName} (${i.quantityRequested} ${i.unit})`).join(", ")}</span>
-                              <span>·</span>
-                              <span className="font-mono">{req.requestedDate}</span>
-                              {req.dispatchVoucherNumber && (
-                                <>
-                                  <span>·</span>
-                                  <span className="font-mono text-emerald-700 font-bold">Issue Note: {req.dispatchVoucherNumber}</span>
-                                </>
-                              )}
-                            </div>
-                          </div>
-
-                          <button
-                            onClick={() => setActiveRequisitionVoucher(req)}
-                            className="px-3 py-1.5 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-semibold flex items-center space-x-1 shrink-0"
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                            <span>Official Voucher</span>
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Available Store Items Quick Picker */}
-                <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-3">
-                  <h4 className="font-bold text-xs text-slate-800 uppercase tracking-wider font-mono flex items-center space-x-1.5">
-                    <Package className="w-4 h-4 text-primary" />
-                    <span>Available Store Catalog Items (የሚገኙ እቃዎች)</span>
-                  </h4>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {storeCatalog.map((item) => (
-                      <div
-                        key={item.id}
-                        className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1.5 flex flex-col justify-between"
-                      >
-                        <div>
-                          <div className="flex items-center justify-between text-[11px] font-mono">
-                            <span className="font-bold text-slate-900">{item.itemCode}</span>
-                            <span className="text-emerald-700 font-bold">{item.quantityInStock} {item.unit} in stock</span>
-                          </div>
-                          <h5 className="font-semibold text-xs text-slate-800 mt-1 truncate">{item.name}</h5>
-                          <p className="text-[11px] text-slate-400 truncate">{item.warehouseLocation}</p>
-                        </div>
-                        <button
-                          onClick={() => {
-                            setReqSelectedItemId(item.id);
-                            setShowNewRequisitionModal(true);
-                          }}
-                          className="w-full py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-lg text-xs font-bold transition flex items-center justify-center space-x-1 mt-2"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>Request This Item</span>
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </motion.div>
-            )}
-
+{activeTab === "store_requisitions" && (
+  <StoreRequisitionsTab user={user} courseCode={getActiveCourse()?.courseCode} />
+)}
             {activeTab === "assignments" && (
               <motion.div
                 initial={{ opacity: 0, y: 15 }}
@@ -2199,7 +1914,11 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                                 <div className="flex flex-wrap items-center gap-2 self-start md:self-center shrink-0">
                                   <button
                                     type="button"
-                                    onClick={() => setSelectedExamForSubmissions(ex)}
+                                  onClick={() => {
+  console.log("[CLASSROOM DEBUG] Selected session:", s);
+  console.log("[CLASSROOM DEBUG] Selected session ID:", s?.id);
+  setSelectedSessionForClassroom(s);
+}}
                                     className="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center space-x-1.5 transition cursor-pointer"
                                   >
                                     <Eye className="w-3.5 h-3.5 text-primary" />
@@ -2297,10 +2016,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                             value={authorExamCategory}
                             onChange={(e) => setAuthorExamCategory(e.target.value as any)}
                           >
-                            <option value="MID_EXAM">Midterm Exam (50%)</option>
-                            <option value="FINAL_EXAM">Final Exam (50%)</option>
-                            <option value="QUIZ">Quiz Assessment</option>
-                            <option value="TEST">Laboratory Test</option>
+{EXAM_CATEGORIES.map((c) => (
+  <option key={c.value} value={c.value}>{c.label}</option>
+))}
                           </select>
                         </div>
                       </div>
@@ -3176,8 +2894,8 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
             </>
           ) : confirmAction?.kind === "override-attendance" ? (
             <>
-              <strong>{confirmAction.studentName}</strong> has only met 70% attendance. University policy
-              (UC-I-09) requires 80% minimum. Do you have official clearance to proceed with grade submission?
+              <strong>{confirmAction.studentName}</strong> has only met {confirmAction.percentage.toFixed(1)}% attendance. University policy
+              (UC-I-09) requires {ATTENDANCE_MINIMUM}% minimum. Do you have official clearance to proceed with grade submission?
             </>
           ) : confirmAction?.kind === "toggle-exam-push" ? (
             confirmAction.nextPushed ? (
@@ -3238,221 +2956,6 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
           }
         }}
       />
-
-      {/* ✅ NEW: NEW REQUISITION MODAL FOR INSTRUCTOR */}
-      <AnimatePresence>
-        {showNewRequisitionModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-white text-slate-900 rounded-3xl max-w-lg w-full shadow-2xl overflow-hidden font-sans border border-slate-200"
-            >
-              <div className="university-gradient p-5 text-white flex items-center justify-between border-b border-amber-500/20">
-                <div className="flex items-center space-x-2.5">
-                  <Package className="w-5 h-5 text-amber-400" />
-                  <div>
-                    <h3 className="font-bold text-sm">Submit Material Requisition (Model 20)</h3>
-                    <p className="text-[11px] text-amber-300 font-mono">የዕቃ መጠየቂያ እና ማዘዣ</p>
-                  </div>
-                </div>
-                <button
-                  onClick={() => setShowNewRequisitionModal(false)}
-                  className="p-1 rounded-lg text-slate-300 hover:text-white"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              <form onSubmit={handleSubmitStoreRequisition} className="p-6 space-y-4 text-xs">
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-800">Select Item From University Store *</label>
-                  <select
-                    required
-                    value={reqSelectedItemId}
-                    onChange={(e) => setReqSelectedItemId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 focus:outline-none"
-                  >
-                    <option value="">-- Choose item --</option>
-                    {storeCatalog.map((it) => (
-                      <option key={it.id} value={it.id}>
-                        {it.itemCode} - {it.name} (Stock: {it.quantityInStock} {it.unit})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label className="font-bold text-slate-800">Quantity Required *</label>
-                    <input
-                      type="number"
-                      min={1}
-                      required
-                      value={reqItemQty}
-                      onChange={(e) => setReqItemQty(Number(e.target.value))}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 font-mono text-slate-900"
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="font-bold text-slate-800">Urgency Level *</label>
-                    <select
-                      value={reqUrgency}
-                      onChange={(e) => setReqUrgency(e.target.value as any)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900"
-                    >
-                      <option value="ROUTINE">Routine Academic</option>
-                      <option value="URGENT">Urgent (Lab Session)</option>
-                      <option value="CRITICAL">Critical (Final Exam/Accreditation)</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-800">Purpose / Course / Lab Justification *</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. Course SOFT401 Embedded Hardware Lab"
-                    value={reqPurpose}
-                    onChange={(e) => setReqPurpose(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-800">Additional Remarks / Delivery Instructions</label>
-                  <textarea
-                    rows={2}
-                    placeholder="e.g. Please deliver to Block B, Lab 1 before Monday 9:00 AM..."
-                    value={reqRemarks}
-                    onChange={(e) => setReqRemarks(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900"
-                  />
-                </div>
-
-                <div className="flex justify-end space-x-2 pt-3 border-t border-slate-100">
-                  <button
-                    type="button"
-                    onClick={() => setShowNewRequisitionModal(false)}
-                    className="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-bold"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold transition shadow-xs"
-                  >
-                    Send to Store Manager
-                  </button>
-                </div>
-              </form>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-      {/* ✅ NEW: PRINTABLE VOUCHER MODAL FOR INSTRUCTOR */}
-      <AnimatePresence>
-        {activeRequisitionVoucher && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-white text-slate-900 rounded-3xl max-w-2xl w-full shadow-2xl overflow-hidden font-sans border border-slate-200"
-            >
-              <div className="bg-slate-900 text-white p-4 flex items-center justify-between">
-                <div className="flex items-center space-x-2">
-                  <Printer className="w-5 h-5 text-amber-400" />
-                  <span className="font-bold text-sm">Official Model 20 / 22 Material Voucher</span>
-                </div>
-                <div className="flex items-center space-x-2">
-                  <button
-                    onClick={() => window.print()}
-                    className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-bold transition flex items-center space-x-1"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    <span>Print Voucher</span>
-                  </button>
-                  <button
-                    onClick={() => setActiveRequisitionVoucher(null)}
-                    className="p-1 rounded-lg text-slate-400 hover:text-white"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="p-8 space-y-6 max-h-[75vh] overflow-y-auto text-xs font-serif">
-                <div className="text-center space-y-1 border-b-2 border-slate-900 pb-4">
-                  <div className="flex items-center justify-center space-x-3 mb-2">
-                    <UniversitySeal className="w-12 h-12" />
-                  </div>
-                  <h2 className="font-bold text-sm tracking-wide uppercase">Federal Democratic Republic of Ethiopia</h2>
-                  <h3 className="font-bold text-base text-slate-900">MEKDELA AMBA UNIVERSITY</h3>
-                  <p className="text-xs text-slate-700 italic">Property Administration & Store Directorate</p>
-                  <div className="inline-block border border-slate-900 px-3 py-1 rounded mt-2 font-mono font-bold text-xs bg-slate-50">
-                    MODEL 20: MATERIAL REQUISITION & ISSUE VOUCHER
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-4 text-xs font-sans">
-                  <div>
-                    <div><strong>Requisition No:</strong> <span className="font-mono">{activeRequisitionVoucher.requisitionNumber}</span></div>
-                    <div><strong>Issue Note:</strong> <span className="font-mono text-emerald-700 font-bold">{activeRequisitionVoucher.dispatchVoucherNumber || "M22-PENDING"}</span></div>
-                    <div><strong>Department:</strong> {activeRequisitionVoucher.department}</div>
-                  </div>
-                  <div className="text-right">
-                    <div><strong>Date:</strong> <span className="font-mono">{activeRequisitionVoucher.requestedDate}</span></div>
-                    <div><strong>Requester:</strong> {activeRequisitionVoucher.requesterName}</div>
-                    <div><strong>Status:</strong> <span className="font-mono font-bold uppercase">{activeRequisitionVoucher.status}</span></div>
-                  </div>
-                </div>
-
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs font-sans">
-                  <strong>Purpose:</strong> {activeRequisitionVoucher.purpose}
-                </div>
-
-                <table className="w-full text-left text-xs border border-slate-300 font-sans">
-                  <thead className="bg-slate-100 font-mono text-[11px] uppercase border-b border-slate-300">
-                    <tr>
-                      <th className="py-2 px-3 border-r border-slate-300">Item Code</th>
-                      <th className="py-2 px-3 border-r border-slate-300">Description</th>
-                      <th className="py-2 px-3 border-r border-slate-300 text-right">Qty Requested</th>
-                      <th className="py-2 px-3 text-right">Qty Issued</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {activeRequisitionVoucher.items.map((item, idx) => (
-                      <tr key={idx}>
-                        <td className="py-2 px-3 border-r border-slate-300 font-mono font-bold">{item.itemCode}</td>
-                        <td className="py-2 px-3 border-r border-slate-300">{item.itemName}</td>
-                        <td className="py-2 px-3 border-r border-slate-300 text-right font-mono">{item.quantityRequested} {item.unit}</td>
-                        <td className="py-2 px-3 text-right font-mono font-bold text-emerald-700">
-                          {activeRequisitionVoucher.status === "APPROVED" || activeRequisitionVoucher.status === "DISPATCHED" ? item.quantityRequested : 0} {item.unit}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="bg-slate-50 p-4 border-t border-slate-200 flex justify-end">
-                <button
-                  onClick={() => setActiveRequisitionVoucher(null)}
-                  className="px-5 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold"
-                >
-                  Close Document
-                </button>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
       <AcademicFooter />
     </div>
   );

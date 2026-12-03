@@ -141,7 +141,8 @@ const handleInstantStartClass = async () => {
           }
         ]
       });
-
+      console.log("[ZOOM DEBUG] Created session response:", created);
+      console.log("[ZOOM DEBUG] Created session ID:", created?.id);
       await CampusDatabase.addAuditLog(
         String(instructor.id),
         instructor.fullName,
@@ -424,7 +425,33 @@ const handleInstantStartClass = async () => {
                 <div className="flex items-center space-x-2">
                   <button
                     type="button"
-                    onClick={() => setSelectedSessionForClassroom(s)}
+                  onClick={async () => {
+  const sessionId = String(
+    (s as any)?.id ?? (s as any)?.pk ?? (s as any)?.session_id ?? ""
+  );
+
+  if (!/^\d+$/.test(sessionId)) {
+    console.error("[CLASSROOM] Invalid selected session:", s);
+    alert("This classroom has no valid session ID. Please refresh the session list.");
+    return;
+  }
+
+  try {
+    console.log("[CLASSROOM] Fetching complete session:", sessionId);
+
+    const fullSession = await CampusDatabase.getZoomSession(sessionId);
+
+    if (!fullSession?.id) {
+      throw new Error("The server returned a classroom without an ID.");
+    }
+
+    console.log("[CLASSROOM] Opening session:", fullSession.id);
+    setSelectedSessionForClassroom(fullSession);
+  } catch (error) {
+    console.error("[CLASSROOM] Failed to load session:", error);
+    alert("Could not load this classroom. Please try again.");
+  }
+}}
                     className={`flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold shadow-sm transition ${isLive ? "bg-emerald-600 hover:bg-emerald-500 text-white" : "bg-blue-600 hover:bg-blue-500 text-white"}`}
                   >
                     <Video className="w-3.5 h-3.5" />

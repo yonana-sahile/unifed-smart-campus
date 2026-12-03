@@ -21,6 +21,26 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-change-me')
 DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'
+# ==============================================================================
+# JAAS (JITSI AS A SERVICE) CONFIGURATION
+# ==============================================================================
+
+JAAS_APP_ID = os.getenv(
+    'JAAS_APP_ID',
+    'vpaas-magic-cookie-ef8460b035634e9eb0faebf872b10662'
+)
+
+JAAS_API_KEY_ID = os.getenv(
+    'JAAS_API_KEY_ID',
+    'vpaas-magic-cookie-ef8460b035634e9eb0faebf872b10662/41f52d'
+)
+
+JAAS_PRIVATE_KEY_PATH = os.getenv(
+    'JAAS_PRIVATE_KEY_PATH',
+    r'C:\Users\A\jaas-keys\jaas_private.pk'
+)
+
+JAAS_TOKEN_TTL_SECONDS = 3600
 
 ALLOWED_HOSTS = [
     'unifed-smart-campus.onrender.com',
@@ -90,10 +110,9 @@ db_port = os.getenv('DB_PORT', '5432')
 if db_port == '3306':
     db_port = '5432'
 
-local_database_url = os.getenv(
-    'DATABASE_URL',
+local_database_url = (
     f"postgresql://{os.getenv('DB_USER', 'postgres')}:"
-    f"{os.getenv('DB_PASSWORD', 'tadesse')}@"
+    f"{os.getenv('DB_PASSWORD', '')}@"
     f"{os.getenv('DB_HOST', '127.0.0.1')}:"
     f"{db_port}/"
     f"{os.getenv('DB_NAME', 'smartcampus_db')}"
@@ -102,9 +121,9 @@ local_database_url = os.getenv(
 DATABASES = {
     'default': dj_database_url.config(
         default=local_database_url,
-        conn_max_age=0,            # ✅ Close after each request
+        conn_max_age=0,
         conn_health_checks=True,
-        ssl_require=bool(os.getenv('DATABASE_URL'))
+        ssl_require=False,
     )
 }
 

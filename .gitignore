@@ -45,3 +45,6 @@ Thumbs.db
 credentials.json
 service-account.json
 secrets.json
+# JaaS private keys
+jaas-keys/
+*.pk

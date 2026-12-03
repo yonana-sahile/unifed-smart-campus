@@ -1,5 +1,5 @@
-import { useState, useEffect, useRef, FormEvent } from "react";
-import type { User, ZoomClassSession, ZoomChatMessage, ZoomAttendee } from "../types";
+import { useState, useEffect, useRef, useMemo, memo, lazy, Suspense, FormEvent } from "react";
+import type { User, ZoomClassSession } from "../types";
 import {
   CampusDatabase,
   requestZoomSessionJoin,
@@ -7,17 +7,61 @@ import {
   getZoomWaitingRoom,
   admitZoomStudent,
   rejectZoomStudent,
+  getJaasMeetingToken,
+  postZoomChat,
+  attendZoomClass,
+  leaveZoomClass,
+  setZoomHand,
+  lowerZoomHands,
 } from "../services/api";
 
-import type { ZoomClassAdmission } from "../services/api";
+import type { ZoomClassAdmission, JaasMeetingCredentials } from "../services/api";
 import {
   Mic, MicOff, Video, VideoOff, MonitorUp, Users, MessageSquare, Hand, X, Copy,
-  Check, ExternalLink, ShieldCheck, CircleDot, Send, ChevronLeft, ChevronRight,
-  PhoneOff, BookOpen, LayoutGrid, Presentation, PenTool, FileText
+  Check, ExternalLink, ShieldCheck, CircleDot, Send,
+  PhoneOff, LayoutGrid, Presentation, PenTool, FileText,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { WhiteboardCanvas } from "./WhiteboardCanvas";
-import { JitsiMeeting } from "@jitsi/react-sdk";
+
+// Heavy parts are loaded only when needed, so the classroom opens fast.
+const JaaSMeeting = lazy(() =>
+  import("@jitsi/react-sdk").then((m) => ({ default: m.JaaSMeeting }))
+);
+const WhiteboardCanvas = lazy(() =>
+  import("./WhiteboardCanvas").then((m) => ({ default: m.WhiteboardCanvas }))
+);
+const LoadingBox = ({ text }: { text: string }) => (
+  <div className="flex h-full w-full items-center justify-center text-xs text-slate-400">{text}</div>
+);
+
+const formatClock = (totalSec: number) => {
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const mm = mins.toString().padStart(2, "0");
+  const ss = secs.toString().padStart(2, "0");
+  return hrs > 0 ? `${hrs.toString().padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
+};
+
+// Ticks every second by itself, so the big modal (and the video) don't re-render.
+const ElapsedClock = memo(function ElapsedClock({ startedAt }: { startedAt: number }) {
+  const [sec, setSec] = useState(0);
+  useEffect(() => {
+    setSec(Math.floor((Date.now() - startedAt) / 1000));
+    const t = window.setInterval(
+      () => setSec(Math.floor((Date.now() - startedAt) / 1000)),
+      1000
+    );
+    return () => window.clearInterval(t);
+  }, [startedAt]);
+  return <>{formatClock(sec)}</>;
+});
+
+const apiErrorMessage = (error: any, fallback: string) =>
+  error?.response?.data?.detail ||
+  error?.response?.data?.error ||
+  error?.message ||
+  fallback;
 
 interface ZoomClassroomModalProps {
   isOpen: boolean;
@@ -26,253 +70,417 @@ interface ZoomClassroomModalProps {
   currentUser: User;
   onSessionUpdated?: (updated: ZoomClassSession) => void;
 }
-
 export function ZoomClassroomModal({
-  isOpen, onClose, session: initialSession, currentUser, onSessionUpdated,
+  isOpen,
+  onClose,
+  session: initialSession,
+  currentUser,
+  onSessionUpdated,
 }: ZoomClassroomModalProps) {
-  const [session, setSession] = useState<ZoomClassSession>(initialSession);
-  const isInstructor = currentUser.role === "INSTRUCTOR" || currentUser.role === "DEPARTMENT_HEAD";
-// Waiting Room state
-const [admissionStatus, setAdmissionStatus] = useState<
-  "NOT_REQUESTED" | "WAITING" | "ADMITTED" | "REJECTED"
->("NOT_REQUESTED");
+  console.log("[ZOOM DEBUG] Modal received session:", {
+    id: initialSession?.id,
+    title: initialSession?.title,
+    fullSession: initialSession,
+  });
 
-const [waitingAdmissions, setWaitingAdmissions] = useState<ZoomClassAdmission[]>([]);
-const [isAdmissionLoading, setIsAdmissionLoading] = useState(false);
-const [admissionError, setAdmissionError] = useState<string | null>(null);
-const [processingAdmissionId, setProcessingAdmissionId] = useState<number | null>(null);
+  const [session, setSession] = useState<ZoomClassSession>(initialSession);
+  const isInstructor =
+    currentUser.role === "INSTRUCTOR" || currentUser.role === "DEPARTMENT_HEAD";
+  // ---------- Waiting room state ----------
+  const [admissionStatus, setAdmissionStatus] = useState<
+    "NOT_REQUESTED" | "WAITING" | "ADMITTED" | "REJECTED"
+  >("NOT_REQUESTED");
+  const [waitingAdmissions, setWaitingAdmissions] = useState<ZoomClassAdmission[]>([]);
+  const [isAdmissionLoading, setIsAdmissionLoading] = useState(false);
+  const [admissionError, setAdmissionError] = useState<string | null>(null);
+  const [processingAdmissionId, setProcessingAdmissionId] = useState<number | null>(null);
+
+// ---------- Media state ----------
 const [isMuted, setIsMuted] = useState(true);
-const [isVideoOn, setIsVideoOn] = useState(true);
+const [isVideoOn, setIsVideoOn] = useState(false);
 const [isScreenSharing, setIsScreenSharing] = useState(false);
+  // ---------- Recording state ----------
   const [isRecording, setIsRecording] = useState(false);
   const [recordingUrl, setRecordingUrl] = useState<string | null>(null);
   const [isUploadingRecording, setIsUploadingRecording] = useState(false);
-const [recordingError, setRecordingError] = useState<string | null>(null);
-const [recordingBlob, setRecordingBlob] = useState<Blob | null>(null);
-
-const recordingStreamRef = useRef<MediaStream | null>(null);
+  const [recordingError, setRecordingError] = useState<string | null>(null);
+  const [recordingBlob, setRecordingBlob] = useState<Blob | null>(null);
   const [recordingDuration, setRecordingDuration] = useState(0);
+  const recordingStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<number | null>(null);
-  const [isHandRaised, setIsHandRaised] = useState(false);
 
+  const [isHandRaised, setIsHandRaised] = useState(false);
   const [viewMode, setViewMode] = useState<"speaker" | "gallery" | "whiteboard">("speaker");
   const [activeDrawer, setActiveDrawer] = useState<"chat" | "participants" | null>(null);
-
   const [chatInput, setChatInput] = useState("");
-  const [floatingEmojis, setFloatingEmojis] = useState<{ id: number; emoji: string; left: number }[]>([]);
+  const [floatingEmojis, setFloatingEmojis] = useState<
+    { id: number; emoji: string; left: number }[]
+  >([]);
+
+  // In-app notices / confirmations (replace alert() and confirm()).
+  const [notice, setNotice] = useState<string | null>(null);
+  const [showEndConfirm, setShowEndConfirm] = useState(false);
 
   // PDF Presenter state
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [pdfName, setPdfName] = useState<string>("");
   const pdfInputRef = useRef<HTMLInputElement>(null);
 
-  // Jitsi live video state + per-open refresh counter
+  // Jitsi live video state
   const [showJitsi, setShowJitsi] = useState(true);
   const [jitsiOpenCount, setJitsiOpenCount] = useState(0);
-// Jitsi External API reference
-const jitsiCleanupRef = useRef<(() => void) | null>(null);
-const jitsiApiRef = useRef<any>(null);
+  const [jitsiReady, setJitsiReady] = useState(false);
+  const [jaasCredentials, setJaasCredentials] = useState<JaasMeetingCredentials | null>(null);
+  const [isJaasTokenLoading, setIsJaasTokenLoading] = useState(false);
+  const [jaasTokenError, setJaasTokenError] = useState<string | null>(null);
+  const [jaasRetryCount, setJaasRetryCount] = useState(0);
 
-const [jitsiParticipants, setJitsiParticipants] = useState<
-  {
-    id: string;
-    displayName: string;
-    role: string;
-    isMuted: boolean;
-    isVideoMuted: boolean;
-  }[]
->([]);
-const [isJitsiModerator, setIsJitsiModerator] = useState(false);
-const jitsiLocalParticipantIdRef = useRef<string | null>(null);
-const chatBottomRef = useRef<HTMLDivElement>(null);
-const [copiedId, setCopiedId] = useState(false);
-const streamRef = useRef<MediaStream | null>(null);
-const [currentSlideIndex, setCurrentSlideIndex] = useState(0);
-const [elapsedSeconds, setElapsedSeconds] = useState(0);
-useEffect(() => {
-  if (isOpen) {
-    setJitsiOpenCount((c) => c + 1);
-  } else {
-    jitsiCleanupRef.current?.();
-    jitsiCleanupRef.current = null;
-    jitsiApiRef.current = null;
-    setJitsiParticipants([]);
-    setIsJitsiModerator(false);
-jitsiLocalParticipantIdRef.current = null;
-  }
-}, [isOpen]);
+  const jitsiCleanupRef = useRef<(() => void) | null>(null);
+  const jitsiApiRef = useRef<any>(null);
+  const onApiReadyRef = useRef<(api: any) => void>(() => {});
+  const [jitsiParticipants, setJitsiParticipants] = useState<
+    { id: string; displayName: string; role: string; isMuted: boolean; isVideoMuted: boolean }[]
+  >([]);
+  const [isJitsiModerator, setIsJitsiModerator] = useState(false);
+  const jitsiLocalParticipantIdRef = useRef<string | null>(null);
 
-useEffect(() => {
-  if ((viewMode !== "speaker" && viewMode !== "gallery") || !showJitsi) {
-    jitsiCleanupRef.current?.();
-    jitsiCleanupRef.current = null;
-    jitsiApiRef.current = null;
-    setJitsiParticipants([]);
-    setIsJitsiModerator(false);
-jitsiLocalParticipantIdRef.current = null;
-  }
-}, [viewMode, showJitsi]);
-useEffect(() => {
-  const api = jitsiApiRef.current;
+  const chatBottomRef = useRef<HTMLDivElement>(null);
+  const viewModeRef = useRef(viewMode);
+  const [lowData, setLowData] = useState(false);
+  const lowDataRef = useRef(false);
+  lowDataRef.current = lowData;
+  viewModeRef.current = viewMode;
 
-  if (!api || !showJitsi) return;
+  const isMountedRef = useRef(true);
+  const hasJoinedRef = useRef(false);
 
-  try {
-    api.executeCommand("setTileView", viewMode === "gallery");
-  } catch (error) {
-    console.error("[JITSI] Failed to change tile view:", error);
-  }
-}, [viewMode, showJitsi]);
+  const [copiedId, setCopiedId] = useState(false);
+  const [sessionStartedAt, setSessionStartedAt] = useState(() => Date.now());
 
-const handleJitsiApiReady = (api: any) => {
-  jitsiCleanupRef.current?.();
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
-  jitsiApiRef.current = api;
-  // Keep Jitsi's native video tiles in the selected layout.
-  try {
-    api.executeCommand("setTileView", viewMode === "gallery");
-  } catch (error) {
-    console.error("[JITSI] Failed to initialize tile view:", error);
-  }
-  jitsiLocalParticipantIdRef.current = null;
-  setIsJitsiModerator(false);
-
-  const refreshParticipants = async () => {
+  // ---------- Chat / attendees / hands ----------
+  // These go through small server endpoints. The server applies each change
+  // atomically and sets the sender's name and role itself, so users cannot
+  // overwrite each other or forge messages.
+  const appendChatMessage = async (text: string) => {
     try {
-      const result = await api.getRoomsInfo();
-
-      if (jitsiApiRef.current !== api) return;
-
-      const participants = (result.rooms ?? []).flatMap(
-        (room: any) => room.participants ?? []
-      );
-
-      setJitsiParticipants(
-        participants.map((participant: any) => ({
-          id: String(participant.id),
-          displayName: participant.displayName || "Unknown participant",
-          role: participant.role || "participant",
-          isMuted: Boolean(participant.audioMuted),
-          isVideoMuted: Boolean(participant.videoMuted),
-        }))
-      );
-
-      const localId = jitsiLocalParticipantIdRef.current;
-
-      if (localId) {
-        const localParticipant = participants.find(
-          (participant: any) => String(participant.id) === localId
-        );
-
-        setIsJitsiModerator(
-          localParticipant?.role === "moderator"
-        );
+      const res = await postZoomChat(String(session.id), text);
+      const msg = res?.message;
+      if (msg) {
+        setSession((prev) => ({
+          ...prev,
+          chatMessages: [...(prev.chatMessages || []).filter((m) => m.id !== msg.id), msg],
+        }));
       }
-    } catch (error) {
-      console.error("[JITSI] Failed to load participants:", error);
+    } catch (err) {
+      console.error("Failed to send chat message:", err);
+      setNotice(apiErrorMessage(err, "Could not send your message."));
     }
   };
 
-const handleVideoConferenceJoined = (event: any) => {
-  if (jitsiApiRef.current !== api) return;
+  // Keep my raised-hand button in step with the server.
+  useEffect(() => {
+    const me = (session.activeAttendees || []).find(
+      (a) => String(a.id) === String(currentUser.id)
+    );
+    if (me) setIsHandRaised(Boolean(me.isHandRaised));
+  }, [session.activeAttendees, currentUser.id]);
 
-  jitsiLocalParticipantIdRef.current = String(event.id);
-  void refreshParticipants();
-};
+  const removeMeFromAttendees = async () => {
+    try {
+      await leaveZoomClass(String(session.id));
+    } catch (err) {
+      console.error("Failed to leave the class:", err);
+    }
+  };
 
-const handleVideoConferenceLeft = () => {
-  if (jitsiApiRef.current !== api) return;
+  const handleLeaveClass = async () => {
+    hasJoinedRef.current = false; // prevents a duplicate removal on unmount
+    await removeMeFromAttendees();
+    try {
+      jitsiApiRef.current?.executeCommand("hangup");
+    } catch (e) {
+      console.error(e);
+    }
+    onClose();
+  };
 
-  jitsiLocalParticipantIdRef.current = null;
-  setIsJitsiModerator(false);
-  setJitsiParticipants([]);
-};
+  // Remove myself when the page is hidden/closed or the classroom closes by any route.
+  // (Best effort: a request sent during page unload can be cancelled by the browser.
+  //  The server should also expire stale attendees.)
+  const leaveRef = useRef<() => void>(() => {});
+  leaveRef.current = () => {
+    if (!hasJoinedRef.current) return;
+    hasJoinedRef.current = false;
+    void removeMeFromAttendees();
+  };
+  useEffect(() => {
+    const onHide = () => leaveRef.current();
+    window.addEventListener("pagehide", onHide);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      leaveRef.current();
+    };
+  }, [isOpen]);
 
-const handleParticipantRoleChanged = (event: any) => {
-  if (jitsiApiRef.current !== api) return;
+  const handleCopyMeetingDetails = async () => {
+    const text = `${session.courseCode}: ${session.title}
+Instructor: ${session.instructorName}
+Room: ${jaasCredentials?.room_name || "Connecting..."}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(true);
+      setTimeout(() => setCopiedId(false), 2000);
+    } catch (err) {
+      console.error("Copy failed:", err);
+    }
+  };
 
-  const localId = jitsiLocalParticipantIdRef.current;
-  if (!localId || String(event.id) !== localId) return;
+  // ---------- JaaS token ----------
+  useEffect(() => {
+    if (!isOpen || (!isInstructor && admissionStatus !== "ADMITTED")) {
+      setJaasCredentials(null);
+      setIsJaasTokenLoading(false);
+      setJaasTokenError(null);
+      return;
+    }
 
-  const moderator = event.role === "moderator";
-  setIsJitsiModerator(moderator);
-  console.info("[JITSI] Local participant role:", event.role);
-};
-const handleParticipantJoined = () => {
-  if (jitsiApiRef.current !== api) return;
+    let cancelled = false;
 
-  void refreshParticipants();
-};
+    const fetchToken = async () => {
+      console.log("[JAAS DEBUG] FETCH TOKEN STARTED", session.id);
+      setIsJaasTokenLoading(true);
+      setJaasCredentials(null);
+      setJaasTokenError(null);
 
-const handleParticipantLeft = (participant: any) => {
-  if (jitsiApiRef.current !== api) return;
+      try {
+       console.log("[JAAS DEBUG] CALLING JAAS TOKEN API");
 
-  setJitsiParticipants((previous) =>
-    previous.filter((item) => item.id !== String(participant.id))
+const credentials = await getJaasMeetingToken(String(session.id));
+
+console.log("[JAAS DEBUG] TOKEN RESPONSE RECEIVED", {
+  hasAppId: !!credentials?.app_id,
+  hasRoomName: !!credentials?.room_name,
+  hasJwt: !!credentials?.jwt,
+});
+        if (cancelled) return;
+
+        if (!credentials?.app_id || !credentials?.room_name || !credentials?.jwt) {
+          throw new Error("The server returned incomplete JaaS credentials.");
+        }
+        setJaasCredentials(credentials);
+      } catch (error: any) {
+        if (cancelled) return;
+        console.error("[JAAS] Token request failed:", error);
+        setJaasTokenError(apiErrorMessage(error, "Could not connect to the classroom."));
+      } finally {
+        if (!cancelled) setIsJaasTokenLoading(false);
+      }
+    };
+
+    void fetchToken();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, session.id, currentUser.id, isInstructor, admissionStatus, jaasRetryCount]);
+
+  // ---------- Jitsi lifecycle ----------
+  useEffect(() => {
+    if (isOpen) {
+      setJitsiOpenCount((c) => c + 1);
+    } else {
+      jitsiCleanupRef.current?.();
+      jitsiCleanupRef.current = null;
+      jitsiApiRef.current = null;
+      setJitsiReady(false);
+      setJitsiParticipants([]);
+      setIsJitsiModerator(false);
+      jitsiLocalParticipantIdRef.current = null;
+    }
+  }, [isOpen]);
+
+  // Jitsi stays mounted while PDF/whiteboard is shown, so the call never drops.
+  useEffect(() => {
+    const api = jitsiApiRef.current;
+    if (!api || !showJitsi) return;
+    try {
+      api.executeCommand("setTileView", viewMode === "gallery");
+    } catch (error) {
+      console.error("[JITSI] Failed to change tile view:", error);
+    }
+  }, [viewMode, showJitsi]);
+
+  const handleJitsiApiReady = (api: any) => {
+    console.log("[JAAS DEBUG] API READY CALLBACK FIRED", api);
+    jitsiCleanupRef.current?.();
+
+    jitsiApiRef.current = api;
+    try {
+      if (lowDataRef.current) api.executeCommand("setVideoQuality", 180);
+    } catch (error) {
+      console.error("[JITSI] Failed to apply low data mode:", error);
+    }
+    try {
+      api.executeCommand("setTileView", viewModeRef.current === "gallery");
+    } catch (error) {
+      console.error("[JITSI] Failed to initialize tile view:", error);
+    }
+    jitsiLocalParticipantIdRef.current = null;
+    setIsJitsiModerator(false);
+
+    const refreshParticipants = async () => {
+      try {
+        const result = await api.getRoomsInfo();
+        if (jitsiApiRef.current !== api) return;
+
+        const participants = (result.rooms ?? []).flatMap(
+          (room: any) => room.participants ?? []
+        );
+
+        setJitsiParticipants(
+          participants.map((participant: any) => ({
+            id: String(participant.id),
+            displayName: participant.displayName || "Unknown participant",
+            role: participant.role || "participant",
+            isMuted: Boolean(participant.audioMuted),
+            isVideoMuted: Boolean(participant.videoMuted),
+          }))
+        );
+
+        const localId = jitsiLocalParticipantIdRef.current;
+        if (localId) {
+          const localParticipant = participants.find(
+            (participant: any) => String(participant.id) === localId
+          );
+          setIsJitsiModerator(localParticipant?.role === "moderator");
+        }
+      } catch (error) {
+        console.error("[JITSI] Failed to load participants:", error);
+      }
+    };
+
+    const handleVideoConferenceJoined = (event: any) => {
+      if (jitsiApiRef.current !== api) return;
+      jitsiLocalParticipantIdRef.current = String(event.id);
+      void refreshParticipants();
+    };
+
+    const handleVideoConferenceLeft = () => {
+      if (jitsiApiRef.current !== api) return;
+      jitsiLocalParticipantIdRef.current = null;
+      setIsJitsiModerator(false);
+      setJitsiParticipants([]);
+      setJitsiReady(false);
+    };
+
+    const handleParticipantRoleChanged = (event: any) => {
+      if (jitsiApiRef.current !== api) return;
+      const localId = jitsiLocalParticipantIdRef.current;
+      if (!localId || String(event.id) !== localId) return;
+      setIsJitsiModerator(event.role === "moderator");
+    };
+
+    const handleParticipantJoined = () => {
+      if (jitsiApiRef.current !== api) return;
+      void refreshParticipants();
+    };
+
+    const handleParticipantLeft = (participant: any) => {
+      if (jitsiApiRef.current !== api) return;
+      setJitsiParticipants((previous) =>
+        previous.filter((item) => item.id !== String(participant.id))
+      );
+    };
+
+    const handleDisplayNameChange = (participant: any) => {
+      if (jitsiApiRef.current !== api) return;
+      setJitsiParticipants((previous) =>
+        previous.map((item) =>
+          item.id === String(participant.id)
+            ? {
+                ...item,
+                displayName:
+                  participant.displayname || participant.displayName || item.displayName,
+              }
+            : item
+        )
+      );
+    };
+
+    const handleParticipantMuted = () => {
+      if (jitsiApiRef.current !== api) return;
+      void refreshParticipants();
+    };
+
+    const handleAudioMuteChanged = (event: any) => {
+      if (jitsiApiRef.current !== api) return;
+      setIsMuted(event.muted);
+    };
+
+    const handleVideoMuteChanged = (event: any) => {
+      if (jitsiApiRef.current !== api) return;
+      setIsVideoOn(!event.muted);
+    };
+
+    const handleScreenSharingChanged = (event: any) => {
+      if (jitsiApiRef.current !== api) return;
+      setIsScreenSharing(event.on);
+    };
+const handleCameraError = (event: any) => {
+  console.error("[JAAS] Camera error:", event);
+  setNotice(
+    `Camera error: ${event?.message || event?.type || "Could not access camera."}`
   );
 };
 
-const handleDisplayNameChange = (participant: any) => {
-  if (jitsiApiRef.current !== api) return;
-
-  setJitsiParticipants((previous) =>
-    previous.map((item) =>
-      item.id === String(participant.id)
-        ? {
-            ...item,
-            displayName:
-              participant.displayname ||
-              participant.displayName ||
-              item.displayName,
-          }
-        : item
-    )
+const handleMicError = (event: any) => {
+  console.error("[JAAS] Microphone error:", event);
+  setNotice(
+    `Microphone error: ${event?.message || event?.type || "Could not access microphone."}`
   );
 };
 
-const handleParticipantMuted = () => {
-  if (jitsiApiRef.current !== api) return;
+const handleDevicePermissionsChanged = (event: any) => {
+  console.log("[JAAS] Device permissions:", event);
 
-  // Refresh participant audio and video states
-  // directly from the Jitsi meeting API.
-  void refreshParticipants();
+  const audio = event?.permissions?.audio;
+  const video = event?.permissions?.video;
+
+  if (audio?.state === "denied" || video?.state === "denied") {
+    const blocked = [
+      audio?.state === "denied" ? "Microphone" : "",
+      video?.state === "denied" ? "Camera" : "",
+    ].filter(Boolean);
+
+    setNotice(`Device permission blocked: ${blocked.join(" and ")}`);
+  }
 };
-const handleAudioMuteChanged = (event: any) => {
-  if (jitsiApiRef.current !== api) return;
-
-  setIsMuted(event.muted);
-};
-
-const handleVideoMuteChanged = (event: any) => {
-  if (jitsiApiRef.current !== api) return;
-
-  setIsVideoOn(!event.muted);
-};
-
-const handleScreenSharingChanged = (event: any) => {
-  if (jitsiApiRef.current !== api) return;
-
-  setIsScreenSharing(event.on);
-};
-
-  const listeners: [string, (...args: any[]) => void][] = [
-    ["videoConferenceJoined", handleVideoConferenceJoined],
-    ["videoConferenceLeft", handleVideoConferenceLeft],
-    ["participantRoleChanged", handleParticipantRoleChanged],
-    ["participantJoined", handleParticipantJoined],
-    ["participantLeft", handleParticipantLeft],
-    ["displayNameChange", handleDisplayNameChange],
-    ["participantMuted", handleParticipantMuted],
-    ["audioMuteStatusChanged", handleAudioMuteChanged],
-    ["videoMuteStatusChanged", handleVideoMuteChanged],
-    ["screenSharingStatusChanged", handleScreenSharingChanged],
-  ];
-
-  listeners.forEach(([event, callback]) => {
-    api.addListener(event, callback);
-  });
+const listeners: [string, (...args: any[]) => void][] = [
+  ["videoConferenceJoined", handleVideoConferenceJoined],
+  ["videoConferenceLeft", handleVideoConferenceLeft],
+  ["participantRoleChanged", handleParticipantRoleChanged],
+  ["participantJoined", handleParticipantJoined],
+  ["participantLeft", handleParticipantLeft],
+  ["displayNameChange", handleDisplayNameChange],
+  ["participantMuted", handleParticipantMuted],
+  ["audioMuteStatusChanged", handleAudioMuteChanged],
+  ["videoMuteStatusChanged", handleVideoMuteChanged],
+  ["screenSharingStatusChanged", handleScreenSharingChanged],
+  ["cameraError", handleCameraError],
+  ["micError", handleMicError],
+  ["devicePermissionsChanged", handleDevicePermissionsChanged],
+];
+listeners.forEach(([event, callback]) => {
+  api.addListener(event, callback);
+});
 
 jitsiCleanupRef.current = () => {
   listeners.forEach(([event, callback]) => {
@@ -282,821 +490,278 @@ jitsiCleanupRef.current = () => {
   if (jitsiApiRef.current === api) {
     jitsiApiRef.current = null;
     jitsiLocalParticipantIdRef.current = null;
-
+    setJitsiReady(false);
     setJitsiParticipants([]);
     setIsJitsiModerator(false);
     setIsScreenSharing(false);
   }
 };
 
-  void refreshParticipants();
+setJitsiReady(true);
+console.log("[JAAS DEBUG] JITSI READY SET TO TRUE");
+void refreshParticipants();
 
-  api.isAudioMuted()
-    .then((muted: boolean) => {
-      if (jitsiApiRef.current === api) setIsMuted(muted);
-    })
-    .catch(console.error);
+    api
+      .isAudioMuted()
+      .then((muted: boolean) => {
+        if (jitsiApiRef.current === api) setIsMuted(muted);
+      })
+      .catch(console.error);
 
-  api.isVideoMuted()
-    .then((muted: boolean) => {
-      if (jitsiApiRef.current === api) setIsVideoOn(!muted);
-    })
-    .catch(console.error);
-};
+    api
+      .isVideoMuted()
+      .then((muted: boolean) => {
+        if (jitsiApiRef.current === api) setIsVideoOn(!muted);
+      })
+      .catch(console.error);
+  };
 
-  const sampleSlides = [
-    {
-      title: "1. Microservices Architectural Principles",
-      subtitle: "Decoupling monolithic domains into resilient, independently deployable services",
-      diagram: "API Gateway -> [Auth Service] [Course Catalog] [SIS Engine] [Kafka Bus]",
-      points: [
-        "Single Responsibility Principle applied at application boundary",
-        "Polyglot persistence: Relational SQL for SIS, NoSQL for Document logs",
-        "Resilience engineering via Resilience4j & Circuit Breaker patterns"
-      ]
-    },
-    {
-      title: "2. API Gateway & Reverse Proxy Ingress Routing",
-      subtitle: "Centralizing SSL termination, JWT Token Verification & Rate Limiting",
-      diagram: "Client Request -> [Kong / Spring Cloud Gateway] -> Internal Private VPC",
-      points: [
-        "Uniform Authentication header injection",
-        "Cross-Cutting Concerns: Logging, Metrics, Dynamic Rate Limiting",
-        "Path-based routing: /api/v1/courses -> Course Service Cluster"
-      ]
-    },
-    {
-      title: "3. Asynchronous Messaging via Apache Kafka",
-      subtitle: "Event-driven distributed state synchronization without tight coupling",
-      diagram: "[Producer: Grade Service] ===> [Kafka Topic: grade-published] ===> [Consumer: Student Notifier]",
-      points: [
-        "Zero data loss via distributed commit-log replication",
-        "Consumer Group scaling across high-load semester registration periods",
-        "Outbox pattern preventing distributed two-phase commit overhead"
-      ]
-    },
-  ];
+  // Always point to the latest handler so the memoized element never goes stale.
+  onApiReadyRef.current = handleJitsiApiReady;
+  // Built once per session / reload / participant so UI updates and polling
+  // do not disturb the live video iframe.
+  const jitsiElement = useMemo(
+    () => (
+      <Suspense fallback={<LoadingBox text="Loading live video…" />}>
+        {jaasCredentials ? (
+          <JaaSMeeting
+            key={`jaas-${session.id}-${jitsiOpenCount}-${currentUser.id}`}
+            appId={jaasCredentials.app_id}
+            roomName={jaasCredentials.room_name}
+            jwt={jaasCredentials.jwt}
+            onApiReady={(api: any) => onApiReadyRef.current(api)}
+            configOverwrite={{
+              prejoinConfig: { enabled: false },
+              startWithAudioMuted: true,
+              startWithVideoMuted: false,
+              disableModeratorIndicator: true,
+              enableLobby: false,
+              enableUserRolesBasedOnToken: true,
+              requireDisplayName: false,
+              resolution: isInstructor ? 720 : 360,
+              constraints: {
+                video: {
+                  height: {
+                    ideal: isInstructor ? 720 : 360,
+                    max: isInstructor ? 720 : 480,
+                  },
+                },
+              },
+              channelLastN: 6,
+              disableAudioLevels: true,
+              enableNoisyMicDetection: false,
+              disableDeepLinking: true,
+              disableThirdPartyRequests: true,
+            }}
+            interfaceConfigOverwrite={{
+              DISABLE_JOIN_LEAVE_NOTIFICATIONS: true,
+            }}
+            userInfo={{
+              displayName: currentUser.fullName,
+              email: currentUser.email,
+            }}
+            onReadyToClose={() => {
+              jitsiCleanupRef.current?.();
+              jitsiCleanupRef.current = null;
+              setJitsiParticipants([]);
+              setJitsiReady(false);
+              setShowJitsi(false);
+            }}
+            getIFrameRef={(iframeRef) => {
+              iframeRef.style.height = "100%";
+              iframeRef.style.width = "100%";
+              iframeRef.style.border = "none";
+            }}
+          />
+        ) : jaasTokenError ? (
+          <div className="flex flex-col items-center gap-2 px-4 text-center text-xs text-rose-300">
+            <p role="alert">Could not connect to classroom: {jaasTokenError}</p>
+            <button
+              type="button"
+              onClick={() => setJaasRetryCount((count) => count + 1)}
+              className="rounded border border-slate-600 bg-slate-800 px-3 py-1.5 text-slate-100 hover:bg-slate-700"
+            >
+              Retry classroom connection
+            </button>
+          </div>
+        ) : (
+            <LoadingBox
+              text={
+                isJaasTokenLoading
+                  ? "Preparing secure classroom…"
+                  : "Waiting for classroom credentials…"
+              }
+            />
+        )}
+      </Suspense>
+    ),
+    [
+      session.id,
+      jitsiOpenCount,
+      currentUser.id,
+      currentUser.fullName,
+      currentUser.email,
+      isInstructor,
+      jaasCredentials,
+      isJaasTokenLoading,
+      jaasTokenError,
+    ]
+  );
 
 
+  useEffect(() => {
+    if (isOpen) setSessionStartedAt(Date.now());
+  }, [isOpen]);
+
+  // ---------- WAITING ROOM WORKFLOW ----------
+
+  // Reset admission state when the classroom or user changes.
   useEffect(() => {
     if (!isOpen) return;
-    const t = setInterval(() => setElapsedSeconds((p) => p + 1), 1000);
-    return () => clearInterval(t);
-  }, [isOpen]);
-// ---------- WAITING ROOM WORKFLOW ----------
-
-
-// Reset admission state when the classroom or user changes.
-useEffect(() => {
-  if (!isOpen) return;
-
-  setAdmissionStatus("NOT_REQUESTED");
-  setWaitingAdmissions([]);
-  setAdmissionError(null);
-  setIsAdmissionLoading(false);
-}, [isOpen, initialSession.id, currentUser.id]);
-
-// Student: request admission and check the current admission status.
-useEffect(() => {
-  if (!isOpen || isInstructor) return;
-
-  let cancelled = false;
-
-  const checkAdmission = async () => {
-    try {
-      setIsAdmissionLoading(true);
-      setAdmissionError(null);
-
-      const result = await getMyZoomAdmission(String(initialSession.id));
-
-      if (cancelled) return;
-
-      if (result.status === "NOT_REQUESTED") {
-        const requested = await requestZoomSessionJoin(
-          String(initialSession.id)
-        );
-
-        if (cancelled) return;
-
-        setAdmissionStatus(requested.status || "WAITING");
-      } else {
-        setAdmissionStatus(result.status);
-      }
-    } catch (error: any) {
-      if (!cancelled) {
-        console.error("[WAITING ROOM] Admission check failed:", error);
-        setAdmissionError(
-          error?.response?.data?.detail ||
-          error?.response?.data?.error ||
-          "Could not check classroom admission. Please try again."
-        );
-      }
-    } finally {
-      if (!cancelled) setIsAdmissionLoading(false);
-    }
-  };
-
-  void checkAdmission();
-
-  return () => {
-    cancelled = true;
-  };
-}, [isOpen, isInstructor, initialSession.id, currentUser.id]);
-
-// Student: refresh admission status while waiting.
-useEffect(() => {
-  if (
-    !isOpen ||
-    isInstructor ||
-    admissionStatus !== "WAITING"
-  ) {
-    return;
-  }
-
-  let cancelled = false;
-
-  const intervalId = window.setInterval(async () => {
-    try {
-      const result = await getMyZoomAdmission(String(initialSession.id));
-
-      if (!cancelled && result.status !== "NOT_REQUESTED") {
-        setAdmissionStatus(result.status);
-      }
-    } catch (error) {
-      console.error("[WAITING ROOM] Status refresh failed:", error);
-    }
-  }, 3000);
-
-  return () => {
-    cancelled = true;
-    window.clearInterval(intervalId);
-  };
-}, [isOpen, isInstructor, admissionStatus, initialSession.id]);
-
-// Instructor: refresh the pending admission list.
-useEffect(() => {
-  if (!isOpen || !isInstructor) return;
-
-  let cancelled = false;
-
-const loadWaitingRoom = async () => {
-  try {
-    const admissions = await getZoomWaitingRoom(
-      String(initialSession.id)
-    );
-
-    if (!cancelled) {
-      setWaitingAdmissions(admissions);
-      setAdmissionError(null);
-    }
-  } catch (error: any) {
-    console.error("[WAITING ROOM] Could not load waiting students:", error);
-
-    if (!cancelled) {
-      setAdmissionError(
-        error?.response?.data?.detail ||
-        error?.response?.data?.error ||
-        "Could not load the waiting room. Please check your connection."
-      );
-    }
-  }
-};
-
-  void loadWaitingRoom();
-
-  const intervalId = window.setInterval(() => {
-    void loadWaitingRoom();
-  }, 3000);
-
-  return () => {
-    cancelled = true;
-    window.clearInterval(intervalId);
-  };
-}, [isOpen, isInstructor, initialSession.id]);
-
-const handleAdmitStudent = async (admissionId: number) => {
-  try {
-    setProcessingAdmissionId(admissionId);
+    setAdmissionStatus("NOT_REQUESTED");
+    setWaitingAdmissions([]);
     setAdmissionError(null);
+    setIsAdmissionLoading(false);
+  }, [isOpen, initialSession.id, currentUser.id]);
 
-    await admitZoomStudent(String(session.id), admissionId);
+  // Student: request admission and check the current admission status.
+  useEffect(() => {
+    if (!isOpen || isInstructor) return;
 
-    setWaitingAdmissions((previous) =>
-      previous.filter((item) => item.id !== admissionId)
-    );
-  } catch (error: any) {
-    console.error("[WAITING ROOM] Admit failed:", error);
-    setAdmissionError(
-      error?.response?.data?.detail ||
-      error?.response?.data?.error ||
-      "Could not admit this student."
-    );
-  } finally {
-    setProcessingAdmissionId(null);
-  }
-};
-
-const handleRejectStudent = async (admissionId: number) => {
-  try {
-    setProcessingAdmissionId(admissionId);
-    setAdmissionError(null);
-
-    await rejectZoomStudent(String(session.id), admissionId);
-
-    setWaitingAdmissions((previous) =>
-      previous.filter((item) => item.id !== admissionId)
-    );
-  } catch (error: any) {
-    console.error("[WAITING ROOM] Reject failed:", error);
-    setAdmissionError(
-      error?.response?.data?.detail ||
-      error?.response?.data?.error ||
-      "Could not reject this student."
-    );
-  } finally {
-    setProcessingAdmissionId(null);
-  }
-};
-  const formatTimer = (totalSec: number) => {
-    const hrs = Math.floor(totalSec / 3600);
-    const mins = Math.floor((totalSec % 3600) / 60);
-    const secs = totalSec % 60;
-    if (hrs > 0) {
-      return `${hrs.toString().padStart(2, "0")}:${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
-    }
-    return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
-  };
-
-useEffect(() => {
-  if (
-    !isOpen ||
-    (!isInstructor && admissionStatus !== "ADMITTED")
-  ) {
-    return;
-  }
-
-  setSession(initialSession);
-    setPdfUrl(initialSession.presentationPdfUrl ?? null);
-setPdfName(initialSession.presentationPdfName ?? "");
-    if (typeof (initialSession as any).jitsiEnabled === "boolean") {
-      setShowJitsi((initialSession as any).jitsiEnabled);
-    }
-    const currentAttendees = initialSession.activeAttendees || [];
-    const deduped = Array.from(
-      new Map(currentAttendees.map((a) => [String(a.id), a])).values()
-    );
-    const exists = deduped.some((a) => String(a.id) === String(currentUser.id));
-    if (!exists) {
-      const newAtt: ZoomAttendee = {
-        id: String(currentUser.id),
-        name: currentUser.fullName + (isInstructor ? " (Instructor)" : ""),
-        avatarUrl: (currentUser as any).avatarUrl,
-        role: isInstructor ? "INSTRUCTOR" : "STUDENT",
-        joinedAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        isMuted: true,
-        isVideoOn: true,
-        isHandRaised: false
-      };
-      const nextAttendees = [...deduped, newAtt];
-      const updated = { ...initialSession, activeAttendees: nextAttendees };
-      setSession(updated);
-      CampusDatabase.updateZoomSession(String(initialSession.id), { activeAttendees: nextAttendees })
-        .then((res) => { if (onSessionUpdated) onSessionUpdated(res); })
-        .catch((err) => console.error("Failed to register attendee:", err));
-    } else if (deduped.length !== currentAttendees.length) {
-      setSession({ ...initialSession, activeAttendees: deduped });
-    }
-}, [
+    let cancelled = false;
+console.log("[JAAS DEBUG] TOKEN EFFECT", {
   isOpen,
-  initialSession.id,
-  currentUser.id,
+  sessionId: session.id,
+  currentUserId: currentUser.id,
   isInstructor,
   admissionStatus,
-]);
+  shouldFetch:
+    isOpen && (isInstructor || admissionStatus === "ADMITTED"),
+});
+    const checkAdmission = async () => {
+      try {
+        setIsAdmissionLoading(true);
+        setAdmissionError(null);
 
+        const result = await getMyZoomAdmission(String(initialSession.id));
+        if (cancelled) return;
+
+        if (result.status === "NOT_REQUESTED") {
+          const requested = await requestZoomSessionJoin(String(initialSession.id));
+          if (cancelled) return;
+          setAdmissionStatus(requested.status || "WAITING");
+        } else {
+          setAdmissionStatus(result.status);
+        }
+      } catch (error: any) {
+        if (!cancelled) {
+          console.error("[WAITING ROOM] Admission check failed:", error);
+          setAdmissionError(
+            apiErrorMessage(error, "Could not check classroom admission. Please try again.")
+          );
+        }
+      } finally {
+        if (!cancelled) setIsAdmissionLoading(false);
+      }
+    };
+
+    void checkAdmission();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isInstructor, initialSession.id, currentUser.id]);
+
+  // Student: refresh admission status while waiting.
   useEffect(() => {
-    if (activeDrawer === "chat") {
-      chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [session.chatMessages?.length, activeDrawer]);
-// Sync shared classroom PDF only after classroom access is granted.
-useEffect(() => {
-  if (
-    !isOpen ||
-    (!isInstructor && admissionStatus !== "ADMITTED")
-  ) {
-    return;
-  }
+    if (!isOpen || isInstructor || admissionStatus !== "WAITING") return;
 
-  let cancelled = false;
+    let cancelled = false;
 
-  const syncPresentation = async () => {
-    try {
-      const sessions = await CampusDatabase.getZoomSessions();
-
-      if (cancelled) return;
-
-      const latest = sessions.find(
-        (item: any) => String(item.id) === String(initialSession.id)
-      );
-
-      if (!latest) return;
-
-      const nextUrl = latest.presentationPdfUrl ?? null;
-      const nextName = latest.presentationPdfName ?? "";
-
-      setPdfUrl((current) =>
-        current === nextUrl ? current : nextUrl
-      );
-
-      setPdfName((current) =>
-        current === nextName ? current : nextName
-      );
-
-      setSession((current) => ({
-        ...current,
-        presentationPdfUrl: nextUrl,
-        presentationPdfName: nextName,
-      }));
-    } catch (error) {
-      console.error("[PDF] Presentation sync failed:", error);
-    }
-  };
-
-  void syncPresentation();
-
-  const intervalId = window.setInterval(() => {
-    void syncPresentation();
-  }, 5000);
-
-  return () => {
-    cancelled = true;
-    window.clearInterval(intervalId);
-  };
-}, [isOpen, isInstructor, admissionStatus, initialSession.id]);
-const handlePdfUpload = async (
-  e: React.ChangeEvent<HTMLInputElement>
-) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
-
-  if (file.type !== "application/pdf") {
-    alert("Please select a valid PDF file.");
-    e.target.value = "";
-    return;
-  }
-
-  if (file.size > 20 * 1024 * 1024) {
-    alert("PDF file is too large. Maximum allowed size is 20 MB.");
-    e.target.value = "";
-    return;
-  }
-
-  try {
-    const updatedSession =
-      await CampusDatabase.uploadZoomSessionPresentation(
-        String(session.id),
-        file
-      );
-
-    setSession(updatedSession);
-    setPdfUrl(updatedSession.presentationPdfUrl ?? null);
-    setPdfName(updatedSession.presentationPdfName ?? file.name);
-    setCurrentSlideIndex(0);
-
-    onSessionUpdated?.(updatedSession);
-
-    alert("PDF uploaded successfully. It is now saved for this classroom.");
-  } catch (error: any) {
-    console.error("[PDF] Upload failed:", error);
-
-    alert(
-      error?.response?.data?.error ||
-      error?.response?.data?.detail ||
-      "PDF upload failed. Please try again."
-    );
-  } finally {
-    if (pdfInputRef.current) {
-      pdfInputRef.current.value = "";
-    }
-  }
-};
- const handleClearPdf = async () => {
-  try {
-    const updatedSession =
-      await CampusDatabase.clearZoomSessionPresentation(
-        String(session.id)
-      );
-
-    setSession(updatedSession);
-    setPdfUrl(null);
-    setPdfName("");
-    setCurrentSlideIndex(0);
-
-    onSessionUpdated?.(updatedSession);
-
-    if (pdfInputRef.current) {
-      pdfInputRef.current.value = "";
-    }
-
-    alert("Shared PDF removed successfully.");
-  } catch (error: any) {
-    console.error("[PDF] Clear failed:", error);
-
-    alert(
-      error?.response?.data?.error ||
-      error?.response?.data?.detail ||
-      "Could not remove the shared PDF. Please try again."
-    );
-  }
-};
-
-const handleToggleRecording = async () => {
-  if (!isInstructor) {
-    console.warn("[SECURITY] Non-instructor attempted to record. Blocked.");
-    return;
-  }
-
-  // STOP RECORDING
-  if (isRecording) {
-    if (
-      mediaRecorderRef.current &&
-      mediaRecorderRef.current.state !== "inactive"
-    ) {
-      mediaRecorderRef.current.stop();
-    }
-
-    if (recordingTimerRef.current !== null) {
-      clearInterval(recordingTimerRef.current);
-      recordingTimerRef.current = null;
-    }
-
-    setIsRecording(false);
-    return;
-  }
-
-  // START RECORDING
-  try {
-    setRecordingError(null);
-    setRecordingBlob(null);
-    setRecordingUrl(null);
-
-    if (!navigator.mediaDevices?.getDisplayMedia) {
-      throw new Error("Your browser does not support screen recording.");
-    }
-
-    // Ask instructor to select the Jitsi meeting tab.
-    // Enable tab audio in the browser sharing prompt when available.
-    const displayStream =
-      await navigator.mediaDevices.getDisplayMedia({
-        video: {
-          frameRate: 30,
-        },
-        audio: true,
-      });
-
-    recordingStreamRef.current = displayStream;
-
-    if (!displayStream.getVideoTracks().length) {
-      throw new Error("No video track was selected.");
-    }
-
-    recordedChunksRef.current = [];
-
-    const supportedMimeTypes = [
-      "video/webm;codecs=vp9,opus",
-      "video/webm;codecs=vp8,opus",
-      "video/webm",
-    ];
-
-    const mimeType = supportedMimeTypes.find((type) =>
-      MediaRecorder.isTypeSupported(type)
-    );
-
-    const recorder = mimeType
-      ? new MediaRecorder(displayStream, { mimeType })
-      : new MediaRecorder(displayStream);
-
-    mediaRecorderRef.current = recorder;
-
-    recorder.ondataavailable = (event) => {
-      if (event.data.size > 0) {
-        recordedChunksRef.current.push(event.data);
+    const intervalId = window.setInterval(async () => {
+      try {
+        const result = await getMyZoomAdmission(String(initialSession.id));
+        if (!cancelled && result.status !== "NOT_REQUESTED") {
+          setAdmissionStatus(result.status);
+        }
+      } catch (error) {
+        console.error("[WAITING ROOM] Status refresh failed:", error);
       }
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
     };
+  }, [isOpen, isInstructor, admissionStatus, initialSession.id]);
 
-    recorder.onerror = (event) => {
-      console.error("[RECORDING] Recorder error:", event);
-      setRecordingError("A recording error occurred.");
-    };
+  // Instructor: refresh the pending admission list.
+  useEffect(() => {
+    const sessionId = String(initialSession.id ?? "").trim();
+    if (!isOpen || !isInstructor || !sessionId) return;
 
-    recorder.onstop = () => {
-      const blob = new Blob(recordedChunksRef.current, {
-        type: recorder.mimeType || "video/webm",
-      });
+    let cancelled = false;
 
-      if (blob.size > 0) {
-        setRecordingBlob(blob);
-
-        const previewUrl = URL.createObjectURL(blob);
-        setRecordingUrl(previewUrl);
-      } else {
-        setRecordingError("The recording is empty.");
-      }
-
-      displayStream.getTracks().forEach((track) => track.stop());
-      recordingStreamRef.current = null;
-
-      if (recordingTimerRef.current !== null) {
-        clearInterval(recordingTimerRef.current);
-        recordingTimerRef.current = null;
-      }
-
-      setIsRecording(false);
-    };
-
-    // Stop automatically if the instructor ends browser sharing.
-    displayStream.getVideoTracks()[0].addEventListener(
-      "ended",
-      () => {
-        if (recorder.state !== "inactive") {
-          recorder.stop();
+    const loadWaitingRoom = async () => {
+      try {
+        const admissions = await getZoomWaitingRoom(sessionId);
+        if (!cancelled) {
+          setWaitingAdmissions((prev) =>
+            prev.map((a) => a.id).join(",") === admissions.map((a) => a.id).join(",")
+              ? prev
+              : admissions
+          );
+          setAdmissionError(null);
+        }
+      } catch (error: any) {
+        console.error("[WAITING ROOM] Could not load waiting students:", error);
+        if (!cancelled) {
+          setAdmissionError(
+            apiErrorMessage(error, "Could not load the waiting room. Please check your connection.")
+          );
         }
       }
-    );
-
-    recorder.start(1000);
-
-    setIsRecording(true);
-    setRecordingDuration(0);
-
-    recordingTimerRef.current = window.setInterval(() => {
-      setRecordingDuration((previous) => previous + 1);
-    }, 1000);
-
-  } catch (error: any) {
-    console.error("[RECORDING] Failed to start:", error);
-
-    recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
-    recordingStreamRef.current = null;
-
-    setIsRecording(false);
-
-    setRecordingError(
-      error?.message || "Could not start recording."
-    );
-  }
-};
-
-// Ensure Jitsi listeners are removed when the entire component unmounts.
-useEffect(() => {
-  return () => {
-    jitsiCleanupRef.current?.();
-    jitsiCleanupRef.current = null;
-    jitsiApiRef.current = null;
-    jitsiLocalParticipantIdRef.current = null;
-  };
-}, []);
-// Stop recording resources safely when the component unmounts.
-useEffect(() => {
-  return () => {
-    if (recordingTimerRef.current !== null) {
-      window.clearInterval(recordingTimerRef.current);
-      recordingTimerRef.current = null;
-    }
-
-    const recorder = mediaRecorderRef.current;
-
-    if (recorder && recorder.state !== "inactive") {
-      // Keep the onstop handler so it can finalize the recording.
-      recorder.stop();
-    } else {
-      recordingStreamRef.current?.getTracks().forEach((track) => {
-        track.stop();
-      });
-
-      recordingStreamRef.current = null;
-    }
-  };
-}, []);
-
-// Release temporary browser recording URLs when they are replaced.
-useEffect(() => {
-  return () => {
-    if (recordingUrl?.startsWith("blob:")) {
-      URL.revokeObjectURL(recordingUrl);
-    }
-  };
-}, [recordingUrl]);
-
-  const handleEmojiReaction = async (emoji: string) => {
-    const id = Date.now();
-    const left = Math.random() * 80 + 10;
-    setFloatingEmojis((prev) => [...prev, { id, emoji, left }]);
-    setTimeout(() => {
-      setFloatingEmojis((prev) => prev.filter((e) => e.id !== id));
-    }, 2500);
-
-    const newMsg: ZoomChatMessage = {
-      id: "emoji-" + id,
-      senderId: currentUser.id,
-      senderName: currentUser.fullName,
-      senderRole: isInstructor ? "INSTRUCTOR" : "STUDENT",
-      message: `Reacted with ${emoji}`,
-      timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
     };
 
-    const updatedMessages = [...(session.chatMessages || []), newMsg];
-    const updated = { ...session, chatMessages: updatedMessages };
-    setSession(updated);
+    void loadWaitingRoom();
+    const intervalId = window.setInterval(() => void loadWaitingRoom(), 5000);
 
-    try {
-      const res = await CampusDatabase.updateZoomSession(String(session.id), { chatMessages: updatedMessages });
-      if (onSessionUpdated) onSessionUpdated(res);
-    } catch (err) {
-      console.error("Failed to save reaction:", err);
-    }
-  };
-
-  const handleSendMessage = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!chatInput.trim()) return;
-    const newMsg: ZoomChatMessage = {
-      id: "msg-" + Date.now(),
-      senderId: String(currentUser.id),
-      senderName: currentUser.fullName,
-      senderRole: isInstructor ? "INSTRUCTOR" : "STUDENT",
-      message: chatInput.trim(),
-      timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
     };
-    const updatedMessages = [...(session.chatMessages || []), newMsg];
-    const updated = { ...session, chatMessages: updatedMessages };
-    setSession(updated);
+  }, [isOpen, isInstructor, initialSession.id]);
+
+  const handleAdmitStudent = async (admissionId: number) => {
+    if (processingAdmissionId !== null) return;
     try {
-      const res = await CampusDatabase.updateZoomSession(String(session.id), { chatMessages: updatedMessages });
-      if (onSessionUpdated) onSessionUpdated(res);
-    } catch (err) {
-      console.error("Failed to send message:", err);
+      setProcessingAdmissionId(admissionId);
+      setAdmissionError(null);
+      await admitZoomStudent(String(session.id), admissionId);
+      setWaitingAdmissions((previous) => previous.filter((item) => item.id !== admissionId));
+    } catch (error: any) {
+      console.error("[WAITING ROOM] Admit failed:", error);
+      setAdmissionError(apiErrorMessage(error, "Could not admit this student."));
+    } finally {
+      setProcessingAdmissionId(null);
     }
-    setChatInput("");
   };
 
-  const handleToggleHandRaise = async () => {
-    const nextState = !isHandRaised;
-    setIsHandRaised(nextState);
-    const updatedAttendees = (session.activeAttendees || []).map((a) =>
-      String(a.id) === String(currentUser.id) ? { ...a, isHandRaised: nextState } : a
-    );
-    let updatedMessages = session.chatMessages || [];
-    if (nextState) {
-      updatedMessages = [...updatedMessages, {
-        id: "sys-" + Date.now(),
-        senderId: "system",
-        senderName: "Classroom System",
-        senderRole: "INSTRUCTOR" as const,
-        message: `✋ ${currentUser.fullName} raised a hand to ask a question`,
-        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-      }];
-    }
-    const updated = { ...session, activeAttendees: updatedAttendees, chatMessages: updatedMessages };
-    setSession(updated);
+  const handleRejectStudent = async (admissionId: number) => {
+    if (processingAdmissionId !== null) return;
     try {
-      const res = await CampusDatabase.updateZoomSession(String(session.id), {
-        activeAttendees: updatedAttendees,
-        chatMessages: updatedMessages
-      });
-      if (onSessionUpdated) onSessionUpdated(res);
-    } catch (err) {
-      console.error(err);
+      setProcessingAdmissionId(admissionId);
+      setAdmissionError(null);
+      await rejectZoomStudent(String(session.id), admissionId);
+      setWaitingAdmissions((previous) => previous.filter((item) => item.id !== admissionId));
+    } catch (error: any) {
+      console.error("[WAITING ROOM] Reject failed:", error);
+      setAdmissionError(apiErrorMessage(error, "Could not reject this student."));
+    } finally {
+      setProcessingAdmissionId(null);
     }
   };
 
-  const handleLowerAllHands = async () => {
-    if (!isInstructor) {
-      console.warn("[SECURITY] Non-instructor attempted to lower hands. Blocked.");
-      return;
-    }
-    const updatedAttendees = (session.activeAttendees || []).map((a) => ({ ...a, isHandRaised: false }));
-    const updated = { ...session, activeAttendees: updatedAttendees };
-    setSession(updated);
-    try {
-      const res = await CampusDatabase.updateZoomSession(String(session.id), { activeAttendees: updatedAttendees });
-      if (onSessionUpdated) onSessionUpdated(res);
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-
-const handleMuteAll = async () => {
-  if (!isInstructor) {
-    console.warn("[SECURITY] Non-instructor attempted to mute all. Blocked.");
-    return;
-  }
-
-  const api = jitsiApiRef.current;
-
-  if (!api) {
-    alert("The live meeting is not connected.");
-    return;
-  }
-if (!isJitsiModerator) {
-  alert("You are not a Jitsi moderator. Mute All is unavailable.");
-  return;
-}
-  try {
-    // Mute audio for everyone in the Jitsi meeting.
-    // Requires the current Jitsi participant to be a moderator.
-    api.executeCommand("muteEveryone");
-
-    console.info("[JITSI] Mute All command sent.");
-  } catch (error) {
-    console.error("[JITSI] Failed to send Mute All command:", error);
-    alert("Could not send the Mute All command.");
-  }
-};
-
-
-const handleEndSessionForEveryone = async () => {
-  if (!isInstructor) {
-    console.warn("[SECURITY] Non-instructor attempted to end session. Blocked.");
-    return;
-  }
-
-  if (isRecording) {
-    setRecordingError("Stop the recording before ending the class.");
-    return;
-  }
-
-  if (isUploadingRecording) return;
-
-  if (!confirm("End this classroom for everyone?")) return;
-
-  let recordingUploaded = false;
-
-  try {
-    setRecordingError(null);
-    setIsUploadingRecording(true);
-
-    // 1. Upload the stopped browser recording first.
-    if (recordingBlob) {
-      await CampusDatabase.uploadZoomSessionRecording(
-        String(session.id),
-        recordingBlob,
-        formatTimer(recordingDuration || elapsedSeconds)
-      );
-
-      recordingUploaded = true;
-
-      // Prevent duplicate uploads if ending the class needs a retry.
-      setRecordingBlob(null);
-    }
-
-    // 2. End the classroom using the dedicated backend endpoint.
-    const res = await CampusDatabase.endZoomSession(
-      String(session.id)
-    );
-
-    // 3. Update local state and notify the parent.
-    setSession(res);
-onSessionUpdated?.(res);
-
-// Release the temporary browser recording URL.
-if (recordingUrl?.startsWith("blob:")) {
-  URL.revokeObjectURL(recordingUrl);
-}
-
-setRecordingUrl(null);
-setRecordingBlob(null);
-setRecordingError(null);
-
-onClose();
-  } catch (err: any) {
-    console.error("[CLASSROOM] Failed to end session:", err);
-
-    setRecordingError(
-      recordingUploaded
-        ? "Recording saved successfully, but the classroom could not be ended. Please try End Class again."
-        : err?.response?.data?.error ||
-          err?.response?.data?.detail ||
-          err?.message ||
-          "Could not save the recording or end the classroom. The session is still live."
-    );
-  } finally {
-    setIsUploadingRecording(false);
-  }
-};
-  const handleCopyMeetingDetails = () => {
-    const text = `Mekdela Amba University - Zoom Live Lecture\nCourse: ${session.courseCode} - ${session.courseTitle}\nTopic: ${session.title}\nMeeting ID: ${session.meetingId}\nPasscode: ${session.passcode}\nJoin Link: ${session.joinUrl}`;
-    navigator.clipboard.writeText(text);
-    setCopiedId(true);
-    setTimeout(() => setCopiedId(false), 2000);
-  };
-
- if (!isOpen) return null;
-
-// Students cannot access the classroom until admitted.
-if (!isInstructor && admissionStatus !== "ADMITTED") {
+  // Defined above every early return so hook order can never be affected.
   const handleRetryAdmission = async () => {
     try {
       setIsAdmissionLoading(true);
@@ -1105,231 +770,742 @@ if (!isInstructor && admissionStatus !== "ADMITTED") {
       const result = await getMyZoomAdmission(String(initialSession.id));
 
       if (result.status === "NOT_REQUESTED" || result.status === "REJECTED") {
-        const requested = await requestZoomSessionJoin(
-          String(initialSession.id)
-        );
-
+        const requested = await requestZoomSessionJoin(String(initialSession.id));
         setAdmissionStatus(requested.status || "WAITING");
       } else {
         setAdmissionStatus(result.status);
       }
     } catch (error: any) {
       setAdmissionError(
-        error?.response?.data?.detail ||
-        error?.response?.data?.error ||
-        "Could not request classroom access. Please try again."
+        apiErrorMessage(error, "Could not request classroom access. Please try again.")
       );
     } finally {
       setIsAdmissionLoading(false);
     }
   };
 
-  return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/95 backdrop-blur-xl p-4">
-      <motion.div
-        initial={{ opacity: 0, y: 20, scale: 0.97 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        className="w-full max-w-md overflow-hidden rounded-3xl border border-slate-800 bg-slate-900 shadow-2xl"
-      >
-        <div className="border-b border-slate-800 bg-gradient-to-br from-blue-950/70 to-slate-900 px-7 py-8 text-center">
-          <div className="mx-auto mb-5 flex h-20 w-20 items-center justify-center rounded-2xl border border-blue-500/30 bg-blue-500/10">
-            <ShieldCheck className="h-10 w-10 text-blue-400" />
+  // ---------- Register me as an attendee once access is granted ----------
+  useEffect(() => {
+    if (!isOpen || (!isInstructor && admissionStatus !== "ADMITTED")) return;
+
+    let cancelled = false;
+
+    setSession(initialSession);
+    setPdfUrl(initialSession.presentationPdfUrl ?? null);
+    setPdfName(initialSession.presentationPdfName ?? "");
+    if (typeof (initialSession as any).jitsiEnabled === "boolean") {
+      setShowJitsi((initialSession as any).jitsiEnabled);
+    }
+
+    (async () => {
+      try {
+        await attendZoomClass(String(initialSession.id));
+        if (!cancelled) hasJoinedRef.current = true;
+      } catch (err) {
+        console.error("Failed to register attendance:", err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, initialSession.id, currentUser.id, isInstructor, admissionStatus]);
+
+  // Heartbeat: the server hides attendees who stop checking in (closed tab, crash).
+  useEffect(() => {
+    if (!isOpen || (!isInstructor && admissionStatus !== "ADMITTED")) return;
+
+    const id = window.setInterval(() => {
+      attendZoomClass(String(initialSession.id)).catch((err) =>
+        console.error("Heartbeat failed:", err)
+      );
+    }, 30000);
+
+    return () => window.clearInterval(id);
+  }, [isOpen, isInstructor, admissionStatus, initialSession.id]);
+
+  // Instructor: start the session (idempotent on the backend).
+  useEffect(() => {
+    if (!isOpen || !isInstructor) return;
+
+    let cancelled = false;
+
+    const startSession = async () => {
+      try {
+        const res = await CampusDatabase.startZoomSession(String(initialSession.id));
+        if (cancelled) return;
+        setSession((prev) => ({ ...prev, ...res }));
+        onSessionUpdated?.(res);
+      } catch (err: any) {
+        // 400 "Only upcoming … can be started" just means it's already LIVE.
+        console.info("[CLASSROOM] start returned:", err?.response?.data?.error || err?.message);
+      }
+    };
+
+    void startSession();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, isInstructor, initialSession.id]);
+
+  useEffect(() => {
+    if (activeDrawer === "chat") {
+      chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [session.chatMessages?.length, activeDrawer]);
+
+  // ---------- Sync shared state (PDF, chat, attendees, ended) ----------
+  useEffect(() => {
+    if (!isOpen || (!isInstructor && admissionStatus !== "ADMITTED")) return;
+
+    let cancelled = false;
+
+    const syncPresentation = async () => {
+      try {
+        if (document.hidden) return;
+        const latest = await CampusDatabase.getZoomSession(String(initialSession.id));
+        if (cancelled || !latest) return;
+
+        // Close the room for students once the class has been ended.
+        // NOTE: adjust these field names if your ZoomClassSession uses different ones.
+        const ended =
+          ["ENDED", "COMPLETED", "CLOSED"].includes(
+            String((latest as any).status ?? "").toUpperCase()
+          ) || Boolean((latest as any).endedAt);
+        if (ended && !isInstructor) {
+          onClose();
+          return;
+        }
+
+        const nextUrl = latest.presentationPdfUrl ?? null;
+        const nextName = latest.presentationPdfName ?? "";
+
+        setPdfUrl((current) => (current === nextUrl ? current : nextUrl));
+        setPdfName((current) => (current === nextName ? current : nextName));
+
+        setSession((current) => {
+          const nextChat = latest.chatMessages ?? current.chatMessages;
+          const nextAtt = latest.activeAttendees ?? current.activeAttendees;
+          const sameChat =
+            (current.chatMessages?.length ?? 0) === (nextChat?.length ?? 0) &&
+            current.chatMessages?.[current.chatMessages.length - 1]?.id ===
+              nextChat?.[nextChat.length - 1]?.id;
+          const same =
+            current.presentationPdfUrl === nextUrl &&
+            current.presentationPdfName === nextName &&
+            sameChat &&
+            JSON.stringify(current.activeAttendees) === JSON.stringify(nextAtt);
+          if (same) return current;
+          return {
+            ...current,
+            presentationPdfUrl: nextUrl,
+            presentationPdfName: nextName,
+            chatMessages: nextChat,
+            activeAttendees: nextAtt,
+          };
+        });
+      } catch (error) {
+        console.error("[PDF] Presentation sync failed:", error);
+      }
+    };
+
+    void syncPresentation();
+    const intervalId = window.setInterval(() => void syncPresentation(), 4000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, isInstructor, admissionStatus, initialSession.id]);
+
+  // ---------- PDF ----------
+  const handlePdfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.type !== "application/pdf") {
+      setNotice("Please select a valid PDF file.");
+      e.target.value = "";
+      return;
+    }
+
+    if (file.size > 20 * 1024 * 1024) {
+      setNotice("PDF file is too large. Maximum allowed size is 20 MB.");
+      e.target.value = "";
+      return;
+    }
+
+    try {
+      const updatedSession = await CampusDatabase.uploadZoomSessionPresentation(
+        String(session.id),
+        file
+      );
+
+setSession(updatedSession);
+setPdfUrl(updatedSession.presentationPdfUrl ?? null);
+setPdfName(updatedSession.presentationPdfName ?? file.name);
+setShowJitsi(false);
+onSessionUpdated?.(updatedSession);
+setNotice("PDF uploaded successfully. It is now saved for this classroom.");
+    } catch (error: any) {
+      console.error("[PDF] Upload failed:", error);
+      setNotice(apiErrorMessage(error, "PDF upload failed. Please try again."));
+    } finally {
+      if (pdfInputRef.current) pdfInputRef.current.value = "";
+    }
+  };
+
+  const handleClearPdf = async () => {
+    try {
+      const updatedSession = await CampusDatabase.clearZoomSessionPresentation(
+        String(session.id)
+      );
+      setSession(updatedSession);
+      setPdfUrl(null);
+      setPdfName("");
+      onSessionUpdated?.(updatedSession);
+      if (pdfInputRef.current) pdfInputRef.current.value = "";
+      setNotice("Shared PDF removed successfully.");
+    } catch (error: any) {
+      console.error("[PDF] Clear failed:", error);
+      setNotice(apiErrorMessage(error, "Could not remove the shared PDF. Please try again."));
+    }
+  };
+
+  // ---------- Recording ----------
+  const handleToggleRecording = async () => {
+    if (!isInstructor) {
+      console.warn("[SECURITY] Non-instructor attempted to record. Blocked.");
+      return;
+    }
+
+    // STOP
+    if (isRecording) {
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== "inactive") {
+        recorder.stop(); // onstop finalizes everything
+      } else {
+        setIsRecording(false);
+      }
+      if (recordingTimerRef.current !== null) {
+        clearInterval(recordingTimerRef.current);
+        recordingTimerRef.current = null;
+      }
+      return;
+    }
+
+    // START
+    try {
+      setRecordingError(null);
+      setRecordingBlob(null);
+      setRecordingUrl(null);
+
+      if (!navigator.mediaDevices?.getDisplayMedia) {
+        throw new Error("Your browser does not support screen recording.");
+      }
+
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 15, max: 15 } },
+        audio: true,
+      });
+
+      recordingStreamRef.current = displayStream;
+
+      if (!displayStream.getVideoTracks().length) {
+        throw new Error("No video track was selected.");
+      }
+
+      recordedChunksRef.current = [];
+
+      const supportedMimeTypes = [
+        "video/webm;codecs=vp8,opus",
+        "video/webm;codecs=vp9,opus",
+        "video/webm",
+      ];
+      const mimeType = supportedMimeTypes.find((type) => MediaRecorder.isTypeSupported(type));
+
+      const recorder = mimeType
+        ? new MediaRecorder(displayStream, { mimeType, videoBitsPerSecond: 1_500_000 })
+        : new MediaRecorder(displayStream, { videoBitsPerSecond: 1_500_000 });
+
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) recordedChunksRef.current.push(event.data);
+      };
+
+      recorder.onerror = (event) => {
+        console.error("[RECORDING] Recorder error:", event);
+        if (isMountedRef.current) setRecordingError("A recording error occurred.");
+      };
+
+      recorder.onstop = () => {
+        const blob = new Blob(recordedChunksRef.current, {
+          type: recorder.mimeType || "video/webm",
+        });
+
+        // Always release the capture, even if the component is gone.
+        displayStream.getTracks().forEach((track) => track.stop());
+        recordingStreamRef.current = null;
+
+        if (recordingTimerRef.current !== null) {
+          clearInterval(recordingTimerRef.current);
+          recordingTimerRef.current = null;
+        }
+
+        if (!isMountedRef.current) return;
+
+        if (blob.size > 0) {
+          setRecordingBlob(blob);
+          setRecordingUrl(URL.createObjectURL(blob));
+        } else {
+          setRecordingError("The recording is empty.");
+        }
+        setIsRecording(false);
+      };
+
+      // Stop automatically if the instructor ends browser sharing.
+      displayStream.getVideoTracks()[0].addEventListener(
+        "ended",
+        () => {
+          if (recorder.state !== "inactive") recorder.stop();
+        },
+        { once: true }
+      );
+
+      recorder.start(1000);
+
+      setIsRecording(true);
+      setRecordingDuration(0);
+
+      recordingTimerRef.current = window.setInterval(() => {
+        setRecordingDuration((previous) => previous + 1);
+      }, 1000);
+    } catch (error: any) {
+      console.error("[RECORDING] Failed to start:", error);
+
+      recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+      recordingStreamRef.current = null;
+
+      setIsRecording(false);
+      setRecordingError(error?.message || "Could not start recording.");
+    }
+  };
+
+  // Warn before a refresh/close destroys an in-progress recording.
+  useEffect(() => {
+    if (!isRecording) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [isRecording]);
+
+  // Remove Jitsi listeners when the entire component unmounts.
+  useEffect(() => {
+    return () => {
+      jitsiCleanupRef.current?.();
+      jitsiCleanupRef.current = null;
+      jitsiApiRef.current = null;
+      jitsiLocalParticipantIdRef.current = null;
+    };
+  }, []);
+
+  // Stop recording resources safely when the component unmounts.
+  useEffect(() => {
+    return () => {
+      if (recordingTimerRef.current !== null) {
+        window.clearInterval(recordingTimerRef.current);
+        recordingTimerRef.current = null;
+      }
+
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== "inactive") {
+        recorder.stop(); // onstop releases the tracks
+      } else {
+        recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+        recordingStreamRef.current = null;
+      }
+    };
+  }, []);
+
+  // Release temporary browser recording URLs when they are replaced.
+  useEffect(() => {
+    return () => {
+      if (recordingUrl?.startsWith("blob:")) URL.revokeObjectURL(recordingUrl);
+    };
+  }, [recordingUrl]);
+
+  // ---------- Reactions / chat / hands ----------
+  const handleEmojiReaction = async (emoji: string) => {
+    const id = Date.now();
+    const left = Math.random() * 80 + 10;
+    setFloatingEmojis((prev) => [...prev, { id, emoji, left }]);
+    setTimeout(() => {
+      setFloatingEmojis((prev) => prev.filter((e) => e.id !== id));
+    }, 2500);
+
+    await appendChatMessage(`Reacted with ${emoji}`);
+  };
+
+  const handleSendMessage = async (e: FormEvent) => {
+    e.preventDefault();
+    const text = chatInput.trim();
+    if (!text) return;
+    setChatInput("");
+    await appendChatMessage(text);
+  };
+
+  const handleToggleHandRaise = async () => {
+    const nextState = !isHandRaised;
+    setIsHandRaised(nextState);
+    try {
+      await setZoomHand(String(session.id), nextState);
+    } catch (err) {
+      console.error("Failed to change hand state:", err);
+      setIsHandRaised(!nextState);
+      setNotice(apiErrorMessage(err, "Could not update your raised hand."));
+    }
+  };
+
+  const handleLowerAllHands = async () => {
+    if (!isInstructor) {
+      console.warn("[SECURITY] Non-instructor attempted to lower hands. Blocked.");
+      return;
+    }
+    try {
+      await lowerZoomHands(String(session.id));
+      setSession((prev) => ({
+        ...prev,
+        activeAttendees: (prev.activeAttendees || []).map((a) => ({ ...a, isHandRaised: false })),
+      }));
+    } catch (err) {
+      console.error("Failed to lower hands:", err);
+      setNotice(apiErrorMessage(err, "Could not lower all hands."));
+    }
+  };
+
+  const handleMuteAll = async () => {
+    if (!isInstructor) {
+      console.warn("[SECURITY] Non-instructor attempted to mute all. Blocked.");
+      return;
+    }
+
+    const api = jitsiApiRef.current;
+    if (!api) {
+      setNotice("The live meeting is not connected.");
+      return;
+    }
+    if (!isJitsiModerator) {
+      setNotice("You are not a Jitsi moderator. Mute All is unavailable.");
+      return;
+    }
+
+    try {
+      api.executeCommand("muteEveryone");
+    } catch (error) {
+      console.error("[JITSI] Failed to send Mute All command:", error);
+      setNotice("Could not send the Mute All command.");
+    }
+  };
+
+  // ---------- End class ----------
+  const requestEndSession = () => {
+    if (!isInstructor) {
+      console.warn("[SECURITY] Non-instructor attempted to end session. Blocked.");
+      return;
+    }
+    if (isRecording) {
+      setRecordingError("Stop the recording before ending the class.");
+      return;
+    }
+    if (isUploadingRecording) return;
+    setShowEndConfirm(true);
+  };
+
+  const performEndSession = async () => {
+    setShowEndConfirm(false);
+
+    const sessionId = String(session?.id || initialSession?.id || "").trim();
+    if (!sessionId) {
+      setRecordingError(
+        "Cannot end this classroom because its session ID is missing. Please close and reopen the classroom."
+      );
+      return;
+    }
+
+    let recordingUploaded = false;
+
+    try {
+      setRecordingError(null);
+      setIsUploadingRecording(true);
+
+      // 1. Upload the stopped browser recording first.
+      if (recordingBlob) {
+        await CampusDatabase.uploadZoomSessionRecording(
+          sessionId,
+          recordingBlob,
+          formatClock(
+            recordingDuration || Math.floor((Date.now() - sessionStartedAt) / 1000)
+          )
+        );
+        recordingUploaded = true;
+        setRecordingBlob(null); // prevents duplicate uploads on retry
+      }
+
+      // 2. End the classroom.
+      const res = await CampusDatabase.endZoomSession(sessionId);
+
+      // 3. Update local state and notify the parent.
+      setSession(res);
+      onSessionUpdated?.(res);
+
+      if (recordingUrl?.startsWith("blob:")) URL.revokeObjectURL(recordingUrl);
+      setRecordingUrl(null);
+      setRecordingBlob(null);
+      setRecordingError(null);
+
+      try {
+        jitsiApiRef.current?.executeCommand("hangup");
+      } catch (e) {
+        console.error(e);
+      }
+      onClose();
+    } catch (err: any) {
+      console.error("[CLASSROOM] Failed to end session:", err);
+      setRecordingError(
+        recordingUploaded
+          ? "Recording saved. Retry End Class to close the room."
+          : apiErrorMessage(err, "Could not end classroom")
+      );
+    } finally {
+      setIsUploadingRecording(false);
+    }
+  };
+
+  // ---------- Render ----------
+  if (!isOpen) return null;
+
+  // Students cannot access the classroom until admitted.
+  if (!isInstructor && admissionStatus !== "ADMITTED") {
+    return (
+      <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/95 backdrop-blur-xl p-4">
+        <motion.div
+          initial={{ opacity: 0, y: 20, scale: 0.97 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          className="w-full max-w-md overflow-hidden rounded-3xl border border-slate-800 bg-slate-900 shadow-2xl"
+        >
+          <div className="border-b border-slate-800 bg-gradient-to-br from-blue-950/70 to-slate-900 px-7 py-8 text-center">
+            <div className="mx-auto mb-5 flex h-20 w-20 items-center justify-center rounded-2xl border border-blue-500/30 bg-blue-500/10">
+              <ShieldCheck className="h-10 w-10 text-blue-400" />
+            </div>
+            <h2 className="text-2xl font-bold text-white">Classroom Waiting Room</h2>
+            <p className="mt-2 text-sm text-slate-400">
+              {initialSession.courseCode}: {initialSession.title}
+            </p>
           </div>
 
-          <h2 className="text-2xl font-bold text-white">
-            Classroom Waiting Room
-          </h2>
-
-          <p className="mt-2 text-sm text-slate-400">
-            {initialSession.courseCode}: {initialSession.title}
-          </p>
-        </div>
-
-        <div className="px-7 py-8 text-center">
-          {isAdmissionLoading ? (
-            <>
-              <div className="mx-auto mb-5 h-10 w-10 animate-spin rounded-full border-4 border-slate-700 border-t-blue-500" />
-              <h3 className="text-lg font-semibold text-white">
-                Checking admission...
-              </h3>
-              <p className="mt-2 text-sm text-slate-400">
-                Please wait while we check your classroom access.
-              </p>
-            </>
-          ) : admissionStatus === "WAITING" ? (
-            <>
-              <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-amber-500/10">
-                <CircleDot className="h-8 w-8 animate-pulse text-amber-400" />
-              </div>
-
-              <h3 className="text-lg font-semibold text-white">
-                Waiting for instructor approval
-              </h3>
-
-              <p className="mt-3 text-sm leading-6 text-slate-400">
-                Your admission request has been sent. Your instructor must
-                approve your request before you can enter the live classroom.
-              </p>
-
-              <div className="mt-5 rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-xs text-amber-300">
-                <span className="inline-block mr-2 h-2 w-2 animate-pulse rounded-full bg-amber-400" />
-                Automatically checking your admission status...
-              </div>
-            </>
-          ) : admissionStatus === "REJECTED" ? (
-            <>
-              <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-red-500/10">
-                <X className="h-8 w-8 text-red-400" />
-              </div>
-
-              <h3 className="text-lg font-semibold text-white">
-                Request not approved
-              </h3>
-
-              <p className="mt-3 text-sm text-slate-400">
-                Your previous admission request was declined. You can submit
-                another request if appropriate.
-              </p>
-            </>
-          ) : (
-            <>
-              <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-blue-500/10">
-                <ShieldCheck className="h-8 w-8 text-blue-400" />
-              </div>
-
-              <h3 className="text-lg font-semibold text-white">
-                Classroom access required
-              </h3>
-
-              <p className="mt-3 text-sm text-slate-400">
-                Request permission from your instructor to join this class.
-              </p>
-            </>
-          )}
-
-          {admissionError && (
-            <div className="mt-5 rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-left text-xs text-red-300">
-              {admissionError}
-            </div>
-          )}
-
-          {(admissionStatus === "REJECTED" ||
-            admissionError ||
-            admissionStatus === "NOT_REQUESTED") &&
-            !isAdmissionLoading && (
-              <button
-                type="button"
-                onClick={handleRetryAdmission}
-                className="mt-6 w-full rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-blue-500"
-              >
-                Request Classroom Access
-              </button>
+          <div className="px-7 py-8 text-center">
+            {isAdmissionLoading ? (
+              <>
+                <div className="mx-auto mb-5 h-10 w-10 animate-spin rounded-full border-4 border-slate-700 border-t-blue-500" />
+                <h3 className="text-lg font-semibold text-white">Checking admission...</h3>
+                <p className="mt-2 text-sm text-slate-400">
+                  Please wait while we check your classroom access.
+                </p>
+              </>
+            ) : admissionStatus === "WAITING" ? (
+              <>
+                <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-amber-500/10">
+                  <CircleDot className="h-8 w-8 animate-pulse text-amber-400" />
+                </div>
+                <h3 className="text-lg font-semibold text-white">
+                  Waiting for instructor approval
+                </h3>
+                <p className="mt-3 text-sm leading-6 text-slate-400">
+                  Your admission request has been sent. Your instructor must approve your
+                  request before you can enter the live classroom.
+                </p>
+                <div className="mt-5 rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-xs text-amber-300">
+                  <span className="inline-block mr-2 h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+                  Automatically checking your admission status...
+                </div>
+              </>
+            ) : admissionStatus === "REJECTED" ? (
+              <>
+                <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-red-500/10">
+                  <X className="h-8 w-8 text-red-400" />
+                </div>
+                <h3 className="text-lg font-semibold text-white">Request not approved</h3>
+                <p className="mt-3 text-sm text-slate-400">
+                  Your previous admission request was declined. You can submit another request
+                  if appropriate.
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-blue-500/10">
+                  <ShieldCheck className="h-8 w-8 text-blue-400" />
+                </div>
+                <h3 className="text-lg font-semibold text-white">Classroom access required</h3>
+                <p className="mt-3 text-sm text-slate-400">
+                  Request permission from your instructor to join this class.
+                </p>
+              </>
             )}
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="mt-3 w-full rounded-xl border border-slate-700 px-5 py-3 text-sm font-medium text-slate-300 transition hover:bg-slate-800"
-          >
-            Leave Waiting Room
-          </button>
-        </div>
+            {admissionError && (
+              <div className="mt-5 rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-left text-xs text-red-300">
+                {admissionError}
+              </div>
+            )}
 
-        <div className="border-t border-slate-800 px-6 py-4 text-center text-[11px] text-slate-500">
-          Mekdela Amba University · Secure Classroom Access
-        </div>
-      </motion.div>
-    </div>
-  );
-}
+            {(admissionStatus === "REJECTED" ||
+              admissionError ||
+              admissionStatus === "NOT_REQUESTED") &&
+              !isAdmissionLoading && (
+                <button
+                  type="button"
+                  onClick={handleRetryAdmission}
+                  className="mt-6 w-full rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-blue-500"
+                >
+                  Request Classroom Access
+                </button>
+              )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="mt-3 w-full rounded-xl border border-slate-700 px-5 py-3 text-sm font-medium text-slate-300 transition hover:bg-slate-800"
+            >
+              Leave Waiting Room
+            </button>
+          </div>
+
+          <div className="border-t border-slate-800 px-6 py-4 text-center text-[11px] text-slate-500">
+            Mekdela Amba University · Secure Classroom Access
+          </div>
+        </motion.div>
+      </div>
+    );
+  }
+
+  const newTabUrl = jaasCredentials
+    ? `https://8x8.vc/${jaasCredentials.app_id}/${jaasCredentials.room_name}?jwt=${encodeURIComponent(jaasCredentials.jwt)}`
+    : null;
+
+  const iconBtnBase =
+    "rounded-xl border text-xs font-medium flex flex-col items-center disabled:cursor-not-allowed disabled:opacity-50";
 
   return (
     <AnimatePresence>
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/85 backdrop-blur-md">
+      <div
+        key="classroom"
+        className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/95"
+      >
         <motion.div
           initial={{ opacity: 0, scale: 0.96 }}
           animate={{ opacity: 1, scale: 1 }}
           exit={{ opacity: 0, scale: 0.96 }}
-          className="w-full max-w-7xl h-[92vh] max-h-[900px] flex flex-col bg-slate-950 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden text-slate-100"
+          className="relative w-full max-w-7xl h-[92vh] max-h-[900px] flex flex-col bg-slate-950 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden text-slate-100"
         >
           {/* Top Bar */}
-          <div className="flex items-center justify-between px-4 py-3 zoom-glass-deep border-b border-slate-800 shrink-0">
+          <div className="flex items-center justify-between px-4 py-3 bg-slate-900 border-b border-slate-800 shrink-0">
             <div className="flex items-center space-x-3">
               <div className="flex items-center space-x-2 zoom-crimson-gradient text-red-100 border border-red-500/40 px-2.5 py-1 rounded-lg text-xs font-mono font-bold tracking-wider shadow-sm shadow-red-900/30">
                 <span className="w-2 h-2 rounded-full bg-red-100 zoom-live-dot" />
-                <span>ZOOM CLASSROOM</span>
+                <span>LIVE CLASSROOM</span>
               </div>
               <div>
                 <div className="flex items-center space-x-2">
                   <span className="font-semibold text-sm text-slate-100 truncate max-w-[280px] sm:max-w-md">
                     {session.courseCode}: {session.title}
                   </span>
-                  <span className="hidden md:inline-flex items-center space-x-1 text-[11px] text-emerald-400 bg-emerald-950/50 border border-emerald-500/30 px-2 py-0.5 rounded-md">
-                    <ShieldCheck className="w-3 h-3" />
-                    <span>AES-256</span>
-                  </span>
                 </div>
                 <p className="text-xs text-slate-400 truncate max-w-[300px] sm:max-w-lg">
-                  Instructor: <span className="text-slate-200 font-medium">{session.instructorName}</span> • Meeting ID:{" "}
-                  <span className="font-mono text-slate-300">{session.meetingId}</span>
+                  Instructor:{" "}
+                  <span className="text-slate-200 font-medium">{session.instructorName}</span>
                 </p>
               </div>
             </div>
+
             <div className="flex items-center space-x-2">
-              <div className="flex items-center space-x-1.5 px-3 py-1 bg-slate-800/80 border border-slate-700/60 rounded-lg text-xs font-mono text-slate-300" title="Session timer · not recording">
-                <span className="w-2 h-2 rounded-full bg-amber-400" />
-                <span className="font-bold">{formatTimer(elapsedSeconds)}</span>
-                <span className="text-[9px] text-amber-300 font-bold bg-amber-950/40 px-1.5 py-0.5 rounded ml-1">DEMO</span>
+              <div
+                className="flex items-center space-x-1.5 px-3 py-1 bg-slate-800/80 border border-slate-700/60 rounded-lg text-xs font-mono text-slate-300"
+                title="Time since you opened this classroom"
+              >
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span className="font-bold">
+                  <ElapsedClock startedAt={sessionStartedAt} />
+                </span>
+                <span className="text-[9px] text-emerald-300 font-bold bg-emerald-950/40 px-1.5 py-0.5 rounded ml-1">
+                  CONNECTED
+                </span>
               </div>
+
               <button
                 type="button"
                 onClick={handleCopyMeetingDetails}
+                aria-label="Copy meeting details"
                 className="hidden sm:flex items-center space-x-1 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-lg border border-slate-700 transition"
               >
-                {copiedId ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedId ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
               </button>
-              <a
-                href={session.joinUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="flex items-center space-x-1.5 px-3 py-1.5 bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40 text-xs font-medium rounded-lg"
-              >
-                <span>Open in Zoom</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-<button
-  type="button"
-  onClick={() => {
-    if (isRecording) {
-      setRecordingError(
-        "Please stop the recording before closing the classroom."
-      );
-      return;
-    }
 
-    onClose();
-  }}
-  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-  title={isRecording ? "Stop recording before closing" : "Close classroom"}
->
-  <X className="w-4 h-4" />
-</button>
+              {/* Instructor only: the JWT is in the URL, so don't hand it to students. */}
+              {isInstructor && newTabUrl && (
+                <a
+                  href={newTabUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-center space-x-1.5 px-3 py-1.5 bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40 text-xs font-medium rounded-lg"
+                >
+                  <span>Open in new tab</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
+
+              <button
+                type="button"
+                aria-label="Close classroom"
+                onClick={() => {
+                  if (isRecording) {
+                    setRecordingError("Please stop the recording before closing the classroom.");
+                    return;
+                  }
+                  onClose();
+                }}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                title={isRecording ? "Stop recording before closing" : "Close classroom"}
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
           </div>
 
-          {/* Recording banner + download prompt */}
+          {/* Banners */}
           {isRecording && (
             <div className="bg-red-950/80 border-b border-red-600/50 px-4 py-1.5 flex items-center justify-center space-x-2 text-xs shrink-0 z-40">
               <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
               <span className="text-red-200 font-semibold">
-                Recording in progress — {formatTimer(recordingDuration)}
+                Recording in progress — {formatClock(recordingDuration)}
               </span>
               <span className="text-red-400 text-[10px]">
-               (Selected tab/screen and available shared audio are being recorded)
+                (Selected tab/screen and available shared audio are being recorded)
               </span>
             </div>
           )}
-                    {recordingError && (
+
+          {recordingError && (
             <div className="bg-red-950/80 border-b border-red-600/50 px-4 py-2 text-center text-xs text-red-300 shrink-0">
               Recording error: {recordingError}
               <button
@@ -1341,10 +1517,24 @@ if (!isInstructor && admissionStatus !== "ADMITTED") {
               </button>
             </div>
           )}
+
+          {notice && (
+            <div className="bg-blue-950/80 border-b border-blue-600/50 px-4 py-2 text-center text-xs text-blue-200 shrink-0">
+              {notice}
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="ml-3 underline hover:text-white"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {recordingUrl && !isRecording && (
             <div className="bg-emerald-950/80 border-b border-emerald-600/50 px-4 py-1.5 flex items-center justify-center space-x-3 text-xs shrink-0 z-40">
               <span className="text-emerald-200 font-semibold">
-                ✅ Recording ready · {formatTimer(recordingDuration)}
+                ✅ Recording ready · {formatClock(recordingDuration)}
               </span>
               <a
                 href={recordingUrl}
@@ -1354,6 +1544,7 @@ if (!isInstructor && admissionStatus !== "ADMITTED") {
                 ⬇ Download
               </a>
               <button
+                type="button"
                 onClick={() => setRecordingUrl(null)}
                 className="text-emerald-400 hover:text-emerald-200 text-[11px] underline"
               >
@@ -1364,7 +1555,7 @@ if (!isInstructor && admissionStatus !== "ADMITTED") {
 
           {/* Main Content */}
           <div className="flex-1 flex overflow-hidden relative">
-            {/* Floating Emoji Animation Layer */}
+            {/* Floating Emoji Layer */}
             <div className="absolute inset-0 pointer-events-none overflow-hidden z-40">
               {floatingEmojis.map((e) => (
                 <motion.div
@@ -1380,178 +1571,142 @@ if (!isInstructor && admissionStatus !== "ADMITTED") {
               ))}
             </div>
 
-          <div
-  className={`flex-1 flex flex-col min-w-0 ${
-    viewMode === "gallery"
-      ? "bg-black p-1 sm:p-2 overflow-hidden"
-      : "bg-slate-900/50 p-2 sm:p-4 overflow-y-auto"
-  }`}
->
-              {/* Speaker View */}
-             {(viewMode === "speaker" || viewMode === "gallery") && (
-               <div
-  className={`flex-1 flex flex-col min-h-0 ${
-    viewMode === "gallery" ? "h-full space-y-0" : "h-full space-y-3"
-  }`}
->
+            <div
+              className={`flex-1 flex flex-col min-w-0 ${
+                viewMode === "gallery"
+                  ? "bg-black p-1 sm:p-2 overflow-hidden"
+                  : "bg-slate-900/50 p-2 sm:p-4 overflow-y-auto"
+              }`}
+            >
+              {/* Speaker / Gallery View (stays mounted so the call never drops) */}
+              <div
+                className={`flex-1 flex flex-col min-h-0 ${
+                  viewMode === "whiteboard" ? "hidden " : ""
+                }${viewMode === "gallery" ? "h-full space-y-0" : "h-full space-y-3"}`}
+              >
                 <div
-  className={`flex-1 relative bg-slate-950 flex flex-col overflow-hidden min-h-0 ${
-    viewMode === "gallery"
-      ? "rounded-lg border border-slate-800"
-      : "rounded-xl border border-slate-800"
-  }`}
->
+                  className={`flex-1 relative bg-slate-950 flex flex-col overflow-hidden min-h-0 ${
+                    viewMode === "gallery"
+                      ? "rounded-lg border border-slate-800"
+                      : "rounded-xl border border-slate-800"
+                  }`}
+                >
+                  {viewMode !== "gallery" && (
+                    <div className="flex items-center justify-between px-3 py-2 bg-slate-900 border-b border-slate-800 text-xs">
+                      <div className="flex items-center space-x-2">
+                        <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                        <span className="font-semibold text-slate-200">
+                          {isInstructor
+                            ? "You are sharing: Slides"
+                            : `${session.instructorName}'s Screen`}
+                        </span>
+                      </div>
+                    </div>
+                  )}
 
-{viewMode !== "gallery" && (
-  <div className="flex items-center justify-between px-3 py-2 bg-slate-900 border-b border-slate-800 text-xs">
-    <div className="flex items-center space-x-2">
-      <span className="w-2 h-2 rounded-full bg-emerald-400" />
-      <span className="font-semibold text-slate-200">
-        {isInstructor
-          ? "You are sharing: Slides"
-          : `${session.instructorName}'s Screen`}
-      </span>
+                <div className="flex-1 relative flex flex-row items-stretch gap-2 bg-slate-950 overflow-hidden min-w-0">
+                  <div
+                    aria-hidden={!showJitsi && !pdfUrl}
+                    className={
+                      showJitsi
+                        ? "w-full h-full min-w-0 flex flex-col bg-black"
+                        : pdfUrl
+                          ? "w-[38%] min-w-[220px] max-w-[420px] h-full shrink-0 flex flex-col bg-black rounded-xl overflow-hidden border border-slate-700"
+                          : "hidden"
+                    }
+                  >
+                      {viewMode !== "gallery" && (
+                        <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900/95 border-b border-slate-800 text-[11px] shrink-0">
+                          <span className="text-slate-400">
+                            Live Room:{" "}
+                            <span className="font-mono text-slate-200">
+                              MAU-Classroom-{session.id}
+                            </span>
+                          </span>
 
-      {!showJitsi && !pdfUrl && (
-        <span className="text-[10px] text-slate-400 font-mono">
-          ({currentSlideIndex + 1}/{sampleSlides.length})
-        </span>
-      )}
-    </div>
-
-    {!showJitsi && !pdfUrl && (
-      <div className="flex items-center space-x-1">
-        <button
-          onClick={() =>
-            setCurrentSlideIndex((p) => Math.max(0, p - 1))
-          }
-          disabled={currentSlideIndex === 0}
-          className="p-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-30"
-        >
-          <ChevronLeft className="w-3.5 h-3.5" />
-        </button>
-
-        <button
-          onClick={() =>
-            setCurrentSlideIndex((p) =>
-              Math.min(sampleSlides.length - 1, p + 1)
-            )
-          }
-          disabled={currentSlideIndex === sampleSlides.length - 1}
-          className="p-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-30"
-        >
-          <ChevronRight className="w-3.5 h-3.5" />
-        </button>
-      </div>
-    )}
-  </div>
-)}
-
-
-
-                    <div className="flex-1 relative flex flex-col justify-center items-center bg-slate-950 overflow-hidden">
-                      {showJitsi ? (
-                        <div className="w-full h-full flex flex-col bg-black">
-{viewMode !== "gallery" && (
-  <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900/95 border-b border-slate-800 text-[11px] shrink-0">
-    <span className="text-slate-400">
-      Live Room:{" "}
-      <span className="font-mono text-slate-200">
-        MAU-Classroom-{session.id}
-      </span>
-    </span>
-
-    <div className="flex items-center space-x-2">
-      <button
-        type="button"
-onClick={() => {
-  jitsiCleanupRef.current?.();
-  jitsiCleanupRef.current = null;
-
-  jitsiApiRef.current = null;
-  jitsiLocalParticipantIdRef.current = null;
-
-  setJitsiParticipants([]);
-  setIsJitsiModerator(false);
-  setIsScreenSharing(false);
-
-  setJitsiOpenCount((count) => count + 1);
-}}
-        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
-      >
-        Reload Video
-      </button>
-
-      <button
-        type="button"
-onClick={() => {
-  jitsiCleanupRef.current?.();
-  jitsiCleanupRef.current = null;
-
-  jitsiApiRef.current = null;
-  jitsiLocalParticipantIdRef.current = null;
-
-  setJitsiParticipants([]);
-  setIsJitsiModerator(false);
-  setIsScreenSharing(false);
-
-  setShowJitsi(false);
-}}
-        className="px-2 py-0.5 rounded bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40"
-      >
-        Slides / PDF
-      </button>
-    </div>
-  </div>
-)}
-                          <div className="flex-1 w-full min-h-0">
-                            <JitsiMeeting
-                              key={`jitsi-${session.id}-${jitsiOpenCount}`}
-                              domain="meet.jit.si"
-                              onApiReady={handleJitsiApiReady}
-                             roomName={`MAU-Classroom-${session.id}`}
-                              configOverwrite={{
-                                startWithAudioMuted: true,
-                                startWithVideoMuted: false,
-                                disableModeratorIndicator: true,
-                                prejoinPageEnabled: false,
-                                enableLobby: false,
-                                enableUserRolesBasedOnToken: false,
-                                requireDisplayName: false,
+                          <div className="flex items-center space-x-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                jitsiCleanupRef.current?.();
+                                jitsiCleanupRef.current = null;
+                                jitsiApiRef.current = null;
+                                jitsiLocalParticipantIdRef.current = null;
+                                setJitsiReady(false);
+                                setJitsiParticipants([]);
+                                setIsJitsiModerator(false);
+                                setIsScreenSharing(false);
+                                setJitsiOpenCount((count) => count + 1);
                               }}
-                              interfaceConfigOverwrite={{
-                                DISABLE_JOIN_LEAVE_NOTIFICATIONS: true,
+                              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+                            >
+                              Reload Video
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = !lowData;
+                                setLowData(next);
+                                try {
+                                  jitsiApiRef.current?.executeCommand(
+                                    "setVideoQuality",
+                                    next ? 180 : 720
+                                  );
+                                } catch (error) {
+                                  console.error("[JITSI] Failed to change video quality:", error);
+                                }
                               }}
-                              userInfo={{
-                                displayName: currentUser.fullName,
-                                email: currentUser.email,
-                              }}
-onReadyToClose={() => {
-  jitsiCleanupRef.current?.();
-  jitsiCleanupRef.current = null;
-  setJitsiParticipants([]);
-  setShowJitsi(false);
-}}
-                              getIFrameRef={(iframeRef) => {
-                                iframeRef.style.height = "100%";
-                                iframeRef.style.width = "100%";
-                                iframeRef.style.border = "none";
-                              }}
-                            />
+                              className={`px-2 py-0.5 rounded border ${
+                                lowData
+                                  ? "bg-amber-600/20 text-amber-300 border-amber-500/40"
+                                  : "bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700"
+                              }`}
+                              title="Use less internet and CPU by receiving low-quality video"
+                            >
+                              Low data: {lowData ? "ON" : "OFF"}
+                            </button>
+
+                            {isInstructor && newTabUrl && (
+                              <a
+                                href={newTabUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="px-2 py-0.5 rounded bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40"
+                              >
+                                Open in new tab
+                              </a>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => setShowJitsi(false)}
+                              className="px-2 py-0.5 rounded bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40"
+                            >
+                              Slides / PDF
+                            </button>
                           </div>
                         </div>
-                      ) : pdfUrl ? (
-                        <div className="w-full h-full flex flex-col">
+                      )}
+                      <div className="flex-1 w-full min-h-0">{jitsiElement}</div>
+                    </div>
+
+                    {!showJitsi &&
+                      (pdfUrl ? (
+                       <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
                           <div className="bg-slate-900 border-b border-slate-800 px-4 py-1.5 flex items-center justify-between text-xs shrink-0">
-                            <span className="text-slate-300 font-medium truncate">📄 {pdfName}</span>
+                            <span className="text-slate-300 font-medium truncate">
+                              📄 {pdfName}
+                            </span>
                             {isInstructor && (
-  <button
-    onClick={handleClearPdf}
-    className="text-red-400 hover:text-red-300 px-2 py-0.5 rounded bg-red-500/10"
-  >
-    Remove PDF
-  </button>
-)}
+                              <button
+                                type="button"
+                                onClick={handleClearPdf}
+                                className="text-red-400 hover:text-red-300 px-2 py-0.5 rounded bg-red-500/10"
+                              >
+                                Remove PDF
+                              </button>
+                            )}
                           </div>
                           <iframe
                             src={`${pdfUrl}#toolbar=0&navpanes=0`}
@@ -1560,100 +1715,118 @@ onReadyToClose={() => {
                           />
                         </div>
                       ) : (
-                        <div className="max-w-2xl w-full bg-slate-900/90 border border-slate-800/80 rounded-xl p-6 shadow-2xl">
-                          <div className="flex items-center justify-between mb-3 border-b border-slate-800 pb-3">
-                            <span className="text-xs font-mono font-bold text-blue-400 uppercase tracking-wider">
-                              MAU Computer Science & Engineering
-                            </span>
-                            <span className="text-xs text-slate-400">Week 7 • Lecture 14</span>
+                        <div className="w-full h-full flex flex-col items-center justify-center text-center px-6 bg-slate-950">
+                          <div className="w-20 h-20 rounded-2xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center mb-5">
+                            <FileText className="w-10 h-10 text-blue-400" />
                           </div>
-                          <h2 className="text-xl font-bold text-white mb-1">
-                            {sampleSlides[currentSlideIndex].title}
+                          <h2 className="text-xl font-bold text-white mb-2">
+                            No presentation uploaded yet
                           </h2>
-                          <p className="text-xs text-slate-300 mb-4">
-                            {sampleSlides[currentSlideIndex].subtitle}
+                          <p className="text-sm text-slate-400 max-w-md leading-6">
+                            {isInstructor
+                              ? "Upload a PDF presentation to share your lecture materials with students."
+                              : "Your instructor has not shared a PDF presentation yet. Please wait."}
                           </p>
-                          <div className="p-3.5 rounded-lg bg-slate-950/80 border border-blue-500/30 text-blue-300 font-mono text-xs my-3 text-center">
-                            {sampleSlides[currentSlideIndex].diagram}
-                          </div>
-                          <div className="space-y-2 mt-4">
-                            {sampleSlides[currentSlideIndex].points.map((pt, idx) => (
-                              <div key={idx} className="flex items-start space-x-2 text-xs text-slate-300">
-                                <span className="text-blue-400 mt-0.5">•</span>
-                                <span>{pt}</span>
-                              </div>
-                            ))}
-                          </div>
+                          {isInstructor && (
+                            <button
+                              type="button"
+                              onClick={() => pdfInputRef.current?.click()}
+                              className="mt-6 flex items-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-500 px-5 py-3 text-sm font-semibold text-white transition"
+                            >
+                              <FileText className="w-4 h-4" />
+                              Upload PDF Presentation
+                            </button>
+                          )}
                         </div>
-                      )}
-                    </div>
+                      ))}
+                  </div>
 
-                    {!showJitsi && (
-                      <div className="absolute top-12 right-4 w-44 sm:w-56 h-32 sm:h-40 rounded-xl overflow-hidden shadow-2xl border-2 border-blue-500/80 bg-slate-900">
-                        <div className="flex-1 h-full relative flex items-center justify-center bg-gradient-to-b from-slate-800 to-slate-950">
-                          <div className="w-16 h-16 rounded-full bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center text-white font-bold text-xl mx-auto">
-                            {currentUser.fullName.charAt(0)}
-                          </div>
-                        </div>
-                        <div className="px-2 py-1 bg-slate-950/90 flex items-center justify-between text-[11px]">
-                          <span className="truncate text-slate-200 font-medium">
-                            {currentUser.fullName} (You)
-                          </span>
-                          {isMuted ? <MicOff className="w-3 h-3 text-red-400 shrink-0" /> : <Mic className="w-3 h-3 text-emerald-400 shrink-0" />}
+                  {!showJitsi && (
+                    <div className="absolute top-12 right-4 w-44 sm:w-56 h-32 sm:h-40 rounded-xl overflow-hidden shadow-2xl border-2 border-blue-500/80 bg-slate-900">
+                      <div className="flex-1 h-full relative flex items-center justify-center bg-gradient-to-b from-slate-800 to-slate-950">
+                        <div className="w-16 h-16 rounded-full bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center text-white font-bold text-xl mx-auto">
+                          {currentUser.fullName.charAt(0)}
                         </div>
                       </div>
-                    )}
-                  </div>
-                  {/* Horizontal attendees */}
-                  {viewMode !== "gallery" && (
-                    <div className="h-28 flex items-center space-x-2.5 overflow-x-auto pb-1 shrink-0">
+                      <div className="px-2 py-1 bg-slate-950/90 flex items-center justify-between text-[11px]">
+                        <span className="truncate text-slate-200 font-medium">
+                          {currentUser.fullName} (You)
+                        </span>
+                        {isMuted ? (
+                          <MicOff className="w-3 h-3 text-red-400 shrink-0" />
+                        ) : (
+                          <Mic className="w-3 h-3 text-emerald-400 shrink-0" />
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Horizontal attendees */}
+                {viewMode !== "gallery" && (
+                  <div className="h-28 flex items-center space-x-2.5 overflow-x-auto pb-1 shrink-0">
                     {!showJitsi && (
-                      <div className="w-36 h-24 rounded-xl zoom-glass zoom-video-tile border border-slate-700/50 p-1 flex flex-col justify-between shrink-0 overflow-hidden">
+                      <div className="w-36 h-24 rounded-xl bg-slate-900 border border-slate-700/50 p-1 flex flex-col justify-between shrink-0 overflow-hidden">
                         <div className="flex-1 flex items-center justify-center relative overflow-hidden rounded">
                           <div className="relative">
                             <div className="w-10 h-10 rounded-full bg-blue-700 flex items-center justify-center font-bold text-xs text-white">
                               {currentUser.fullName.charAt(0)}
                             </div>
-                            {isHandRaised && <span className="absolute -top-1 -right-2 text-sm">✋</span>}
+                            {isHandRaised && (
+                              <span className="absolute -top-1 -right-2 text-sm">✋</span>
+                            )}
                           </div>
                         </div>
                         <div className="flex items-center justify-between px-1.5 py-0.5 bg-slate-900/90 rounded text-[10px]">
                           <span className="truncate text-slate-300 font-medium">You</span>
-                          {isMuted ? <MicOff className="w-3 h-3 text-red-400" /> : <Mic className="w-3 h-3 text-emerald-400" />}
+                          {isMuted ? (
+                            <MicOff className="w-3 h-3 text-red-400" />
+                          ) : (
+                            <Mic className="w-3 h-3 text-emerald-400" />
+                          )}
                         </div>
                       </div>
                     )}
+
                     {(session.activeAttendees || [])
-                      .filter((a) => String(a.id) !== String(currentUser.id) && a.role === "STUDENT")
+                      .filter(
+                        (a) => String(a.id) !== String(currentUser.id) && a.role === "STUDENT"
+                      )
                       .map((att) => (
                         <div
                           key={att.id}
-                          className="w-36 h-24 rounded-xl zoom-glass zoom-video-tile border border-slate-700/50 p-1 flex flex-col justify-between shrink-0 overflow-hidden"
+                          className="w-36 h-24 rounded-xl bg-slate-900 border border-slate-700/50 p-1 flex flex-col justify-between shrink-0 overflow-hidden"
                         >
                           <div className="flex-1 flex items-center justify-center">
                             <div className="relative">
                               <div className="w-10 h-10 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center font-bold text-xs text-slate-200">
                                 {att.name.charAt(0)}
                               </div>
-                              {att.isHandRaised && <span className="absolute -top-1 -right-2 text-sm">✋</span>}
+                              {att.isHandRaised && (
+                                <span className="absolute -top-1 -right-2 text-sm">✋</span>
+                              )}
                             </div>
                           </div>
                           <div className="flex items-center justify-between px-1.5 py-0.5 bg-slate-900/90 rounded text-[10px]">
                             <span className="truncate text-slate-300">{att.name}</span>
-                            {att.isMuted ? <MicOff className="w-3 h-3 text-red-400 shrink-0" /> : <Mic className="w-3 h-3 text-emerald-400 shrink-0" />}
+                            {att.isMuted ? (
+                              <MicOff className="w-3 h-3 text-red-400 shrink-0" />
+                            ) : (
+                              <Mic className="w-3 h-3 text-emerald-400 shrink-0" />
+                            )}
                           </div>
                         </div>
                       ))}
                   </div>
                 )}
-                </div>
-              )}
-
+              </div>
 
               {/* Whiteboard View */}
               {viewMode === "whiteboard" && (
                 <div className="flex-1 rounded-xl overflow-hidden border border-slate-800 bg-slate-950">
-                  <WhiteboardCanvas />
+                  <Suspense fallback={<LoadingBox text="Loading whiteboard…" />}>
+                    <WhiteboardCanvas />
+                  </Suspense>
                 </div>
               )}
             </div>
@@ -1662,8 +1835,12 @@ onReadyToClose={() => {
             {activeDrawer && (
               <div className="w-80 sm:w-96 border-l border-slate-800 bg-slate-900/95 flex flex-col shrink-0">
                 <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
-                  <span className="font-semibold text-sm text-slate-100 capitalize">{activeDrawer}</span>
+                  <span className="font-semibold text-sm text-slate-100 capitalize">
+                    {activeDrawer}
+                  </span>
                   <button
+                    type="button"
+                    aria-label="Close panel"
                     onClick={() => setActiveDrawer(null)}
                     className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
                   >
@@ -1675,7 +1852,10 @@ onReadyToClose={() => {
                   <>
                     <div className="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
                       {(session.chatMessages || []).map((msg) => (
-                        <div key={msg.id} className="p-2.5 rounded-xl bg-slate-800/70 border border-slate-700/50">
+                        <div
+                          key={msg.id}
+                          className="p-2.5 rounded-xl bg-slate-800/70 border border-slate-700/50"
+                        >
                           <div className="flex items-center justify-between text-[10px] text-slate-400 mb-1">
                             <span className="font-semibold text-slate-200">{msg.senderName}</span>
                             <span>{msg.timestamp}</span>
@@ -1685,16 +1865,21 @@ onReadyToClose={() => {
                       ))}
                       <div ref={chatBottomRef} />
                     </div>
-                    <form onSubmit={handleSendMessage} className="p-3 border-t border-slate-800 flex items-center space-x-2">
+                    <form
+                      onSubmit={handleSendMessage}
+                      className="p-3 border-t border-slate-800 flex items-center space-x-2"
+                    >
                       <input
                         type="text"
                         value={chatInput}
                         onChange={(e) => setChatInput(e.target.value)}
                         placeholder="Type a message..."
+                        aria-label="Chat message"
                         className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-blue-500"
                       />
                       <button
                         type="submit"
+                        aria-label="Send message"
                         className="p-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white"
                       >
                         <Send className="w-4 h-4" />
@@ -1721,170 +1906,155 @@ onReadyToClose={() => {
                         </button>
                       </div>
                     )}
+
                     {/* Instructor Waiting Room */}
-{isInstructor && (
-  <div className="mb-3 pb-3 border-b border-slate-800">
-    <div className="flex items-center justify-between mb-2">
-      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
-        Waiting Room
-      </span>
+                    {isInstructor && (
+                      <div className="mb-3 pb-3 border-b border-slate-800">
+                        <div className="flex items-center justify-between mb-2">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
+                            Waiting Room
+                          </span>
+                          <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-400">
+                            {waitingAdmissions.length} waiting
+                          </span>
+                        </div>
 
-      <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-400">
-        {waitingAdmissions.length} waiting
-      </span>
-    </div>
+                        {admissionError && (
+                          <div className="mb-2 rounded-lg border border-red-500/20 bg-red-500/10 p-2 text-[11px] text-red-300">
+                            {admissionError}
+                          </div>
+                        )}
 
-    {admissionError && (
-      <div className="mb-2 rounded-lg border border-red-500/20 bg-red-500/10 p-2 text-[11px] text-red-300">
-        {admissionError}
-      </div>
-    )}
+                        {waitingAdmissions.length === 0 ? (
+                          <p className="py-3 text-center text-[11px] text-slate-500">
+                            No students waiting for admission.
+                          </p>
+                        ) : (
+                          waitingAdmissions.map((admission) => (
+                            <div
+                              key={admission.id}
+                              className="mb-2 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3"
+                            >
+                              <div className="flex items-center gap-2">
+                                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-500/10 font-bold text-amber-300">
+                                  {admission.student_name.charAt(0).toUpperCase()}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate font-semibold text-slate-100">
+                                    {admission.student_name}
+                                  </p>
+                                  <p className="truncate text-[10px] text-slate-400">
+                                    @{admission.student_username}
+                                  </p>
+                                  <p className="text-[10px] text-slate-500">
+                                    Requested:{" "}
+                                    {new Date(admission.requested_at).toLocaleTimeString()}
+                                  </p>
+                                </div>
+                              </div>
 
-    {waitingAdmissions.length === 0 ? (
-      <p className="py-3 text-center text-[11px] text-slate-500">
-        No students waiting for admission.
-      </p>
-    ) : (
-      waitingAdmissions.map((admission) => (
-        <div
-          key={admission.id}
-          className="mb-2 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3"
-        >
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-500/10 font-bold text-amber-300">
-              {admission.student_name.charAt(0).toUpperCase()}
-            </div>
+                              <div className="mt-3 flex gap-2">
+                                <button
+                                  type="button"
+                                  disabled={processingAdmissionId !== null}
+                                  onClick={() => handleAdmitStudent(admission.id)}
+                                  className="flex-1 rounded-lg bg-emerald-600 px-3 py-2 text-[11px] font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  {processingAdmissionId === admission.id
+                                    ? "Processing..."
+                                    : "Admit"}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={processingAdmissionId !== null}
+                                  onClick={() => handleRejectStudent(admission.id)}
+                                  className="flex-1 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11px] font-semibold text-red-300 transition hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  Reject
+                                </button>
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
 
-            <div className="min-w-0 flex-1">
-              <p className="truncate font-semibold text-slate-100">
-                {admission.student_name}
-              </p>
+                    {/* Live Jitsi participants */}
+                    <div className="pb-2 border-b border-slate-800">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+                          Live Meeting
+                        </span>
+                        <span className="text-[10px] text-slate-400">
+                          {jitsiParticipants.length} connected
+                        </span>
+                      </div>
 
-              <p className="truncate text-[10px] text-slate-400">
-                @{admission.student_username}
-              </p>
+                      {jitsiParticipants.length === 0 ? (
+                        <p className="text-[11px] text-slate-500 py-2">
+                          Waiting for live participants...
+                        </p>
+                      ) : (
+                        jitsiParticipants.map((participant) => (
+                          <div
+                            key={participant.id}
+                            className="flex items-center justify-between p-2 mb-1 rounded-xl bg-emerald-950/20 border border-emerald-800/30"
+                          >
+                            <div className="flex items-center space-x-2 truncate">
+                              <div className="w-7 h-7 rounded-full bg-emerald-900/60 flex items-center justify-center font-bold text-[11px] shrink-0">
+                                {participant.displayName.charAt(0).toUpperCase()}
+                              </div>
+                              <span className="truncate text-slate-200 font-medium">
+                                {participant.displayName}
+                              </span>
+                              {participant.role === "moderator" && (
+                                <span className="text-[9px] text-blue-300">Host</span>
+                              )}
+                            </div>
 
-              <p className="text-[10px] text-slate-500">
-                Requested: {new Date(admission.requested_at).toLocaleTimeString()}
-              </p>
-            </div>
-          </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {participant.isMuted ? (
+                                <MicOff className="w-3.5 h-3.5 text-red-400" />
+                              ) : (
+                                <Mic className="w-3.5 h-3.5 text-emerald-400" />
+                              )}
+                              {participant.isVideoMuted ? (
+                                <VideoOff className="w-3.5 h-3.5 text-red-400" />
+                              ) : (
+                                <Video className="w-3.5 h-3.5 text-emerald-400" />
+                              )}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
 
-          <div className="mt-3 flex gap-2">
-            <button
-              type="button"
-              disabled={processingAdmissionId !== null}
-              onClick={() => handleAdmitStudent(admission.id)}
-              className="flex-1 rounded-lg bg-emerald-600 px-3 py-2 text-[11px] font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {processingAdmissionId === admission.id
-                ? "Processing..."
-                : "Admit"}
-            </button>
+                    {/* Registered attendees */}
+                    <div className="pt-2">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                        Registered Attendees
+                      </p>
 
-            <button
-              type="button"
-              disabled={processingAdmissionId !== null}
-              onClick={() => handleRejectStudent(admission.id)}
-              className="flex-1 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11px] font-semibold text-red-300 transition hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Reject
-            </button>
-          </div>
-        </div>
-      ))
-    )}
-  </div>
-)}
-{/* Live Jitsi participants */}
-<div className="pb-2 border-b border-slate-800">
-  <div className="flex items-center justify-between mb-2">
-    <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
-      Live Meeting
-    </span>
-    <span className="text-[10px] text-slate-400">
-      {jitsiParticipants.length} connected
-    </span>
-  </div>
-
-  {jitsiParticipants.length === 0 ? (
-    <p className="text-[11px] text-slate-500 py-2">
-      Waiting for live participants...
-    </p>
-  ) : (
-    jitsiParticipants.map((participant) => (
-      <div
-        key={participant.id}
-        className="flex items-center justify-between p-2 mb-1 rounded-xl bg-emerald-950/20 border border-emerald-800/30"
-      >
-        <div className="flex items-center space-x-2 truncate">
-          <div className="w-7 h-7 rounded-full bg-emerald-900/60 flex items-center justify-center font-bold text-[11px] shrink-0">
-            {participant.displayName.charAt(0).toUpperCase()}
-          </div>
-          <span className="truncate text-slate-200 font-medium">
-            {participant.displayName}
-          </span>
-          {participant.role === "moderator" && (
-            <span className="text-[9px] text-blue-300">Host</span>
-          )}
-        </div>
-
-<div className="flex items-center gap-2 shrink-0">
-  {participant.isMuted ? (
-    <MicOff
-      className="w-3.5 h-3.5 text-red-400"
-      title="Microphone muted"
-    />
-  ) : (
-    <Mic
-      className="w-3.5 h-3.5 text-emerald-400"
-      title="Microphone on"
-    />
-  )}
-
-  {participant.isVideoMuted ? (
-    <VideoOff
-      className="w-3.5 h-3.5 text-red-400"
-      title="Camera off"
-    />
-  ) : (
-    <Video
-      className="w-3.5 h-3.5 text-emerald-400"
-      title="Camera on"
-    />
-  )}
-</div>
-      </div>
-    ))
-  )}
-</div>
-
-{/* Existing database attendees */}
-<div className="pt-2">
-  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-    Registered Attendees
-  </p>
-
-  {(session.activeAttendees || []).map((att) => (
-    <div
-      key={att.id}
-      className="flex items-center justify-between p-2 mb-1 rounded-xl bg-slate-800/60 border border-slate-700/40"
-    >
-      <div className="flex items-center space-x-2 truncate">
-        <div className="w-7 h-7 rounded-full bg-slate-700 flex items-center justify-center font-bold text-[11px] shrink-0">
-          {att.name.charAt(0)}
-        </div>
-        <span className="truncate text-slate-200 font-medium">{att.name}</span>
-        {att.isHandRaised && <span>✋</span>}
-      </div>
-      {att.isMuted ? (
-        <MicOff className="w-3.5 h-3.5 text-red-400 shrink-0" />
-      ) : (
-        <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-      )}
-    </div>
-  ))}
-</div>
+                      {(session.activeAttendees || []).map((att) => (
+                        <div
+                          key={att.id}
+                          className="flex items-center justify-between p-2 mb-1 rounded-xl bg-slate-800/60 border border-slate-700/40"
+                        >
+                          <div className="flex items-center space-x-2 truncate">
+                            <div className="w-7 h-7 rounded-full bg-slate-700 flex items-center justify-center font-bold text-[11px] shrink-0">
+                              {att.name.charAt(0)}
+                            </div>
+                            <span className="truncate text-slate-200 font-medium">{att.name}</span>
+                            {att.isHandRaised && <span>✋</span>}
+                          </div>
+                          {att.isMuted ? (
+                            <MicOff className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                          ) : (
+                            <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -1892,83 +2062,77 @@ onReadyToClose={() => {
           </div>
 
           {/* Bottom Control Bar */}
-          <div className="px-3 sm:px-5 py-2.5 zoom-glass-deep border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="px-3 sm:px-5 py-2.5 bg-slate-900 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex items-center space-x-1.5">
-              <button
-                type="button"
-                onClick={() => setViewMode("speaker")}
-                className={`p-2 rounded-xl border text-xs flex items-center space-x-1 ${
-                  viewMode === "speaker"
-                    ? "bg-blue-600/25 border-blue-500/50 text-blue-300"
-                    : "bg-slate-800/70 border-slate-700 text-slate-300 hover:bg-slate-800"
-                }`}
-                title="Speaker / Presentation View"
-              >
-                <Presentation className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("gallery")}
-                className={`p-2 rounded-xl border text-xs flex items-center space-x-1 ${
-                  viewMode === "gallery"
-                    ? "bg-blue-600/25 border-blue-500/50 text-blue-300"
-                    : "bg-slate-800/70 border-slate-700 text-slate-300 hover:bg-slate-800"
-                }`}
-                title="Gallery View"
-              >
-                <LayoutGrid className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("whiteboard")}
-                className={`p-2 rounded-xl border text-xs flex items-center space-x-1 ${
-                  viewMode === "whiteboard"
-                    ? "bg-blue-600/25 border-blue-500/50 text-blue-300"
-                    : "bg-slate-800/70 border-slate-700 text-slate-300 hover:bg-slate-800"
-                }`}
-                title="Whiteboard"
-              >
-                <PenTool className="w-4 h-4" />
-              </button>
+              {(
+                [
+                  { mode: "speaker", title: "Speaker / Presentation View", Icon: Presentation },
+                  { mode: "gallery", title: "Gallery View", Icon: LayoutGrid },
+                  { mode: "whiteboard", title: "Whiteboard", Icon: PenTool },
+                ] as const
+              ).map(({ mode, title, Icon }) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setViewMode(mode)}
+                  aria-label={title}
+                  title={title}
+                  className={`p-2 rounded-xl border text-xs flex items-center space-x-1 ${
+                    viewMode === mode
+                      ? "bg-blue-600/25 border-blue-500/50 text-blue-300"
+                      : "bg-slate-800/70 border-slate-700 text-slate-300 hover:bg-slate-800"
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                </button>
+              ))}
             </div>
 
             <div className="flex items-center flex-wrap gap-1.5 sm:gap-2">
               <button
                 type="button"
-                onClick={() => {
-  jitsiApiRef.current?.executeCommand("toggleAudio");
-}}
-                className={`px-3 py-2 rounded-xl border text-xs font-medium flex flex-col items-center min-w-[56px] ${
+                disabled={!jitsiReady}
+                aria-label="Toggle microphone"
+                onClick={() => jitsiApiRef.current?.executeCommand("toggleAudio")}
+                className={`px-3 py-2 min-w-[56px] ${iconBtnBase} ${
                   isMuted
                     ? "bg-red-950/60 border-red-500/40 text-red-300"
                     : "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800"
                 }`}
               >
-                {isMuted ? <MicOff className="w-4 h-4 mb-0.5" /> : <Mic className="w-4 h-4 mb-0.5" />}
+                {isMuted ? (
+                  <MicOff className="w-4 h-4 mb-0.5" />
+                ) : (
+                  <Mic className="w-4 h-4 mb-0.5" />
+                )}
                 <span className="text-[10px]">{isMuted ? "Unmute" : "Mute"}</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => {
-  jitsiApiRef.current?.executeCommand("toggleVideo");
-}}
-                className={`px-3 py-2 rounded-xl border text-xs font-medium flex flex-col items-center min-w-[56px] ${
+                disabled={!jitsiReady}
+                aria-label="Toggle camera"
+                onClick={() => jitsiApiRef.current?.executeCommand("toggleVideo")}
+                className={`px-3 py-2 min-w-[56px] ${iconBtnBase} ${
                   !isVideoOn
                     ? "bg-red-950/60 border-red-500/40 text-red-300"
                     : "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800"
                 }`}
               >
-                {isVideoOn ? <Video className="w-4 h-4 mb-0.5" /> : <VideoOff className="w-4 h-4 mb-0.5" />}
+                {isVideoOn ? (
+                  <Video className="w-4 h-4 mb-0.5" />
+                ) : (
+                  <VideoOff className="w-4 h-4 mb-0.5" />
+                )}
                 <span className="text-[10px]">{isVideoOn ? "Stop" : "Camera"}</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => {
-  jitsiApiRef.current?.executeCommand("toggleShareScreen");
-}}
-                className={`px-3 py-2 rounded-xl border text-xs font-medium flex flex-col items-center min-w-[64px] ${
+                disabled={!jitsiReady}
+                aria-label="Toggle screen sharing"
+                onClick={() => jitsiApiRef.current?.executeCommand("toggleShareScreen")}
+                className={`px-3 py-2 min-w-[64px] ${iconBtnBase} ${
                   isScreenSharing
                     ? "bg-emerald-950/60 border-emerald-500/40 text-emerald-300"
                     : "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800"
@@ -1977,84 +2141,45 @@ onReadyToClose={() => {
                 <MonitorUp className="w-4 h-4 mb-0.5" />
                 <span className="text-[10px]">Sharing</span>
               </button>
-{!isInstructor && pdfUrl && (
-  <button
-    type="button"
-onClick={() => {
-  jitsiCleanupRef.current?.();
-  jitsiCleanupRef.current = null;
 
-  jitsiApiRef.current = null;
-  jitsiLocalParticipantIdRef.current = null;
+              {!isInstructor && pdfUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowJitsi(false);
+                    setViewMode("speaker");
+                  }}
+                  className={`px-3 py-2 min-w-[54px] bg-blue-600/20 hover:bg-blue-600/30 border-blue-500/40 text-blue-300 ${iconBtnBase}`}
+                >
+                  <FileText className="w-4 h-4 mb-0.5" />
+                  <span className="text-[10px]">View PDF</span>
+                </button>
+              )}
 
-  setJitsiParticipants([]);
-  setIsJitsiModerator(false);
-  setIsScreenSharing(false);
-
-  setShowJitsi(false);
-  setViewMode("speaker");
-}}
-    className="px-3 py-2 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 text-xs font-medium flex flex-col items-center min-w-[54px]"
-  >
-    <FileText className="w-4 h-4 mb-0.5" />
-    <span className="text-[10px]">View PDF</span>
-  </button>
-)}
-{isInstructor && (
-  <>
-    <input
-      ref={pdfInputRef}
-      type="file"
-      accept="application/pdf"
-      onChange={handlePdfUpload}
-      className="hidden"
-    />
-
-    <button
-      type="button"
-onClick={() => {
-  jitsiCleanupRef.current?.();
-  jitsiCleanupRef.current = null;
-
-  jitsiApiRef.current = null;
-  jitsiLocalParticipantIdRef.current = null;
-
-  setJitsiParticipants([]);
-  setIsJitsiModerator(false);
-  setIsScreenSharing(false);
-
-  setShowJitsi(false);
-  pdfInputRef.current?.click();
-}}
-      className="px-3 py-2 rounded-xl bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium flex flex-col items-center min-w-[54px]"
-    >
-      <FileText className="w-4 h-4 mb-0.5" />
-      <span className="text-[10px]">PDF</span>
-    </button>
-  </>
-)}
+              {isInstructor && (
+                <>
+                  <input
+                    ref={pdfInputRef}
+                    type="file"
+                    accept="application/pdf"
+                    onChange={handlePdfUpload}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => pdfInputRef.current?.click()}
+                    className={`px-3 py-2 min-w-[54px] bg-slate-800/80 hover:bg-slate-800 border-slate-700 text-slate-200 ${iconBtnBase}`}
+                  >
+                    <FileText className="w-4 h-4 mb-0.5" />
+                    <span className="text-[10px]">PDF</span>
+                  </button>
+                </>
+              )}
 
               <button
                 type="button"
-onClick={() => {
-  if (showJitsi) {
-    jitsiCleanupRef.current?.();
-    jitsiCleanupRef.current = null;
-
-    jitsiApiRef.current = null;
-    jitsiLocalParticipantIdRef.current = null;
-
-    setJitsiParticipants([]);
-    setIsJitsiModerator(false);
-    setIsScreenSharing(false);
-
-    setShowJitsi(false);
-  } else {
-    setJitsiOpenCount((count) => count + 1);
-    setShowJitsi(true);
-  }
-}}
-                className={`px-3 py-2 rounded-xl border text-xs font-medium flex flex-col items-center min-w-[54px] ${
+                onClick={() => setShowJitsi((v) => !v)}
+                className={`px-3 py-2 min-w-[54px] ${iconBtnBase} ${
                   showJitsi
                     ? "bg-emerald-950/60 border-emerald-500/40 text-emerald-300"
                     : "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800"
@@ -2069,6 +2194,7 @@ onClick={() => {
                   <button
                     key={emoji}
                     type="button"
+                    aria-label={`React with ${emoji}`}
                     onClick={() => handleEmojiReaction(emoji)}
                     className="hover:scale-125 transition-transform text-sm px-1"
                   >
@@ -2080,7 +2206,9 @@ onClick={() => {
               <button
                 type="button"
                 onClick={handleToggleHandRaise}
-                className={`px-2.5 py-2 rounded-xl border text-xs font-medium flex flex-col items-center ${
+                aria-label="Raise hand"
+                aria-pressed={isHandRaised}
+                className={`px-2.5 py-2 ${iconBtnBase} ${
                   isHandRaised
                     ? "bg-amber-950/60 border-amber-500/40 text-amber-300"
                     : "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800"
@@ -2093,7 +2221,7 @@ onClick={() => {
               <button
                 type="button"
                 onClick={() => setActiveDrawer((d) => (d === "participants" ? null : "participants"))}
-                className={`relative px-3 py-2 rounded-xl border text-xs font-medium flex flex-col items-center min-w-[60px] ${
+                className={`relative px-3 py-2 min-w-[60px] ${iconBtnBase} ${
                   activeDrawer === "participants"
                     ? "bg-blue-600/25 border-blue-500/50 text-blue-300"
                     : "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800"
@@ -2101,18 +2229,15 @@ onClick={() => {
               >
                 <Users className="w-4 h-4 mb-0.5" />
                 <span className="text-[10px]">People</span>
-                <span className="absolute -top-1.5 -right-1 px-1.5 py-0.2 rounded-full bg-blue-600 text-[10px] font-bold text-white">
-                {Math.max(
-  (session.activeAttendees || []).length,
-  jitsiParticipants.length
-)}
+                <span className="absolute -top-1.5 -right-1 px-1.5 py-0.5 rounded-full bg-blue-600 text-[10px] font-bold text-white">
+                  {Math.max((session.activeAttendees || []).length, jitsiParticipants.length)}
                 </span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setActiveDrawer((d) => (d === "chat" ? null : "chat"))}
-                className={`relative px-3 py-2 rounded-xl border text-xs font-medium flex flex-col items-center min-w-[54px] ${
+                className={`relative px-3 py-2 min-w-[54px] ${iconBtnBase} ${
                   activeDrawer === "chat"
                     ? "bg-blue-600/25 border-blue-500/50 text-blue-300"
                     : "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800"
@@ -2121,25 +2246,26 @@ onClick={() => {
                 <MessageSquare className="w-4 h-4 mb-0.5" />
                 <span className="text-[10px]">Chat</span>
                 {(session.chatMessages?.length || 0) > 0 && (
-                  <span className="absolute -top-1.5 -right-1 px-1.5 py-0.2 rounded-full bg-blue-600 text-[10px] font-bold text-white">
+                  <span className="absolute -top-1.5 -right-1 px-1.5 py-0.5 rounded-full bg-blue-600 text-[10px] font-bold text-white">
                     {session.chatMessages?.length}
                   </span>
                 )}
               </button>
 
               {isInstructor && (
-<button
-  type="button"
-  onClick={handleToggleRecording}
-  disabled={isUploadingRecording}
-  className={`px-3 py-2 rounded-xl border text-xs font-medium flex flex-col items-center min-w-[54px] ${
-    isUploadingRecording
-      ? "bg-slate-800 border-slate-700 text-slate-500 cursor-not-allowed opacity-60"
-      : isRecording
-        ? "bg-red-600 border-red-500 text-white"
-        : "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800"
-  }`}
->
+                <button
+                  type="button"
+                  onClick={handleToggleRecording}
+                  disabled={isUploadingRecording}
+                  aria-label={isRecording ? "Stop recording" : "Start recording"}
+                  className={`px-3 py-2 min-w-[54px] ${iconBtnBase} ${
+                    isUploadingRecording
+                      ? "bg-slate-800 border-slate-700 text-slate-500"
+                      : isRecording
+                        ? "bg-red-600 border-red-500 text-white"
+                        : "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800"
+                  }`}
+                >
                   <CircleDot className="w-4 h-4 mb-0.5" />
                   <span className="text-[10px]">{isRecording ? "Stop" : "REC"}</span>
                 </button>
@@ -2148,23 +2274,23 @@ onClick={() => {
 
             <div>
               {isInstructor ? (
-<button
-  type="button"
-  onClick={handleEndSessionForEveryone}
-  disabled={isUploadingRecording}
-  className={`px-3.5 py-2 rounded-xl text-white text-xs font-semibold flex items-center space-x-1.5 shadow-sm ${
-    isUploadingRecording
-      ? "bg-slate-700 cursor-not-allowed opacity-70"
-      : "bg-red-600 hover:bg-red-500"
-  }`}
->
-  <PhoneOff className="w-4 h-4" />
-  <span>{isUploadingRecording ? "Saving..." : "End Class"}</span>
-</button>
+                <button
+                  type="button"
+                  onClick={requestEndSession}
+                  disabled={isUploadingRecording}
+                  className={`px-3.5 py-2 rounded-xl text-white text-xs font-semibold flex items-center space-x-1.5 shadow-sm ${
+                    isUploadingRecording
+                      ? "bg-slate-700 cursor-not-allowed opacity-70"
+                      : "bg-red-600 hover:bg-red-500"
+                  }`}
+                >
+                  <PhoneOff className="w-4 h-4" />
+                  <span>{isUploadingRecording ? "Saving..." : "End Class"}</span>
+                </button>
               ) : (
                 <button
                   type="button"
-                  onClick={onClose}
+                  onClick={handleLeaveClass}
                   className="px-3.5 py-2 rounded-xl bg-red-600/90 hover:bg-red-500 text-white text-xs font-semibold flex items-center space-x-1.5"
                 >
                   <PhoneOff className="w-4 h-4" />
@@ -2173,6 +2299,40 @@ onClick={() => {
               )}
             </div>
           </div>
+
+          {/* End-class confirmation (replaces confirm()) */}
+          {showEndConfirm && (
+            <div className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="End classroom"
+                className="w-full max-w-sm rounded-2xl border border-slate-700 bg-slate-900 p-6 text-center shadow-2xl"
+              >
+                <h3 className="text-lg font-semibold text-white">End this classroom?</h3>
+                <p className="mt-2 text-sm text-slate-400">
+                  The class will end for everyone.
+                  {recordingBlob ? " Your recording will be uploaded first." : ""}
+                </p>
+                <div className="mt-6 flex gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowEndConfirm(false)}
+                    className="flex-1 rounded-xl border border-slate-700 px-4 py-2.5 text-sm font-medium text-slate-300 hover:bg-slate-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={performEndSession}
+                    className="flex-1 rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-500"
+                  >
+                    End Class
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </motion.div>
       </div>
     </AnimatePresence>

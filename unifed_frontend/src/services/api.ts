@@ -72,7 +72,7 @@ const forceLogout = () => {
 // ---------- REQUEST INTERCEPTOR ----------
 api.interceptors.request.use((config) => {
   const token = getAccessToken();
-  console.log('[api→]', config.method?.toUpperCase(), config.url, '| token:', token ? token.slice(0, 20) + '…' : 'NULL');
+  console.log('[api→]', config.method?.toUpperCase(), config.url, '| authenticated:', !!token);
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   } else {
@@ -683,6 +683,9 @@ export const incrementMediaViews = (id: string): Promise<void> => api.post(`/med
 export const toggleMediaLike = (id: string): Promise<{ likesCount: number }> => api.post(`/media-posts/${numericId(id)}/like/`).then(r => r.data);
 
 // ---------- ZOOM CLASS SESSIONS ----------
+// NOTE: activeAttendees / chatMessages are now read-only on the server.
+// They are changed only through the dedicated endpoints further below
+// (postZoomChat, attendZoomClass, leaveZoomClass, setZoomHand, lowerZoomHands).
 const toZoomSnakeCase = (data: any): any => {
   const keyMap: Record<string, string> = {
     courseId: 'course', course: 'course',
@@ -705,7 +708,7 @@ const toZoomSnakeCase = (data: any): any => {
     activeAttendees: 'active_attendees', active_attendees: 'active_attendees',
     chatMessages: 'chat_messages', chat_messages: 'chat_messages',
   };
-const result: any = {};
+  const result: any = {};
   for (const [k, v] of Object.entries(data)) {
     const snake = keyMap[k];
     if (!snake) continue;
@@ -717,8 +720,9 @@ const result: any = {};
   }
   return result;
 };
+
 const fromZoomSnakeCase = (raw: any) => ({
-    presentationPdfUrl: raw?.presentation_pdf_url ?? raw?.presentationPdfUrl ?? null,
+  presentationPdfUrl: raw?.presentation_pdf_url ?? raw?.presentationPdfUrl ?? null,
   presentationPdfName: raw?.presentation_pdf_name ?? raw?.presentationPdfName ?? '',
   presentationPdfPublicId: raw?.presentation_pdf_public_id ?? raw?.presentationPdfPublicId ?? '',
   id: String(raw?.id ?? ''),
@@ -742,9 +746,17 @@ const fromZoomSnakeCase = (raw: any) => ({
   activeAttendees: raw?.active_attendees ?? raw?.activeAttendees ?? [],
   chatMessages: raw?.chat_messages ?? raw?.chatMessages ?? [],
 });
-export const getZoomSessions = (): Promise<any[]> => api.get('/zoom-sessions/').then(r => unwrapList<any>(r.data).map(fromZoomSnakeCase));
+
+export const getZoomSessions = (): Promise<any[]> =>
+  api.get('/zoom-sessions/')
+    .then(r => unwrapList<any>(r.data).map(fromZoomSnakeCase));
+
+export const getZoomSession = (id: string): Promise<any> =>
+  api.get(`/zoom-sessions/${numericId(id)}/`)
+    .then(r => fromZoomSnakeCase(r.data));
 export const addZoomSession = (data: any): Promise<any> => api.post('/zoom-sessions/', toZoomSnakeCase(data)).then(r => fromZoomSnakeCase(r.data));
 export const updateZoomSession = (id: string, data: any): Promise<any> => api.patch(`/zoom-sessions/${numericId(id)}/`, toZoomSnakeCase(data)).then(r => fromZoomSnakeCase(r.data));
+
 export const uploadZoomSessionPresentation = async (
   id: string,
   file: File
@@ -781,6 +793,33 @@ export const uploadZoomSessionRecording = async (
 
   return fromZoomSnakeCase(data);
 };
+
+export interface JaasMeetingCredentials {
+  app_id: string;
+  room_name: string;
+  jwt: string;
+  expires_at: string;
+  moderator: boolean;
+}
+
+export const getJaasMeetingToken = async (
+  sessionId: string
+): Promise<JaasMeetingCredentials> => {
+  const { data } = await api.post(
+    `/zoom-sessions/${numericId(sessionId)}/jaas-token/`
+  );
+
+  return data as JaasMeetingCredentials;
+};
+
+export const startZoomSession = async (id: string): Promise<any> => {
+  const { data } = await api.post(
+    `/zoom-sessions/${numericId(id)}/start/`
+  );
+
+  return fromZoomSnakeCase(data);
+};
+
 export const endZoomSession = async (id: string): Promise<any> => {
   const { data } = await api.post(
     `/zoom-sessions/${numericId(id)}/end/`
@@ -788,6 +827,7 @@ export const endZoomSession = async (id: string): Promise<any> => {
 
   return fromZoomSnakeCase(data);
 };
+
 export const clearZoomSessionPresentation = async (
   id: string
 ): Promise<any> => {
@@ -797,7 +837,54 @@ export const clearZoomSessionPresentation = async (
 
   return fromZoomSnakeCase(data);
 };
+
 export const deleteZoomSession = (id: string): Promise<void> => api.delete(`/zoom-sessions/${numericId(id)}/`).then(() => undefined);
+
+// ---------- ZOOM LIVE CLASSROOM STATE (chat / attendance / hands) ----------
+// The server sets the sender's name and role, and applies each change atomically.
+export const postZoomChat = async (
+  sessionId: string,
+  message: string
+): Promise<{ ok: boolean; message: any }> => {
+  const { data } = await api.post(
+    `/zoom-sessions/${numericId(sessionId)}/chat/`,
+    { message }
+  );
+  return data;
+};
+
+// Joins the class and also works as the 30-second heartbeat.
+export const attendZoomClass = async (sessionId: string): Promise<any> => {
+  const { data } = await api.post(
+    `/zoom-sessions/${numericId(sessionId)}/attend/`
+  );
+  return data;
+};
+
+export const leaveZoomClass = async (sessionId: string): Promise<any> => {
+  const { data } = await api.post(
+    `/zoom-sessions/${numericId(sessionId)}/leave-class/`
+  );
+  return data;
+};
+
+export const setZoomHand = async (
+  sessionId: string,
+  raised: boolean
+): Promise<any> => {
+  const { data } = await api.post(
+    `/zoom-sessions/${numericId(sessionId)}/hand/`,
+    { raised }
+  );
+  return data;
+};
+
+export const lowerZoomHands = async (sessionId: string): Promise<any> => {
+  const { data } = await api.post(
+    `/zoom-sessions/${numericId(sessionId)}/lower-hands/`
+  );
+  return data;
+};
 
 // ---------- ZOOM CLASS WAITING ROOM ----------
 
@@ -866,13 +953,14 @@ export const rejectZoomStudent = async (
   );
   return data;
 };
+
 // =====================================================================
 // ✅ REAL API CALLS FOR MMS (Material Management System)
 // =====================================================================
 export const getInventoryItems = (): Promise<any[]> => api.get('/mms/inventory/').then(r => unwrapList(r.data));
 export const addInventoryItem = (item: any): Promise<any> => api.post('/mms/inventory/', item).then(r => r.data);
 
-// ✅ FIXED: Now points to the custom action endpoint to trigger the bin-card ledger
+// Points to the custom action endpoint to trigger the bin-card ledger
 export const adjustStock = (id: string, delta: number, reason: string, by: string): Promise<any> => {
   return api.post(`/mms/inventory/${id}/adjust-stock/`, {
     delta,
@@ -929,10 +1017,7 @@ export const acknowledgeHardwareAlert = (id: string, name: string): Promise<any>
 export const addBiometricEvent = (ev: any): Promise<any> => api.post('/iot/biometrics/', ev).then(r => r.data);
 
 // =====================================================================
-
-
-// =====================================================================
-// ✅ STUDENT CLINIC — localStorage-backed (swap to API later)  [ADDED]
+// ✅ STUDENT CLINIC — localStorage-backed (swap to API later)
 // =====================================================================
 const CLINIC_PROFILES_KEY = 'uscms_clinic_profiles';
 const CLINIC_APPOINTMENTS_KEY = 'uscms_clinic_appointments';
@@ -1121,8 +1206,6 @@ export const dispatchEmergencyAmbulance = (
 };
 
 // =====================================================================
-
-
 // ---------- EXPORT ----------
 export const CampusDatabase = {
   // Users
@@ -1209,15 +1292,18 @@ export const CampusDatabase = {
   // Media Posts
   getMediaPosts, saveMediaPosts, addMediaPost, updateMediaPost, uploadMediaPost, deleteMediaPost, incrementMediaViews, toggleMediaLike,
 
-// Zoom
-getZoomSessions,
-addZoomSession,
-updateZoomSession,
-deleteZoomSession,
-uploadZoomSessionPresentation,
-uploadZoomSessionRecording,
-endZoomSession,
-clearZoomSessionPresentation,
+  // Zoom
+  getZoomSessions,
+  getZoomSession,
+  addZoomSession,
+  updateZoomSession,
+  deleteZoomSession,
+  uploadZoomSessionPresentation,
+  uploadZoomSessionRecording,
+  startZoomSession,
+  endZoomSession,
+  clearZoomSessionPresentation,
+
   // 👇 MMS (Now using real Django API) 👇
   getInventoryItems, addInventoryItem, adjustStock, getMaterialRequisitions, addMaterialRequisition, updateMaterialRequisitionStatus, getGoodsReceivingRecords, addGoodsReceivingRecord, getFixedAssets, addFixedAsset, getInterStoreTransfers, addInterStoreTransfer, updateInterStoreTransferStatus, getPropertyReturns, addPropertyReturn, getCampusGatePasses, addCampusGatePass, updateGatePassStatus, getMaintenanceOrders, addMaintenanceOrder, updateMaintenanceOrderStatus, getPhysicalAudits, updatePhysicalAuditEntry, getPurchaseOrders, addPurchaseOrder, updatePurchaseOrderStatus, getVendors, addVendor, getAssetDisposals, addAssetDisposal, updateDisposalStatus, getHazardousMaterials, addHazardousMaterial, getStockBinCards, getDepartmentBudgets, updateDepartmentBudget, getDonationGrantAssets, addDonationGrantAsset,
 
@@ -1233,8 +1319,14 @@ clearZoomSessionPresentation,
   getAmbulanceCalls, saveAmbulanceCalls, dispatchEmergencyAmbulance,
 };
 
-const UCS_API_KEY = "ucs_18840f9b7c82.rtGk8SzsghvmSkZFCbHmi0P8l7HU5dXcCPmPse6Kmk8";
-const UCS_BASE_URL = "https://university-clearance-system-ikpx.onrender.com/api";
+// ---------- UNIVERSITY CLEARANCE SYSTEM (UCS) ----------
+// SECURITY: the old file had this API key written directly in the source code.
+// Rotate that key, then put the new one in your .env file as:
+//     VITE_UCS_API_KEY=your-new-key
+// NOTE: anything with a VITE_ prefix is still visible in the browser bundle.
+// The safe long-term fix is to call UCS from your Django backend instead.
+const UCS_API_KEY = import.meta.env.VITE_UCS_API_KEY || '';
+const UCS_BASE_URL = 'https://university-clearance-system-ikpx.onrender.com/api';
 
 // Create a dedicated Axios instance for the Clearance System
 export const ucsApi = axios.create({
@@ -1242,7 +1334,7 @@ export const ucsApi = axios.create({
   timeout: 60000,
   headers: {
     'Content-Type': 'application/json',
-    'X-API-Key': UCS_API_KEY
+    'X-API-Key': UCS_API_KEY,
   },
 });
 

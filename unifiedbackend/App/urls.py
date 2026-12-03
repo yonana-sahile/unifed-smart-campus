@@ -32,7 +32,7 @@ router.register(r'facilities', views.FacilityViewSet, basename='facility')
 router.register(r'facility-bookings', views.FacilityBookingViewSet, basename='facility-booking')
 router.register(r'campus-alerts', views.CampusAlertViewSet)
 router.register(r'media-posts', views.CampusMediaPostViewSet)
-router.register(r'zoom-sessions', views.ZoomClassSessionViewSet)
+router.register(r'zoom-sessions', views.ZoomClassSessionViewSet, basename='zoom-session')
 router.register(r'ai', views.AIViewSet, basename='ai')
 
 # ✅ Monitoring

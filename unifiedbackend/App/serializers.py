@@ -1,3 +1,4 @@
+import time
 from rest_framework import serializers
 from django.contrib.auth.password_validation import validate_password
 from django.db import transaction
@@ -28,6 +29,40 @@ class UserSerializer(serializers.ModelSerializer):
         extra_kwargs = {
             'avatar_url': {'required': False, 'allow_blank': True, 'allow_null': True},
         }
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+
+        privileged_roles = ('ADMIN', 'REGISTRAR')
+
+        protected_fields = [
+            'role',
+            'is_active',
+            'student_id',
+            'academic_year',
+            'semester',
+            'program',
+            'gpa',
+            'cgpa',
+            'outstanding_fees',
+            'cost_sharing_balance',
+            'instructor_id',
+            'department',
+            'specialization',
+            'office_hours',
+            'staff_id',
+            'library_section',
+            'officer_id',
+        ]
+
+        if not user or not user.is_authenticated or user.role not in privileged_roles:
+            for field_name in protected_fields:
+                if field_name in fields:
+                    fields[field_name].read_only = True
+
+        return fields
 
     def create(self, validated_data):
         password = validated_data.pop('password', None) or 'password'
@@ -474,7 +509,11 @@ class CampusMediaPostSerializer(serializers.ModelSerializer):
         return obj.video_url
 
 
+
 # ---------- ZOOM CLASS SESSION ----------
+ZOOM_ATTENDEE_TTL_SECONDS = 120
+
+
 class ZoomClassSessionSerializer(serializers.ModelSerializer):
     instructor_name = serializers.CharField(read_only=True)
     course_code = serializers.CharField(read_only=True)
@@ -487,7 +526,87 @@ class ZoomClassSessionSerializer(serializers.ModelSerializer):
             'id',
             'created_at',
             'updated_at',
+            'status',
+            'active_attendees',
+            'chat_messages',
         ]
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+
+        if (
+            user
+            and user.is_authenticated
+            and getattr(user, 'role', None) in ('INSTRUCTOR', 'DEPARTMENT_HEAD')
+            and 'instructor' in fields
+        ):
+            fields['instructor'].read_only = True
+
+        return fields
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+
+        is_authenticated = bool(user and user.is_authenticated)
+
+        is_owner = (
+            is_authenticated
+            and (
+                instance.instructor_id == user.id
+                or getattr(user, 'role', None) in ('ADMIN', 'REGISTRAR')
+            )
+        )
+
+        is_admitted = False
+
+        if is_authenticated and getattr(user, 'role', None) == 'STUDENT':
+            is_admitted = ZoomClassAdmission.objects.filter(
+                session=instance,
+                student=user,
+                status='ADMITTED',
+            ).exists()
+
+        if not is_owner:
+            for field_name in (
+                'host_url',
+                'passcode',
+                'presentation_pdf_public_id',
+                'join_url',
+            ):
+                data.pop(field_name, None)
+
+        if getattr(user, 'role', None) == 'STUDENT' and not is_admitted:
+            for field_name in (
+                'chat_messages',
+                'active_attendees',
+                'presentation_pdf_url',
+            ):
+                data.pop(field_name, None)
+
+        if isinstance(data.get('active_attendees'), list):
+            cutoff = time.time() - ZOOM_ATTENDEE_TTL_SECONDS
+            fresh_attendees = []
+
+            for attendee in data['active_attendees']:
+                if not isinstance(attendee, dict):
+                    continue
+
+                try:
+                    last_seen = float(attendee.get('lastSeen', 0))
+                except (TypeError, ValueError):
+                    continue
+
+                if last_seen >= cutoff:
+                    fresh_attendees.append(attendee)
+
+            data['active_attendees'] = fresh_attendees
+
+        return data
+
 # ---------- ZOOM CLASS ADMISSION ----------
 class ZoomClassAdmissionSerializer(serializers.ModelSerializer):
     student_name = serializers.CharField(
