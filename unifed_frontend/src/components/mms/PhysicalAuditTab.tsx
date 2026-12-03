@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { PhysicalAuditEntry, User } from "../../types";
-import { CampusDatabase } from "../../services/api"; // 👈 UPDATED THIS LINE
+import { CampusDatabase } from "../../services/api";
 import { EthiopianFlag, UniversitySeal } from "../UniversityHeader";
 import {
   ClipboardCheck,
@@ -13,7 +13,7 @@ import {
   TrendingDown,
   X,
   FileSpreadsheet,
-  Plus // 👈 ADDED: required for the "Initiate Annual Audit" button
+  Plus
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 
@@ -51,7 +51,6 @@ export function PhysicalAuditTab({
   const reconciledCount = audits.filter((a) => a.reconciliationStatus === "RECONCILED").length;
   const reconciliationRate = audits.length > 0 ? Math.round((reconciledCount / audits.length) * 100) : 100;
 
-  // ✅ FIXED: async + await so UI refreshes after the DB write completes
   const handleSaveAuditCount = async () => {
     if (!selectedEntryForEdit) return;
 
@@ -69,7 +68,7 @@ export function PhysicalAuditTab({
     };
 
     try {
-      await CampusDatabase.updatePhysicalAuditEntry(updated); // ✅ AWAIT
+      await CampusDatabase.updatePhysicalAuditEntry(updated);
       onRefresh();
       setSelectedEntryForEdit(null);
       setDiscrepancyNote("");
@@ -79,7 +78,6 @@ export function PhysicalAuditTab({
     }
   };
 
-  // ✅ FIXED: async + await so UI refreshes after the DB write completes
   const handleMarkReconciled = async (entry: PhysicalAuditEntry) => {
     const reason = prompt("Enter justification for reconciliation approval / adjustment:", "Physical reconciliation accepted per MoE audit inspection.");
     if (reason !== null) {
@@ -89,7 +87,7 @@ export function PhysicalAuditTab({
         discrepancyReason: reason
       };
       try {
-        await CampusDatabase.updatePhysicalAuditEntry(updated); // ✅ AWAIT
+        await CampusDatabase.updatePhysicalAuditEntry(updated);
         onRefresh();
         alert("Entry marked as RECONCILED in the university audit register.");
       } catch (error) {
@@ -116,7 +114,6 @@ export function PhysicalAuditTab({
           </p>
         </div>
 
-        {/* ✅ FIXED: both buttons in a flex container, duplicate removed, no invalid // comments */}
         <div className="flex items-center space-x-2 shrink-0">
           <button
             type="button"
@@ -237,13 +234,14 @@ export function PhysicalAuditTab({
               ) : (
                 filteredAudits.map((entry) => (
                   <tr key={entry.itemId + entry.warehouse} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition">
+                    {/* ✅ FIXED: Changed dark:text-slate-100 to dark:text-white, and dark:text-slate-300 to dark:text-gray-300 so it's visible */}
                     <td className="py-3 px-4">
                       <div>
-                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 block">
-                          {entry.itemCode}
+                        <span className="font-mono font-bold text-slate-900 dark:text-white block">
+                          {entry.itemCode || "N/A"}
                         </span>
-                        <span className="text-[11px] text-slate-700 dark:text-slate-300 font-medium">
-                          {entry.itemName}
+                        <span className="text-[11px] text-slate-700 dark:text-gray-300 font-medium">
+                          {entry.itemName || "Unnamed Item"}
                         </span>
                       </div>
                     </td>
