@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { PhysicalAuditEntry, User } from "../../types";
-import { CampusDatabase } from "../../services/api"; // 👈 UPDATED THIS LINE
+import { CampusDatabase } from "../../services/api";
 import { EthiopianFlag, UniversitySeal } from "../UniversityHeader";
 import {
   ClipboardCheck,
@@ -12,7 +12,8 @@ import {
   TrendingUp,
   TrendingDown,
   X,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Plus
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 
@@ -50,7 +51,7 @@ export function PhysicalAuditTab({
   const reconciledCount = audits.filter((a) => a.reconciliationStatus === "RECONCILED").length;
   const reconciliationRate = audits.length > 0 ? Math.round((reconciledCount / audits.length) * 100) : 100;
 
-  const handleSaveAuditCount = () => {
+  const handleSaveAuditCount = async () => {
     if (!selectedEntryForEdit) return;
 
     const diff = Number(newPhysicalCount) - selectedEntryForEdit.systemStock;
@@ -66,15 +67,18 @@ export function PhysicalAuditTab({
       auditDate: new Date().toISOString().split("T")[0]
     };
 
-    CampusDatabase.updatePhysicalAuditEntry(updated);
-    onRefresh();
-    setSelectedEntryForEdit(null);
-    setDiscrepancyNote("");
-
-    alert(`Physical count updated for ${updated.itemName}! Variance: ${diff > 0 ? `+${diff}` : diff}`);
+    try {
+      await CampusDatabase.updatePhysicalAuditEntry(updated);
+      onRefresh();
+      setSelectedEntryForEdit(null);
+      setDiscrepancyNote("");
+      alert(`Physical count updated for ${updated.itemName}! Variance: ${diff > 0 ? `+${diff}` : diff}`);
+    } catch (error) {
+      alert("Failed to save audit count.");
+    }
   };
 
-  const handleMarkReconciled = (entry: PhysicalAuditEntry) => {
+  const handleMarkReconciled = async (entry: PhysicalAuditEntry) => {
     const reason = prompt("Enter justification for reconciliation approval / adjustment:", "Physical reconciliation accepted per MoE audit inspection.");
     if (reason !== null) {
       const updated: PhysicalAuditEntry = {
@@ -82,9 +86,13 @@ export function PhysicalAuditTab({
         reconciliationStatus: "RECONCILED",
         discrepancyReason: reason
       };
-      CampusDatabase.updatePhysicalAuditEntry(updated);
-      onRefresh();
-      alert("Entry marked as RECONCILED in the university audit register.");
+      try {
+        await CampusDatabase.updatePhysicalAuditEntry(updated);
+        onRefresh();
+        alert("Entry marked as RECONCILED in the university audit register.");
+      } catch (error) {
+        alert("Failed to reconcile entry.");
+      }
     }
   };
 
@@ -105,14 +113,33 @@ export function PhysicalAuditTab({
             Reconciliation between system store balances and physical shelf counts. Joint audit with MoE QA Inspector.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowPrintModal(true)}
-          className="flex items-center space-x-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
-        >
-          <Printer className="w-4 h-4" />
-          <span>Print Audit Sheet</span>
-        </button>
+
+        <div className="flex items-center space-x-2 shrink-0">
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await CampusDatabase.generateAudit();
+                onRefresh();
+              } catch (e) {
+                alert("Failed to generate audit sheet.");
+              }
+            }}
+            className="flex items-center space-x-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Initiate Annual Audit</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowPrintModal(true)}
+            className="flex items-center space-x-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
+          >
+            <Printer className="w-4 h-4" />
+            <span>Print Audit Sheet</span>
+          </button>
+        </div>
       </div>
 
       {/* Audit KPI Cards */}
@@ -207,13 +234,14 @@ export function PhysicalAuditTab({
               ) : (
                 filteredAudits.map((entry) => (
                   <tr key={entry.itemId + entry.warehouse} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition">
+                    {/* ✅ FIXED: Changed dark:text-slate-100 to dark:text-white, and dark:text-slate-300 to dark:text-gray-300 so it's visible */}
                     <td className="py-3 px-4">
                       <div>
-                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 block">
-                          {entry.itemCode}
+                        <span className="font-mono font-bold text-slate-900 dark:text-white block">
+                          {entry.itemCode || "N/A"}
                         </span>
-                        <span className="text-[11px] text-slate-700 dark:text-slate-300 font-medium">
-                          {entry.itemName}
+                        <span className="text-[11px] text-slate-700 dark:text-gray-300 font-medium">
+                          {entry.itemName || "Unnamed Item"}
                         </span>
                       </div>
                     </td>

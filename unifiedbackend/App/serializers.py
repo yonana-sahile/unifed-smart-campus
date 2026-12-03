@@ -779,7 +779,13 @@ class MaterialRequisitionSerializer(serializers.ModelSerializer):
         model = MaterialRequisition
         fields = '__all__'
         read_only_fields = ['id', 'requestedDate']
+        # ✅ FIX: requisitionNumber is auto-generated in create(), so the
+        # client must not be required to send it (DRF validates BEFORE create()).
+        extra_kwargs = {
+            'requisitionNumber': {'required': False, 'allow_blank': True},
+        }
 
+    @transaction.atomic
     def create(self, validated_data):
         items_data = validated_data.pop('items', [])
 
@@ -808,6 +814,10 @@ class GoodsReceivingItemSerializer(serializers.ModelSerializer):
         model = GoodsReceivingItem
         exclude = ['grn']
         read_only_fields = ['id']
+        # ✅ FIX: totalCostETB is calculated in the parent create()
+        extra_kwargs = {
+            'totalCostETB': {'required': False},
+        }
 
 
 class GoodsReceivingRecordSerializer(serializers.ModelSerializer):
@@ -888,6 +898,10 @@ class PurchaseOrderItemSerializer(serializers.ModelSerializer):
         model = PurchaseOrderItem
         exclude = ['po']
         read_only_fields = ['id']
+        # ✅ FIX: lineTotalETB is calculated in the parent create()
+        extra_kwargs = {
+            'lineTotalETB': {'required': False},
+        }
 
 
 class PurchaseOrderSerializer(serializers.ModelSerializer):
@@ -897,7 +911,15 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
         model = PurchaseOrder
         fields = '__all__'
         read_only_fields = ['id', 'issueDate']
+        # ✅ FIX: poNumber and totals are generated/calculated in create()
+        extra_kwargs = {
+            'poNumber': {'required': False, 'allow_blank': True},
+            'subtotalETB': {'required': False},
+            'vatAmountETB': {'required': False},
+            'grandTotalETB': {'required': False},
+        }
 
+    @transaction.atomic
     def create(self, validated_data):
         items_data = validated_data.pop('items', [])
 
@@ -979,7 +1001,12 @@ class InterStoreTransferRecordSerializer(serializers.ModelSerializer):
         model = InterStoreTransferRecord
         fields = '__all__'
         read_only_fields = ['id', 'initiatedDate']
+        # ✅ FIX: transferNumber is auto-generated in create()
+        extra_kwargs = {
+            'transferNumber': {'required': False, 'allow_blank': True},
+        }
 
+    @transaction.atomic
     def create(self, validated_data):
         items_data = validated_data.pop('items', [])
 
@@ -1010,7 +1037,12 @@ class PropertyReturnRecordSerializer(serializers.ModelSerializer):
         model = PropertyReturnRecord
         fields = '__all__'
         read_only_fields = ['id', 'returnDate']
+        # ✅ FIX: voucherNumber is auto-generated in create()
+        extra_kwargs = {
+            'voucherNumber': {'required': False, 'allow_blank': True},
+        }
 
+    @transaction.atomic
     def create(self, validated_data):
         items_data = validated_data.pop('items', [])
 

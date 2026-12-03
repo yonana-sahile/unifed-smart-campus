@@ -47,6 +47,7 @@ export function InterStoreTransfersTab({
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
   const [showNewModal, setShowNewModal] = useState(false);
   const [activeVoucher, setActiveVoucher] = useState<InterStoreTransferRecord | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   // Form State
   const [sourceWarehouse, setSourceWarehouse] = useState(WAREHOUSE_OPTIONS[0]);
@@ -67,13 +68,19 @@ export function InterStoreTransfersTab({
     return matchesQuery && matchesStatus;
   });
 
-  const handleCreateTransfer = (e: FormEvent) => {
+  // ✅ FIXED: async, string-safe id comparison, real error handling,
+  // and the backend generates id / transferNumber / initiatedDate.
+  const handleCreateTransfer = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+
     if (sourceWarehouse === destinationWarehouse) {
       alert("Source and destination warehouses cannot be the same.");
       return;
     }
-    const itemObj = inventory.find((it) => it.id === selectedItemId);
+
+    // select values are strings, backend ids are numbers → compare as strings
+    const itemObj = inventory.find((it) => String(it.id) === String(selectedItemId));
     if (!itemObj) {
       alert("Please select an item to transfer.");
       return;
@@ -83,18 +90,14 @@ export function InterStoreTransfersTab({
       return;
     }
 
-    const transferNum = `M21-2026-${Math.floor(Math.random() * 900 + 100)}`;
-    const newRecord: InterStoreTransferRecord = {
-      id: "TRF_" + Date.now(),
-      transferNumber: transferNum,
+    const payload: any = {
       sourceWarehouse,
       destinationWarehouse,
       initiatedBy: `${user.fullName} (${user.role === "MATERIAL_MANAGER" ? "Store Officer" : "Department Rep"})`,
-      initiatedDate: new Date().toISOString().split("T")[0],
       reason: transferReason.trim() || "Institutional inter-store operational transfer",
       items: [
         {
-          itemId: itemObj.id,
+          itemId: String(itemObj.id),
           itemCode: itemObj.itemCode,
           itemName: itemObj.name,
           quantity: Number(transferQty),
@@ -102,29 +105,55 @@ export function InterStoreTransfersTab({
         }
       ],
       status: "IN_TRANSIT",
-      gatePassRef: gatePassRef.trim() || undefined,
       remarks: `Dispatched from ${sourceWarehouse} to ${destinationWarehouse}.`
     };
+    if (gatePassRef.trim()) payload.gatePassRef = gatePassRef.trim();
 
-    CampusDatabase.addInterStoreTransfer(newRecord);
-    onRefresh();
-    setShowNewModal(false);
+    setSubmitting(true);
+    try {
+      const saved: any = await CampusDatabase.addInterStoreTransfer(payload);
 
-    // Reset Form
-    setSelectedItemId("");
-    setTransferQty(1);
-    setTransferReason("");
-    setGatePassRef("");
+      onRefresh();
+      setShowNewModal(false);
 
-    alert(`Model 21 Inter-Store Transfer Voucher ${transferNum} issued! Balance deducted from ${sourceWarehouse}.`);
+      // Reset Form
+      setSelectedItemId("");
+      setTransferQty(1);
+      setTransferReason("");
+      setGatePassRef("");
+
+      alert(
+        `Model 21 Inter-Store Transfer Voucher ${saved?.transferNumber ?? ""} issued! ` +
+        `Transfer Out / Transfer In entries were recorded in the Bin Card.`
+      );
+    } catch (error: any) {
+      console.error("[Transfer] failed:", error);
+      alert(
+        `Failed to transfer: ${
+          error?.response?.data ? JSON.stringify(error.response.data) : error?.message || "Unknown error"
+        }`
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleConfirmReceived = (transferId: string) => {
+  // ✅ FIXED: awaited, so a backend failure is no longer reported as success
+  const handleConfirmReceived = async (transferId: string) => {
     const receiverName = prompt("Enter the name of the storekeeper receiving this transfer:", user.fullName);
-    if (receiverName) {
-      CampusDatabase.updateInterStoreTransferStatus(transferId, "COMPLETED", receiverName);
+    if (!receiverName) return;
+
+    try {
+      await CampusDatabase.updateInterStoreTransferStatus(transferId, "COMPLETED", receiverName);
       onRefresh();
       alert("Transfer confirmed as COMPLETED and received into destination warehouse ledger.");
+    } catch (error: any) {
+      console.error("[Transfer confirm] failed:", error);
+      alert(
+        `Failed to confirm receipt: ${
+          error?.response?.data ? JSON.stringify(error.response.data) : error?.message || "Unknown error"
+        }`
+      );
     }
   };
 
@@ -362,7 +391,7 @@ export function InterStoreTransfersTab({
                   >
                     <option value="">-- Select Inventory Item --</option>
                     {inventory.map((it) => (
-                      <option key={it.id} value={it.id}>
+                      <option key={it.id} value={String(it.id)}>
                         {it.itemCode} • {it.name} (Stock: {it.quantityInStock} {it.unit} at {it.warehouseLocation})
                       </option>
                     ))}
@@ -415,9 +444,10 @@ export function InterStoreTransfersTab({
                   </button>
                   <button
                     type="submit"
-                    className="px-5 py-2 rounded-xl bg-primary hover:bg-primary-dark text-white font-bold"
+                    disabled={submitting}
+                    className="px-5 py-2 rounded-xl bg-primary hover:bg-primary-dark disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold"
                   >
-                    Authorize & Dispatch Transfer
+                    {submitting ? "Sending..." : "Authorize & Dispatch Transfer"}
                   </button>
                 </div>
               </form>

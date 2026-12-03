@@ -28,7 +28,7 @@ interface PropertyReturnsTabProps {
   user: User;
   inventory: MaterialInventoryItem[];
   returns: PropertyReturnRecord[];
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<void>;
 }
 
 const WAREHOUSE_OPTIONS = [
@@ -49,6 +49,7 @@ export function PropertyReturnsTab({
   const [reasonFilter, setReasonFilter] = useState<string>("ALL");
   const [showNewModal, setShowNewModal] = useState(false);
   const [activeVoucher, setActiveVoucher] = useState<PropertyReturnRecord | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   // Form State
   const [returnerType, setReturnerType] = useState<PropertyReturnRecord["returnerType"]>("FACULTY");
@@ -66,41 +67,42 @@ export function PropertyReturnsTab({
 
   const filteredReturns = returns.filter((r) => {
     const matchesQuery =
-      r.voucherNumber.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      r.returnerName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      r.department.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      r.items.some((it) => it.itemName.toLowerCase().includes(searchQuery.toLowerCase()));
+      (r.voucherNumber || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (r.returnerName || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (r.department || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (r.items || []).some((it) => (it.itemName || "").toLowerCase().includes(searchQuery.toLowerCase()));
     const matchesReason = reasonFilter === "ALL" || r.reason === reasonFilter;
     return matchesQuery && matchesReason;
   });
 
-  const handleRegisterReturn = (e: FormEvent) => {
+  // ✅ FIXED: async + await the save BEFORE refreshing the list (no more race condition)
+  const handleRegisterReturn = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+
     if (!returnerName.trim()) {
       alert("Please provide the returner's full name.");
       return;
     }
 
-    const itemObj = inventory.find((it) => it.id === selectedItemId);
+    // select values are strings, backend ids may be numbers → compare as strings
+    const itemObj = inventory.find((it) => String(it.id) === String(selectedItemId));
     const itemName = itemObj ? itemObj.name : (customItemName.trim() || "Returned University Property");
     const itemCode = itemObj ? itemObj.itemCode : `MMS-RET-${Math.floor(Math.random() * 900 + 100)}`;
     const unit = itemObj ? itemObj.unit : "units";
 
-    const voucherNum = `M23-2026-${Math.floor(Math.random() * 900 + 100)}`;
-    const newRecord: PropertyReturnRecord = {
-      id: "RET_" + Date.now(),
-      voucherNumber: voucherNum,
+    // Let the backend generate id + voucherNumber (M23-YYYY-NNNN)
+    const payload: any = {
       returnerId: returnerId.trim() || "EXT-01",
       returnerName: returnerName.trim(),
       returnerType,
       department: department.trim(),
-      returnDate: new Date().toISOString().split("T")[0],
       receivedBy: user.fullName || "Solomon Kassa",
       warehouseLocation,
       reason,
       items: [
         {
-          itemId: itemObj ? itemObj.id : undefined,
+          itemId: itemObj ? String(itemObj.id) : undefined,
           itemCode,
           itemName,
           quantity: Number(returnQty),
@@ -113,38 +115,61 @@ export function PropertyReturnsTab({
       notes: notes.trim() || "Property intake assessment completed by Property Administration."
     };
 
-    CampusDatabase.addPropertyReturn(newRecord);
+    setSubmitting(true);
+    try {
+      // 1. Wait for the backend to finish saving
+      const saved: any = await CampusDatabase.addPropertyReturn(payload);
+      const voucherNum = saved?.voucherNumber || "";
 
-    // If decision is SEND_TO_MAINTENANCE, automatically trigger a Maintenance Work Order!
-    if (restockDecision === "SEND_TO_MAINTENANCE") {
-      const newWO: MaintenanceWorkOrder = {
-        id: "WO_" + Date.now(),
-        orderNumber: `WO-2026-${Math.floor(Math.random() * 900 + 100)}`,
-        equipmentName: itemName,
-        location: warehouseLocation,
-        reportedBy: `${returnerName} (via Return Voucher ${voucherNum})`,
-        reportedDepartment: department,
-        reportedDate: new Date().toISOString().split("T")[0],
-        faultDescription: `Received from ${returnerName} in condition: ${itemCondition}. Notes: ${notes || "Needs bench testing & diagnosis"}`,
-        urgency: "MEDIUM",
-        status: "REPORTED",
-        estimatedCostETB: 1200
-      };
-      CampusDatabase.addMaintenanceOrder(newWO);
+      // 2. If decision is SEND_TO_MAINTENANCE, create a Maintenance Work Order (also awaited)
+      if (restockDecision === "SEND_TO_MAINTENANCE") {
+        const newWO: any = {
+          orderNumber: `WO-2026-${Math.floor(Math.random() * 900 + 100)}`,
+          equipmentName: itemName,
+          location: warehouseLocation,
+          reportedBy: `${returnerName} (via Return Voucher ${voucherNum || "M23"})`,
+          reportedDepartment: department,
+          faultDescription: `Received from ${returnerName} in condition: ${itemCondition}. Notes: ${notes || "Needs bench testing & diagnosis"}`,
+          urgency: "MEDIUM",
+          status: "REPORTED",
+          estimatedCostETB: 1200
+        };
+        try {
+          await CampusDatabase.addMaintenanceOrder(newWO as MaintenanceWorkOrder);
+        } catch (woError: any) {
+          console.error("[Return] maintenance work order failed:", woError);
+          alert(
+            `Return saved, but the maintenance work order could not be created: ${
+              woError?.response?.data ? JSON.stringify(woError.response.data) : woError?.message || "Unknown error"
+            }`
+          );
+        }
+      }
+
+      // 3. Only refresh the list AFTER the save is complete
+      await onRefresh();
+
+      setShowNewModal(false);
+
+      // Reset Form
+      setReturnerName("");
+      setReturnerId("");
+      setSelectedItemId("");
+      setCustomItemName("");
+      setReturnQty(1);
+      setNotes("");
+
+      alert(`Model 23 Property Return Voucher ${voucherNum} recorded! Item condition: ${itemCondition}. Decision: ${restockDecision}`);
+    } catch (error: any) {
+      console.error(error);
+      alert(
+        `Failed to register return: ${
+          error?.response?.data ? JSON.stringify(error.response.data) : error?.message || "Unknown error"
+        }`
+      );
+    } finally {
+      setSubmitting(false);
     }
-
-    onRefresh();
-    setShowNewModal(false);
-
-    // Reset Form
-    setReturnerName("");
-    setReturnerId("");
-    setSelectedItemId("");
-    setCustomItemName("");
-    setReturnQty(1);
-    setNotes("");
-
-    alert(`Model 23 Property Return Voucher ${voucherNum} recorded! Item condition: ${itemCondition}. Decision: ${restockDecision}`);
   };
 
   return (
@@ -257,12 +282,12 @@ export function PropertyReturnsTab({
                     </td>
                     <td className="py-3 px-4">
                       <span className="inline-block px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                        {rec.reason.replace("_", " ")}
+                        {(rec.reason || "").replace("_", " ")}
                       </span>
                     </td>
                     <td className="py-3 px-4">
                       <div className="space-y-0.5">
-                        {rec.items.map((it, idx) => (
+                        {(rec.items || []).map((it, idx) => (
                           <div key={idx}>
                             <span className="font-bold text-slate-800 dark:text-slate-200">{it.itemName}</span>
                             <span className="font-mono text-slate-500 text-[10px] ml-1">
@@ -274,7 +299,7 @@ export function PropertyReturnsTab({
                     </td>
                     <td className="py-3 px-4">
                       <div className="space-y-1">
-                        {rec.items.map((it, idx) => (
+                        {(rec.items || []).map((it, idx) => (
                           <div key={idx} className="flex flex-col gap-0.5">
                             <span
                               className={`text-[9px] font-mono font-bold px-1.5 py-0.2 rounded w-fit ${
@@ -285,10 +310,10 @@ export function PropertyReturnsTab({
                                   : "bg-rose-100 dark:bg-rose-950 text-rose-800 dark:text-rose-300"
                               }`}
                             >
-                              {it.condition.replace(/_/g, " ")}
+                              {(it.condition || "").replace(/_/g, " ")}
                             </span>
                             <span className="text-[10px] text-slate-500 font-mono">
-                              ↳ {it.restockDecision.replace(/_/g, " ")}
+                              ↳ {(it.restockDecision || "").replace(/_/g, " ")}
                             </span>
                           </div>
                         ))}
@@ -316,7 +341,7 @@ export function PropertyReturnsTab({
       {/* MODAL: REGISTER PROPERTY RETURN */}
       <AnimatePresence>
         {showNewModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs font-sans">
+          <div className="fixed inset-0 z-[999] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs font-sans">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -436,7 +461,7 @@ export function PropertyReturnsTab({
                     >
                       <option value="">-- Or enter custom name below --</option>
                       {inventory.map((it) => (
-                        <option key={it.id} value={it.id}>
+                        <option key={it.id} value={String(it.id)}>
                           {it.itemCode} • {it.name}
                         </option>
                       ))}
@@ -520,9 +545,10 @@ export function PropertyReturnsTab({
                   </button>
                   <button
                     type="submit"
-                    className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
+                    disabled={submitting}
+                    className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold"
                   >
-                    Issue Model 23 Voucher
+                    {submitting ? "Saving..." : "Issue Model 23 Voucher"}
                   </button>
                 </div>
               </form>
@@ -534,7 +560,7 @@ export function PropertyReturnsTab({
       {/* MODAL: MODEL 23 VOUCHER PRINT PREVIEW */}
       <AnimatePresence>
         {activeVoucher && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs font-sans">
+          <div className="fixed inset-0 z-[999] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs font-sans">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -586,7 +612,7 @@ export function PropertyReturnsTab({
                   <div className="space-y-1 text-right">
                     <div><strong>Date Received:</strong> <span className="font-mono">{activeVoucher.returnDate}</span></div>
                     <div><strong>Store Location:</strong> {activeVoucher.warehouseLocation}</div>
-                    <div><strong>Return Reason:</strong> {activeVoucher.reason.replace(/_/g, " ")}</div>
+                    <div><strong>Return Reason:</strong> {(activeVoucher.reason || "").replace(/_/g, " ")}</div>
                   </div>
                 </div>
 
@@ -601,13 +627,13 @@ export function PropertyReturnsTab({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {activeVoucher.items.map((it, idx) => (
+                    {(activeVoucher.items || []).map((it, idx) => (
                       <tr key={idx}>
                         <td className="py-2 px-3 border-r border-slate-300 font-mono font-bold">{it.itemCode}</td>
                         <td className="py-2 px-3 border-r border-slate-300">{it.itemName}</td>
                         <td className="py-2 px-3 border-r border-slate-300 text-right font-mono font-bold">{it.quantity} {it.unit}</td>
-                        <td className="py-2 px-3 border-r border-slate-300 font-mono font-bold">{it.condition.replace(/_/g, " ")}</td>
-                        <td className="py-2 px-3 font-mono">{it.restockDecision.replace(/_/g, " ")}</td>
+                        <td className="py-2 px-3 border-r border-slate-300 font-mono font-bold">{(it.condition || "").replace(/_/g, " ")}</td>
+                        <td className="py-2 px-3 font-mono">{(it.restockDecision || "").replace(/_/g, " ")}</td>
                       </tr>
                     ))}
                   </tbody>

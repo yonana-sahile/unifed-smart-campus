@@ -5,7 +5,7 @@ import {
   User,
   MaterialCategory
 } from "../../types";
-import { CampusDatabase } from "../../services/api"; // 👈 UPDATED THIS LINE
+import { CampusDatabase } from "../../services/api";
 import { EthiopianFlag, UniversitySeal } from "../UniversityHeader";
 import {
   Trash2,
@@ -143,7 +143,8 @@ export function AssetDisposalTab({
     .reduce((acc, d) => acc + (d.winningBidETB || 0), 0);
 
   return (
-    <div className="space-y-6">
+    // ✅ FIX 1: Added `pb-32` so the page can scroll higher than the floating AI assistant
+    <div className="space-y-6 pb-32 relative z-10">
       {/* Top Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
         <div>
@@ -236,7 +237,8 @@ export function AssetDisposalTab({
       {/* Disposals Table */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-sm">
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          {/* ✅ FIX 2: Added min-w-[900px] to force horizontal scrolling so Actions aren't cut off */}
+          <table className="w-full min-w-[900px] text-left text-xs">
             <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-medium">
               <tr>
                 <th className="py-3 px-4">Disposal Ref & Tag</th>

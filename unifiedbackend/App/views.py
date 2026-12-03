@@ -2,6 +2,7 @@ from rest_framework import viewsets, status, permissions
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import authenticate
 from django.db.models import Avg, Count, Q, F
@@ -11,6 +12,7 @@ from django.conf import settings
 from .models import *
 from .serializers import *
 from .permissions import *
+from django.db import transaction
 import json
 import random
 import secrets
@@ -3303,8 +3305,108 @@ class MaterialInventoryItemViewSet(BaseViewSet):
 
 
 class MaterialRequisitionViewSet(BaseViewSet):
+    """
+    Model 20 / 22 requisitions.
+
+    When a requisition moves from PENDING_APPROVAL to APPROVED (or straight to
+    DISPATCHED), stock is deducted from the catalog and an OUT entry is written
+    to the Stock Bin Card. Stock is deducted only ONCE per requisition.
+    If any requested item has insufficient stock, nothing is changed and a
+    clear validation error is returned.
+    """
     queryset = MaterialRequisition.objects.all().order_by('-id')
     serializer_class = MaterialRequisitionSerializer
+
+    @staticmethod
+    def _find_inventory(raw_item_id):
+        """Safely look up an inventory item; old/demo ids may not be numeric."""
+        try:
+            return MaterialInventoryItem.objects.select_for_update().filter(id=raw_item_id).first()
+        except (ValueError, TypeError):
+            return None
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        # Status BEFORE this update
+        old_status = serializer.instance.status
+
+        # Save the update (e.g. status -> APPROVED)
+        requisition = serializer.save()
+
+        issuing_now = (
+            requisition.status in ("APPROVED", "DISPATCHED")
+            and old_status not in ("APPROVED", "DISPATCHED")
+        )
+        if not issuing_now:
+            return
+
+        # Official Model 22 issue-note number
+        if hasattr(requisition, 'dispatchVoucherNumber') and not requisition.dispatchVoucherNumber:
+            requisition.dispatchVoucherNumber = f"M22-{timezone.now().year}-{requisition.id:04d}"
+            requisition.save(update_fields=['dispatchVoucherNumber'])
+
+        voucher_number = (
+            getattr(requisition, 'dispatchVoucherNumber', None)
+            or f"M22-{timezone.now().year}-{requisition.id:04d}"
+        )
+        approver = (
+            getattr(requisition, 'approvedBy', None)
+            or getattr(self.request.user, 'full_name', None)
+            or "Store Manager"
+        )
+
+        lines = list(requisition.items.all())
+
+        # 1) Validate ALL lines first so we never half-issue a requisition
+        shortages = []
+        resolved = []
+        for line in lines:
+            inv = self._find_inventory(line.itemId)
+            if inv is None:
+                # Item not found in catalog: skip stock movement for this line
+                continue
+            if (inv.quantityInStock or 0) < line.quantityRequested:
+                shortages.append(
+                    f"{inv.itemCode} - {inv.name}: only {inv.quantityInStock} in stock, "
+                    f"{line.quantityRequested} requested"
+                )
+            resolved.append((line, inv))
+
+        if shortages:
+            # Raising inside @transaction.atomic rolls back the status change too
+            raise DRFValidationError({
+                'error': 'Insufficient stock to issue this requisition.',
+                'details': shortages,
+            })
+
+        # 2) Deduct stock + write OUT bin-card entries
+        for line, inv in resolved:
+            qty = line.quantityRequested
+            inv.quantityInStock = (inv.quantityInStock or 0) - qty
+
+            if inv.quantityInStock <= 0:
+                inv.status = 'OUT_OF_STOCK'
+            elif inv.quantityInStock <= (inv.minThreshold or 0):
+                inv.status = 'LOW_STOCK'
+            else:
+                inv.status = 'IN_STOCK'
+
+            inv.totalValueETB = inv.quantityInStock * (inv.unitCostETB or 0)
+            inv.save(update_fields=['quantityInStock', 'status', 'totalValueETB'])
+
+            StockBinCardEntry.objects.create(
+                itemId=str(inv.id),
+                itemCode=inv.itemCode,
+                itemName=inv.name,
+                voucherType='MODEL_20_ISSUE',
+                voucherNumber=voucher_number,
+                warehouseLocation=inv.warehouseLocation,
+                quantityIn=0,
+                quantityOut=qty,
+                balanceStock=inv.quantityInStock,
+                performedBy=approver,
+                remarks=f"Issued via Model 22 to {requisition.requesterName}",
+            )
 
 
 class FixedAssetItemViewSet(BaseViewSet):
@@ -3356,10 +3458,98 @@ class InterStoreTransferRecordViewSet(BaseViewSet):
     queryset = InterStoreTransferRecord.objects.all().order_by('-id')
     serializer_class = InterStoreTransferRecordSerializer
 
+    @transaction.atomic
+    def perform_create(self, serializer):
+        transfer = serializer.save()
+
+        # Loop through the items being transferred
+        for item in transfer.items.all():
+            inv = MaterialInventoryItem.objects.filter(id=item.itemId).first()
+            if inv:
+                # 1. Log the OUT transaction (Source Warehouse)
+                StockBinCardEntry.objects.create(
+                    itemId=str(inv.id),
+                    itemCode=inv.itemCode,
+                    itemName=inv.name,
+                    voucherType='MODEL_21_TRANSFER_OUT',
+                    voucherNumber=transfer.transferNumber,
+                    warehouseLocation=transfer.sourceWarehouse,
+                    quantityIn=0,
+                    quantityOut=item.quantity,
+                    balanceStock=inv.quantityInStock,  # Global stock stays the same
+                    performedBy=transfer.initiatedBy,
+                    remarks=f"Transferred to {transfer.destinationWarehouse}",
+                )
+
+                # 2. Log the IN transaction (Destination Warehouse)
+                StockBinCardEntry.objects.create(
+                    itemId=str(inv.id),
+                    itemCode=inv.itemCode,
+                    itemName=inv.name,
+                    voucherType='MODEL_21_TRANSFER_IN',
+                    voucherNumber=transfer.transferNumber,
+                    warehouseLocation=transfer.destinationWarehouse,
+                    quantityIn=item.quantity,
+                    quantityOut=0,
+                    balanceStock=inv.quantityInStock,
+                    performedBy=transfer.initiatedBy,
+                    remarks=f"Transferred from {transfer.sourceWarehouse}",
+                )
+
 
 class PropertyReturnRecordViewSet(BaseViewSet):
     queryset = PropertyReturnRecord.objects.all().order_by('-id')
     serializer_class = PropertyReturnRecordSerializer
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        record = serializer.save()
+        items = list(record.items.all())
+
+        if not items:
+            raise DRFValidationError({'items': 'No returned items were saved.'})
+
+        for index, item in enumerate(items, start=1):
+            if item.restockDecision == 'SEND_TO_MAINTENANCE':
+                notes = getattr(record, 'notes', None) or 'Needs bench testing'
+                MaintenanceWorkOrder.objects.create(
+                    orderNumber=f"WO-{timezone.now().year}-{record.id:04d}-{index}",
+                    equipmentName=item.itemName,
+                    location=record.warehouseLocation,
+                    reportedBy=record.receivedBy,
+                    reportedDepartment=record.department,
+                    faultDescription=f"Returned in condition: {item.condition}. Notes: {notes}",
+                    urgency='MEDIUM',
+                    status='REPORTED',
+                    estimatedCostETB=0,  # not estimated yet
+                )
+
+            elif item.restockDecision == 'RESTOCK_TO_STORE':
+                inv = MaterialRequisitionViewSet._find_inventory(item.itemId)
+                if inv is None:
+                    raise DRFValidationError({'items': f"Item in row {index} was not found in the catalog."})
+                if item.quantity <= 0:
+                    raise DRFValidationError({'items': f"Quantity must be above 0 in row {index}."})
+
+                inv.quantityInStock = (inv.quantityInStock or 0) + item.quantity
+                inv.status = 'IN_STOCK' if inv.quantityInStock > (inv.minThreshold or 0) else 'LOW_STOCK'
+                inv.totalValueETB = inv.quantityInStock * (inv.unitCostETB or 0)
+                inv.save(update_fields=['quantityInStock', 'status', 'totalValueETB'])
+
+                StockBinCardEntry.objects.create(
+                    itemId=str(inv.id),
+                    itemCode=inv.itemCode,
+                    itemName=inv.name,
+                    voucherType='MODEL_23_RETURN',
+                    voucherNumber=record.voucherNumber,
+                    warehouseLocation=record.warehouseLocation,
+                    quantityIn=item.quantity,
+                    quantityOut=0,
+                    balanceStock=inv.quantityInStock,
+                    performedBy=record.receivedBy,
+                    remarks=f"Returned by {record.returnerName}",
+                )
+
 
 
 class CampusGatePassRecordViewSet(BaseViewSet):
@@ -3372,11 +3562,54 @@ class MaintenanceWorkOrderViewSet(BaseViewSet):
     serializer_class = MaintenanceWorkOrderSerializer
 
 
+
 class PhysicalAuditEntryViewSet(BaseViewSet):
     queryset = PhysicalAuditEntry.objects.all().order_by('-id')
     serializer_class = PhysicalAuditEntrySerializer
 
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        pk = self.kwargs.get('pk')
 
+        # 1. Try finding by actual primary key
+        try:
+            obj = queryset.get(pk=pk)
+        except (ValueError, queryset.model.DoesNotExist):
+            obj = None
+
+        # 2. If not found, look up by itemId (because frontend sends itemId)
+        if obj is None:
+            obj = queryset.filter(itemId=pk).order_by('-id').first()
+
+        if obj is None:
+            raise NotFound("No audit entry found for this ID.")
+
+        self.check_object_permissions(self.request, obj)
+        return obj
+
+    @action(detail=False, methods=['post'])
+    def generate_audit(self, request):
+        # Loop through all inventory and create a pending audit entry for each
+        items = MaterialInventoryItem.objects.all()
+        created_count = 0
+        for item in items:
+            # Only create if there isn't already a pending audit for this item
+            if not PhysicalAuditEntry.objects.filter(itemId=str(item.id), reconciliationStatus="PENDING_REVIEW").exists():
+                PhysicalAuditEntry.objects.create(
+                    itemId=str(item.id),
+                    itemCode=item.itemCode,
+                    itemName=item.name,
+                    warehouse=item.warehouseLocation,
+                    systemStock=item.quantityInStock,
+                    physicalCount=item.quantityInStock, # Default to system stock for now
+                    variance=0,
+                    unitCostETB=item.unitCostETB,
+                    varianceValueETB=0,
+                    auditorName=request.user.full_name or "Store Manager",
+                    reconciliationStatus="PENDING_REVIEW"
+                )
+                created_count += 1
+        return Response({'message': f'{created_count} audit entries generated.'})
 # =====================================================================
 # HARDWARE & IOT VIEWSETS
 # =====================================================================

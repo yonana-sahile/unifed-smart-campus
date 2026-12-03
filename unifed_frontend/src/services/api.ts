@@ -988,6 +988,8 @@ export const getMaintenanceOrders = (): Promise<any[]> => api.get('/mms/maintena
 export const addMaintenanceOrder = (w: any): Promise<any> => api.post('/mms/maintenance/', w).then(r => r.data);
 export const updateMaintenanceOrderStatus = (id: string, s: string, n: string, c?: number): Promise<any> => api.patch(`/mms/maintenance/${id}/`, { status: s, technicianNotes: n, actualCostETB: c }).then(r => r.data);
 export const getPhysicalAudits = (): Promise<any[]> => api.get('/mms/audits/').then(r => unwrapList(r.data));
+// ✅ MOVED UP: must be declared before `CampusDatabase` reads it (avoids TDZ ReferenceError)
+export const generateAudit = (): Promise<any> => api.post('/mms/audits/generate_audit/').then(r => r.data);
 export const updatePhysicalAuditEntry = (e: any): Promise<any> => api.patch(`/mms/audits/${e.itemId}/`, e).then(r => r.data);
 export const getPurchaseOrders = (): Promise<any[]> => api.get('/mms/purchase-orders/').then(r => unwrapList(r.data));
 export const addPurchaseOrder = (p: any): Promise<any> => api.post('/mms/purchase-orders/', p).then(r => r.data);
@@ -1001,7 +1003,21 @@ export const getHazardousMaterials = (): Promise<any[]> => api.get('/mms/hazardo
 export const addHazardousMaterial = (h: any): Promise<any> => api.post('/mms/hazardous-materials/', h).then(r => r.data);
 export const getStockBinCards = (): Promise<any[]> => api.get('/mms/bin-cards/').then(r => unwrapList(r.data));
 export const getDepartmentBudgets = (): Promise<any[]> => api.get('/mms/budgets/').then(r => unwrapList(r.data));
-export const updateDepartmentBudget = (dept: string, b: number, y: string): Promise<any> => api.post('/mms/budgets/', { departmentName: dept, allocatedBudgetETB: b, fiscalYear: y }).then(r => r.data);
+
+// ✅ FIXED: Now sends all required fields to prevent 400 Bad Request
+export const updateDepartmentBudget = (dept: string, college: string, hod: string, b: number, y: string): Promise<any> =>
+  api.post('/mms/budgets/', {
+    departmentId: dept.toLowerCase().replace(/\s+/g, '_'),
+    departmentName: dept,
+    college: college,
+    fiscalYear: y,
+    allocatedBudgetETB: b,
+    utilizedBudgetETB: 0,
+    reservedBudgetETB: 0,
+    remainingBudgetETB: b,
+    hodApprover: hod
+  }).then(r => r.data);
+
 export const getDonationGrantAssets = (): Promise<any[]> => api.get('/mms/donations/').then(r => unwrapList(r.data));
 export const addDonationGrantAsset = (a: any): Promise<any> => api.post('/mms/donations/', a).then(r => r.data);
 
@@ -1305,7 +1321,7 @@ export const CampusDatabase = {
   clearZoomSessionPresentation,
 
   // 👇 MMS (Now using real Django API) 👇
-  getInventoryItems, addInventoryItem, adjustStock, getMaterialRequisitions, addMaterialRequisition, updateMaterialRequisitionStatus, getGoodsReceivingRecords, addGoodsReceivingRecord, getFixedAssets, addFixedAsset, getInterStoreTransfers, addInterStoreTransfer, updateInterStoreTransferStatus, getPropertyReturns, addPropertyReturn, getCampusGatePasses, addCampusGatePass, updateGatePassStatus, getMaintenanceOrders, addMaintenanceOrder, updateMaintenanceOrderStatus, getPhysicalAudits, updatePhysicalAuditEntry, getPurchaseOrders, addPurchaseOrder, updatePurchaseOrderStatus, getVendors, addVendor, getAssetDisposals, addAssetDisposal, updateDisposalStatus, getHazardousMaterials, addHazardousMaterial, getStockBinCards, getDepartmentBudgets, updateDepartmentBudget, getDonationGrantAssets, addDonationGrantAsset,
+  getInventoryItems, addInventoryItem, adjustStock, getMaterialRequisitions, addMaterialRequisition, updateMaterialRequisitionStatus, getGoodsReceivingRecords, addGoodsReceivingRecord, getFixedAssets, addFixedAsset, getInterStoreTransfers, addInterStoreTransfer, updateInterStoreTransferStatus, getPropertyReturns, addPropertyReturn, getCampusGatePasses, addCampusGatePass, updateGatePassStatus, getMaintenanceOrders, addMaintenanceOrder, updateMaintenanceOrderStatus, getPhysicalAudits, generateAudit, updatePhysicalAuditEntry, getPurchaseOrders, addPurchaseOrder, updatePurchaseOrderStatus, getVendors, addVendor, getAssetDisposals, addAssetDisposal, updateDisposalStatus, getHazardousMaterials, addHazardousMaterial, getStockBinCards, getDepartmentBudgets, updateDepartmentBudget, getDonationGrantAssets, addDonationGrantAsset,
 
   // 👇 HARDWARE & IOT (Now using real Django API) 👇
   getCameraFeeds, getIoTDevices, getBiometricEvents, getHardwareAlerts, updateDeviceRelay, acknowledgeHardwareAlert, addBiometricEvent,
