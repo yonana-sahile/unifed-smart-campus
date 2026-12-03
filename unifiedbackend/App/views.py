@@ -2341,9 +2341,30 @@ class MaintenanceWorkOrderViewSet(BaseViewSet):
     serializer_class = MaintenanceWorkOrderSerializer
 
 
+
 class PhysicalAuditEntryViewSet(BaseViewSet):
     queryset = PhysicalAuditEntry.objects.all().order_by('-id')
     serializer_class = PhysicalAuditEntrySerializer
+
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        pk = self.kwargs.get('pk')
+
+        # 1. Try finding by actual primary key
+        try:
+            obj = queryset.get(pk=pk)
+        except (ValueError, queryset.model.DoesNotExist):
+            obj = None
+
+        # 2. If not found, look up by itemId (because frontend sends itemId)
+        if obj is None:
+            obj = queryset.filter(itemId=pk).order_by('-id').first()
+
+        if obj is None:
+            raise NotFound("No audit entry found for this ID.")
+
+        self.check_object_permissions(self.request, obj)
+        return obj
 
     @action(detail=False, methods=['post'])
     def generate_audit(self, request):
@@ -2368,7 +2389,6 @@ class PhysicalAuditEntryViewSet(BaseViewSet):
                 )
                 created_count += 1
         return Response({'message': f'{created_count} audit entries generated.'})
-
 # =====================================================================
 # HARDWARE & IOT VIEWSETS
 # =====================================================================
