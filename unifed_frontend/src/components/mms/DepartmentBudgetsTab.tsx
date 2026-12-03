@@ -79,19 +79,18 @@ export function DepartmentBudgetsTab({
     );
   });
 
-  // ✅ FIXED: async + await
-  const handleCreateBudget = async (e: FormEvent) => {
+   const handleCreateBudget = async (e: FormEvent) => {
     e.preventDefault();
     try {
-      await CampusDatabase.updateDepartmentBudget(bDept, bAllocated, bFiscalYear);
+      await CampusDatabase.updateDepartmentBudget(bDept, bCollege, bHod, bAllocated, bFiscalYear);
       setShowBudgetModal(false);
       onRefresh();
     } catch (error) {
+      console.error(error);
       alert("Failed to update department budget.");
     }
   };
 
-  // ✅ FIXED: async + await
   const handleCreateDonation = async (e: FormEvent) => {
     e.preventDefault();
     if (!grantCode.trim() || !itemName.trim()) return;
