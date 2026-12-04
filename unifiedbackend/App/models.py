@@ -1477,6 +1477,9 @@ class SmartIoTDevice(models.Model):
     lastHeartbeat = models.DateTimeField(auto_now=True)
     telemetry = models.JSONField(default=list)
 
+    cameraUsernameEnc = models.TextField(blank=True, default="")
+    cameraPasswordEnc = models.TextField(blank=True, default="")
+
     def __str__(self):
         return f"{self.deviceCode} - {self.name}"
 
