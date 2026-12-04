@@ -91,20 +91,45 @@ export function DepartmentBudgetsTab({
     }
   };
 
-  const handleCreateDonation = async (e: FormEvent) => {
+
+
+    const handleCreateDonation = async (e: FormEvent) => {
     e.preventDefault();
     if (!grantCode.trim() || !itemName.trim()) return;
+
+    // ✅ FIX 1: Auto-generate a unique assetTag if the user leaves the default
+    const uniqueAssetTag = assetTag.trim() !== "MAU-DNT-WB-0092"
+      ? assetTag.trim()
+      : `MAU-DNT-${grantCode.trim().replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 10)}-${Math.floor(Math.random() * 900 + 100)}`;
+
+    // ✅ FIX 2: YOUR IDEA! Check for duplicates BEFORE sending to the backend
+    const isDuplicate = donations.some(
+      (d) => d.assetTag.toLowerCase() === uniqueAssetTag.toLowerCase()
+    );
+    if (isDuplicate) {
+      alert(`⚠️ Error: The Asset Tag "${uniqueAssetTag}" is already registered. Please use a unique tag.`);
+      return; // Stop submission immediately
+    }
+
+    // ✅ FIX 3: Ensure the date is in YYYY-MM-DD format
+    let safeDate = projectEnd;
+    try {
+      safeDate = new Date(projectEnd).toISOString().split("T")[0];
+    } catch (err) {
+      alert("Invalid Project End Date format. Please use YYYY-MM-DD.");
+      return;
+    }
 
     const newDonation: DonationGrantAsset = {
       id: `DNT-${Date.now()}`,
       grantCode: grantCode.trim(),
       donorOrganization: donorOrg.trim(),
       projectName: projectName.trim(),
-      assetTag: assetTag.trim(),
+      assetTag: uniqueAssetTag,
       itemName: itemName.trim(),
       valueETB: itemValue,
       projectPI: projectPI.trim(),
-      projectEndDate: projectEnd,
+      projectEndDate: safeDate,
       handoverStatus: "IN_PROJECT_USE",
       custodianLab: custodianLab.trim()
     };
@@ -113,11 +138,16 @@ export function DepartmentBudgetsTab({
       await CampusDatabase.addDonationGrantAsset(newDonation);
       setShowDonationModal(false);
       onRefresh();
-    } catch (error) {
-      alert("Failed to register grant asset.");
+    } catch (error: any) {
+      console.error(error);
+      // ✅ FIX 4: Catch the backend error gracefully if it somehow bypasses the frontend check
+      if (error?.response?.data?.assetTag) {
+        alert(`⚠️ Duplicate Asset Tag: ${error.response.data.assetTag[0]}`);
+      } else {
+        alert("Failed to register grant asset. Please check your inputs.");
+      }
     }
   };
-
   const totalAllocated = budgets.reduce((acc, b) => acc + b.allocatedBudgetETB, 0);
   const totalUtilized = budgets.reduce((acc, b) => acc + b.utilizedBudgetETB, 0);
   const totalDonationVal = donations.reduce((acc, d) => acc + d.valueETB, 0);
