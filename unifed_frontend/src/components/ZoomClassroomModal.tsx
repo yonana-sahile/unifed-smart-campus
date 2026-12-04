@@ -19,7 +19,7 @@ import type { ZoomClassAdmission, JaasMeetingCredentials } from "../services/api
 import {
   Mic, MicOff, Video, VideoOff, MonitorUp, Users, MessageSquare, Hand, X, Copy,
   Check, ExternalLink, ShieldCheck, CircleDot, Send,
-  PhoneOff, LayoutGrid, Presentation, PenTool, FileText,
+  PhoneOff, LayoutGrid, Presentation, PenTool, FileText, Eye, EyeOff,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 
@@ -62,6 +62,61 @@ const apiErrorMessage = (error: any, fallback: string) =>
   error?.response?.data?.error ||
   error?.message ||
   fallback;
+
+interface JitsiParticipantSummary {
+  id: string;
+  displayName: string;
+  role: string;
+  avatarUrl?: string;
+  isMuted: boolean | null;
+  isVideoMuted: boolean | null;
+}
+
+const getParticipantAvatarUrl = (participant: any): string | undefined => {
+  const avatarUrl = participant?.avatarURL ?? participant?.avatarUrl;
+  return typeof avatarUrl === "string" && avatarUrl.trim()
+    ? avatarUrl
+    : undefined;
+};
+
+const getParticipantInitials = (displayName: string) =>
+  displayName
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((part) => part.charAt(0).toUpperCase())
+    .join("") || "?";
+
+function ParticipantAvatar({
+  displayName,
+  avatarUrl,
+  size = "regular",
+}: {
+  displayName: string;
+  avatarUrl?: string;
+  size?: "regular" | "small";
+}) {
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [avatarUrl]);
+
+  return (
+    <div className={`relative flex ${size === "small" ? "h-9 w-9" : "h-11 w-11"} shrink-0 items-center justify-center overflow-hidden rounded-full border border-white/10 bg-gradient-to-br from-indigo-500/80 to-cyan-600/80 text-xs font-bold text-white shadow-inner`}>
+      <span>{getParticipantInitials(displayName)}</span>
+      {avatarUrl && !imageFailed && (
+        <img
+          src={avatarUrl}
+          alt=""
+          aria-hidden="true"
+          className="absolute inset-0 h-full w-full object-cover"
+          onError={() => setImageFailed(true)}
+        />
+      )}
+    </div>
+  );
+}
 
 interface ZoomClassroomModalProps {
   isOpen: boolean;
@@ -136,15 +191,24 @@ const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [isJaasTokenLoading, setIsJaasTokenLoading] = useState(false);
   const [jaasTokenError, setJaasTokenError] = useState<string | null>(null);
   const [jaasRetryCount, setJaasRetryCount] = useState(0);
+  const [isLocalPreviewVisible, setIsLocalPreviewVisible] = useState(true);
 
   const jitsiCleanupRef = useRef<(() => void) | null>(null);
   const jitsiApiRef = useRef<any>(null);
   const onApiReadyRef = useRef<(api: any) => void>(() => {});
-  const [jitsiParticipants, setJitsiParticipants] = useState<
-    { id: string; displayName: string; role: string; isMuted: boolean; isVideoMuted: boolean }[]
-  >([]);
+  const [jitsiParticipants, setJitsiParticipants] = useState<JitsiParticipantSummary[]>([]);
+  const [jitsiParticipantsLoaded, setJitsiParticipantsLoaded] = useState(false);
   const [isJitsiModerator, setIsJitsiModerator] = useState(false);
   const jitsiLocalParticipantIdRef = useRef<string | null>(null);
+  const [jitsiLocalParticipantId, setJitsiLocalParticipantId] = useState<string | null>(null);
+  const remoteJitsiParticipants = jitsiLocalParticipantId
+    ? jitsiParticipants.filter((participant) => participant.id !== jitsiLocalParticipantId)
+    : [];
+  const isWaitingForParticipants =
+    jitsiReady &&
+    jitsiParticipantsLoaded &&
+    jitsiLocalParticipantId !== null &&
+    remoteJitsiParticipants.length === 0;
 
   const chatBottomRef = useRef<HTMLDivElement>(null);
   const viewModeRef = useRef(viewMode);
@@ -302,8 +366,10 @@ console.log("[JAAS DEBUG] TOKEN RESPONSE RECEIVED", {
       jitsiApiRef.current = null;
       setJitsiReady(false);
       setJitsiParticipants([]);
+      setJitsiParticipantsLoaded(false);
       setIsJitsiModerator(false);
       jitsiLocalParticipantIdRef.current = null;
+      setJitsiLocalParticipantId(null);
     }
   }, [isOpen]);
 
@@ -318,11 +384,33 @@ console.log("[JAAS DEBUG] TOKEN RESPONSE RECEIVED", {
     }
   }, [viewMode, showJitsi]);
 
+  const handleToggleLocalPreview = () => {
+    const api = jitsiApiRef.current;
+    if (!api) return;
+
+    const nextVisible = !isLocalPreviewVisible;
+    try {
+      api.executeCommand("overwriteConfig", {
+        disableSelfView: !nextVisible,
+      });
+      setIsLocalPreviewVisible(nextVisible);
+    } catch (error) {
+      console.error("[JITSI] Failed to update local self-view:", error);
+    }
+  };
+
   const handleJitsiApiReady = (api: any) => {
     console.log("[JAAS DEBUG] API READY CALLBACK FIRED", api);
     jitsiCleanupRef.current?.();
 
     jitsiApiRef.current = api;
+    if (!isLocalPreviewVisible) {
+      try {
+        api.executeCommand("overwriteConfig", { disableSelfView: true });
+      } catch (error) {
+        console.error("[JITSI] Failed to hide local self-view:", error);
+      }
+    }
     try {
       if (lowDataRef.current) api.executeCommand("setVideoQuality", 180);
     } catch (error) {
@@ -334,6 +422,8 @@ console.log("[JAAS DEBUG] TOKEN RESPONSE RECEIVED", {
       console.error("[JITSI] Failed to initialize tile view:", error);
     }
     jitsiLocalParticipantIdRef.current = null;
+    setJitsiLocalParticipantId(null);
+    setJitsiParticipantsLoaded(false);
     setIsJitsiModerator(false);
 
     const refreshParticipants = async () => {
@@ -350,10 +440,18 @@ console.log("[JAAS DEBUG] TOKEN RESPONSE RECEIVED", {
             id: String(participant.id),
             displayName: participant.displayName || "Unknown participant",
             role: participant.role || "participant",
-            isMuted: Boolean(participant.audioMuted),
-            isVideoMuted: Boolean(participant.videoMuted),
+            avatarUrl: getParticipantAvatarUrl(participant),
+            isMuted:
+              typeof participant.audioMuted === "boolean"
+                ? participant.audioMuted
+                : null,
+            isVideoMuted:
+              typeof participant.videoMuted === "boolean"
+                ? participant.videoMuted
+                : null,
           }))
         );
+        setJitsiParticipantsLoaded(true);
 
         const localId = jitsiLocalParticipantIdRef.current;
         if (localId) {
@@ -370,14 +468,17 @@ console.log("[JAAS DEBUG] TOKEN RESPONSE RECEIVED", {
     const handleVideoConferenceJoined = (event: any) => {
       if (jitsiApiRef.current !== api) return;
       jitsiLocalParticipantIdRef.current = String(event.id);
+      setJitsiLocalParticipantId(String(event.id));
       void refreshParticipants();
     };
 
     const handleVideoConferenceLeft = () => {
       if (jitsiApiRef.current !== api) return;
       jitsiLocalParticipantIdRef.current = null;
+      setJitsiLocalParticipantId(null);
       setIsJitsiModerator(false);
       setJitsiParticipants([]);
+      setJitsiParticipantsLoaded(false);
       setJitsiReady(false);
     };
 
@@ -388,8 +489,29 @@ console.log("[JAAS DEBUG] TOKEN RESPONSE RECEIVED", {
       setIsJitsiModerator(event.role === "moderator");
     };
 
-    const handleParticipantJoined = () => {
+    const handleParticipantJoined = (event: any) => {
       if (jitsiApiRef.current !== api) return;
+      const participantId = event?.id == null ? "" : String(event.id);
+      if (participantId) {
+        setJitsiParticipants((previous) => {
+          const existing = previous.find((participant) => participant.id === participantId);
+          const joinedParticipant: JitsiParticipantSummary = {
+            id: participantId,
+            displayName:
+              event.displayName || existing?.displayName || "Unknown participant",
+            role: existing?.role || "participant",
+            avatarUrl: existing?.avatarUrl,
+            isMuted: existing?.isMuted ?? null,
+            isVideoMuted: existing?.isVideoMuted ?? null,
+          };
+
+          return existing
+            ? previous.map((participant) =>
+                participant.id === participantId ? joinedParticipant : participant
+              )
+            : [...previous, joinedParticipant];
+        });
+      }
       void refreshParticipants();
     };
 
@@ -415,19 +537,78 @@ console.log("[JAAS DEBUG] TOKEN RESPONSE RECEIVED", {
       );
     };
 
-    const handleParticipantMuted = () => {
+    const handleParticipantMuted = (event: any) => {
       if (jitsiApiRef.current !== api) return;
-      void refreshParticipants();
+      const participantId = String(event?.participantId ?? event?.id ?? "");
+      const mediaType = String(event?.mediaType ?? event?.type ?? "audio").toLowerCase();
+      const isMuted = event?.isMuted ?? event?.muted;
+
+      if (
+        !participantId ||
+        typeof isMuted !== "boolean" ||
+        (mediaType !== "audio" && mediaType !== "video")
+      ) {
+        void refreshParticipants();
+        return;
+      }
+
+      setJitsiParticipants((previous) =>
+        previous.map((participant) =>
+          participant.id === participantId
+            ? mediaType === "audio"
+              ? { ...participant, isMuted }
+              : { ...participant, isVideoMuted: isMuted }
+            : participant
+        )
+      );
+    };
+
+    const handleAvatarChanged = (event: any) => {
+      if (jitsiApiRef.current !== api) return;
+      const participantId = String(event?.id ?? "");
+      if (!participantId) return;
+
+      setJitsiParticipants((previous) =>
+        previous.map((participant) =>
+          participant.id === participantId
+            ? { ...participant, avatarUrl: getParticipantAvatarUrl(event) }
+            : participant
+        )
+      );
     };
 
     const handleAudioMuteChanged = (event: any) => {
       if (jitsiApiRef.current !== api) return;
       setIsMuted(event.muted);
+      const localId = jitsiLocalParticipantIdRef.current;
+      if (localId && typeof event.muted === "boolean") {
+        setJitsiParticipants((previous) =>
+          previous.map((participant) =>
+            participant.id === localId
+              ? { ...participant, isMuted: event.muted }
+              : participant
+          )
+        );
+      }
     };
 
     const handleVideoMuteChanged = (event: any) => {
       if (jitsiApiRef.current !== api) return;
       setIsVideoOn(!event.muted);
+      const participantId = String(event?.participantId ?? event?.id ?? "");
+      const localId = jitsiLocalParticipantIdRef.current;
+      const targetId = participantId || localId;
+      if (targetId && typeof event.muted === "boolean") {
+        setJitsiParticipants((previous) =>
+          previous.map((participant) =>
+            participant.id === targetId
+              ? { ...participant, isVideoMuted: event.muted }
+              : participant
+          )
+        );
+      } else {
+        void refreshParticipants();
+      }
     };
 
     const handleScreenSharingChanged = (event: any) => {
@@ -471,6 +652,7 @@ const listeners: [string, (...args: any[]) => void][] = [
   ["participantLeft", handleParticipantLeft],
   ["displayNameChange", handleDisplayNameChange],
   ["participantMuted", handleParticipantMuted],
+  ["avatarChanged", handleAvatarChanged],
   ["audioMuteStatusChanged", handleAudioMuteChanged],
   ["videoMuteStatusChanged", handleVideoMuteChanged],
   ["screenSharingStatusChanged", handleScreenSharingChanged],
@@ -490,8 +672,10 @@ jitsiCleanupRef.current = () => {
   if (jitsiApiRef.current === api) {
     jitsiApiRef.current = null;
     jitsiLocalParticipantIdRef.current = null;
+    setJitsiLocalParticipantId(null);
     setJitsiReady(false);
     setJitsiParticipants([]);
+    setJitsiParticipantsLoaded(false);
     setIsJitsiModerator(false);
     setIsScreenSharing(false);
   }
@@ -534,6 +718,7 @@ void refreshParticipants();
               prejoinConfig: { enabled: false },
               startWithAudioMuted: true,
               startWithVideoMuted: false,
+              disableSelfView: false,
               disableModeratorIndicator: true,
               enableLobby: false,
               enableUserRolesBasedOnToken: true,
@@ -555,6 +740,7 @@ void refreshParticipants();
             }}
             interfaceConfigOverwrite={{
               DISABLE_JOIN_LEAVE_NOTIFICATIONS: true,
+              TILE_VIEW_MAX_COLUMNS: 4,
             }}
             userInfo={{
               displayName: currentUser.fullName,
@@ -564,6 +750,7 @@ void refreshParticipants();
               jitsiCleanupRef.current?.();
               jitsiCleanupRef.current = null;
               setJitsiParticipants([]);
+              setJitsiParticipantsLoaded(false);
               setJitsiReady(false);
               setShowJitsi(false);
             }}
@@ -1601,6 +1788,11 @@ setNotice("PDF uploaded successfully. It is now saved for this classroom.");
                             : `${session.instructorName}'s Screen`}
                         </span>
                       </div>
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1 text-[10px] font-medium text-emerald-200">
+                        <Users className="h-3 w-3" />
+                        {remoteJitsiParticipants.length}{" "}
+                        {remoteJitsiParticipants.length === 1 ? "participant" : "participants"}
+                      </span>
                     </div>
                   )}
 
@@ -1632,8 +1824,10 @@ setNotice("PDF uploaded successfully. It is now saved for this classroom.");
                                 jitsiCleanupRef.current = null;
                                 jitsiApiRef.current = null;
                                 jitsiLocalParticipantIdRef.current = null;
+                                setJitsiLocalParticipantId(null);
                                 setJitsiReady(false);
                                 setJitsiParticipants([]);
+                                setJitsiParticipantsLoaded(false);
                                 setIsJitsiModerator(false);
                                 setIsScreenSharing(false);
                                 setJitsiOpenCount((count) => count + 1);
@@ -1688,6 +1882,38 @@ setNotice("PDF uploaded successfully. It is now saved for this classroom.");
                           </div>
                         </div>
                       )}
+                      <AnimatePresence initial={false}>
+                        {isWaitingForParticipants && (
+                          <motion.div
+                            key="waiting-for-participants"
+                            initial={{ opacity: 0, y: -5 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            exit={{ opacity: 0, y: -5 }}
+                            transition={{ duration: 0.18 }}
+                            role="status"
+                            aria-live="polite"
+                            aria-atomic="true"
+                            className="z-10 flex shrink-0 items-center justify-between gap-3 border-b border-indigo-400/15 bg-gradient-to-r from-indigo-950/90 via-slate-900/95 to-slate-900/95 px-3 py-2.5 sm:px-4"
+                          >
+                            <div className="flex min-w-0 items-center gap-3">
+                              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-300/15 bg-indigo-400/10 text-indigo-200">
+                                <Users className="h-4 w-4" />
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-100 sm:text-sm">
+                                  Waiting for participants
+                                </p>
+                                <p className="truncate text-[10px] text-slate-400 sm:text-xs">
+                                  Your classroom is connected. Participants will appear as they join.
+                                </p>
+                              </div>
+                            </div>
+                            <span className="shrink-0 rounded-full bg-slate-800 px-2 py-1 text-[10px] font-medium text-slate-300">
+                              0 joined
+                            </span>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
                       <div className="flex-1 w-full min-h-0">{jitsiElement}</div>
                     </div>
 
@@ -1741,53 +1967,11 @@ setNotice("PDF uploaded successfully. It is now saved for this classroom.");
                       ))}
                   </div>
 
-                  {!showJitsi && (
-                    <div className="absolute top-12 right-4 w-44 sm:w-56 h-32 sm:h-40 rounded-xl overflow-hidden shadow-2xl border-2 border-blue-500/80 bg-slate-900">
-                      <div className="flex-1 h-full relative flex items-center justify-center bg-gradient-to-b from-slate-800 to-slate-950">
-                        <div className="w-16 h-16 rounded-full bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center text-white font-bold text-xl mx-auto">
-                          {currentUser.fullName.charAt(0)}
-                        </div>
-                      </div>
-                      <div className="px-2 py-1 bg-slate-950/90 flex items-center justify-between text-[11px]">
-                        <span className="truncate text-slate-200 font-medium">
-                          {currentUser.fullName} (You)
-                        </span>
-                        {isMuted ? (
-                          <MicOff className="w-3 h-3 text-red-400 shrink-0" />
-                        ) : (
-                          <Mic className="w-3 h-3 text-emerald-400 shrink-0" />
-                        )}
-                      </div>
-                    </div>
-                  )}
                 </div>
 
                 {/* Horizontal attendees */}
                 {viewMode !== "gallery" && (
                   <div className="h-28 flex items-center space-x-2.5 overflow-x-auto pb-1 shrink-0">
-                    {!showJitsi && (
-                      <div className="w-36 h-24 rounded-xl bg-slate-900 border border-slate-700/50 p-1 flex flex-col justify-between shrink-0 overflow-hidden">
-                        <div className="flex-1 flex items-center justify-center relative overflow-hidden rounded">
-                          <div className="relative">
-                            <div className="w-10 h-10 rounded-full bg-blue-700 flex items-center justify-center font-bold text-xs text-white">
-                              {currentUser.fullName.charAt(0)}
-                            </div>
-                            {isHandRaised && (
-                              <span className="absolute -top-1 -right-2 text-sm">✋</span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="flex items-center justify-between px-1.5 py-0.5 bg-slate-900/90 rounded text-[10px]">
-                          <span className="truncate text-slate-300 font-medium">You</span>
-                          {isMuted ? (
-                            <MicOff className="w-3 h-3 text-red-400" />
-                          ) : (
-                            <Mic className="w-3 h-3 text-emerald-400" />
-                          )}
-                        </div>
-                      </div>
-                    )}
-
                     {(session.activeAttendees || [])
                       .filter(
                         (a) => String(a.id) !== String(currentUser.id) && a.role === "STUDENT"
@@ -1833,7 +2017,7 @@ setNotice("PDF uploaded successfully. It is now saved for this classroom.");
 
             {/* Side Drawer (Chat / Participants) */}
             {activeDrawer && (
-              <div className="w-80 sm:w-96 border-l border-slate-800 bg-slate-900/95 flex flex-col shrink-0">
+              <div className="absolute inset-0 z-30 flex min-w-0 flex-col border-l border-slate-800 bg-slate-900/95 sm:relative sm:inset-auto sm:z-auto sm:w-80 sm:shrink-0 md:w-96">
                 <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
                   <span className="font-semibold text-sm text-slate-100 capitalize">
                     {activeDrawer}
@@ -1996,35 +2180,84 @@ setNotice("PDF uploaded successfully. It is now saved for this classroom.");
                         </p>
                       ) : (
                         jitsiParticipants.map((participant) => (
-                          <div
+                          <motion.div
                             key={participant.id}
-                            className="flex items-center justify-between p-2 mb-1 rounded-xl bg-emerald-950/20 border border-emerald-800/30"
+                            initial={{ opacity: 0, y: 4 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            exit={{ opacity: 0, y: -4 }}
+                            transition={{ duration: 0.16 }}
+                            className="mb-1 flex items-center justify-between gap-2 rounded-xl border border-emerald-800/30 bg-gradient-to-r from-emerald-950/30 to-slate-900/40 p-2.5"
                           >
-                            <div className="flex items-center space-x-2 truncate">
-                              <div className="w-7 h-7 rounded-full bg-emerald-900/60 flex items-center justify-center font-bold text-[11px] shrink-0">
-                                {participant.displayName.charAt(0).toUpperCase()}
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <ParticipantAvatar
+                                displayName={participant.displayName}
+                                avatarUrl={participant.avatarUrl}
+                                size="small"
+                              />
+                              <div className="min-w-0">
+                                <p className="truncate text-xs font-semibold text-slate-100">
+                                  {participant.displayName}
+                                  {participant.id === jitsiLocalParticipantId ? " (You)" : ""}
+                                </p>
+                                {participant.role === "moderator" && (
+                                  <span className="text-[10px] font-medium text-indigo-300">
+                                    Host
+                                  </span>
+                                )}
                               </div>
-                              <span className="truncate text-slate-200 font-medium">
-                                {participant.displayName}
-                              </span>
-                              {participant.role === "moderator" && (
-                                <span className="text-[9px] text-blue-300">Host</span>
-                              )}
                             </div>
 
-                            <div className="flex items-center gap-2 shrink-0">
-                              {participant.isMuted ? (
-                                <MicOff className="w-3.5 h-3.5 text-red-400" />
-                              ) : (
-                                <Mic className="w-3.5 h-3.5 text-emerald-400" />
-                              )}
-                              {participant.isVideoMuted ? (
-                                <VideoOff className="w-3.5 h-3.5 text-red-400" />
-                              ) : (
-                                <Video className="w-3.5 h-3.5 text-emerald-400" />
-                              )}
+                            <div className="flex shrink-0 items-center gap-2">
+                              <span
+                                title={
+                                  participant.isMuted === null
+                                    ? "Microphone status unavailable"
+                                    : participant.isMuted
+                                      ? "Microphone muted"
+                                      : "Microphone on"
+                                }
+                                aria-label={
+                                  participant.isMuted === null
+                                    ? "Microphone status unavailable"
+                                    : participant.isMuted
+                                      ? "Microphone muted"
+                                      : "Microphone on"
+                                }
+                              >
+                                {participant.isMuted === null ? (
+                                  <Mic className="h-3.5 w-3.5 text-slate-500" />
+                                ) : participant.isMuted ? (
+                                  <MicOff className="h-3.5 w-3.5 text-rose-400" />
+                                ) : (
+                                  <Mic className="h-3.5 w-3.5 text-emerald-400" />
+                                )}
+                              </span>
+                              <span
+                                title={
+                                  participant.isVideoMuted === null
+                                    ? "Camera status unavailable"
+                                    : participant.isVideoMuted
+                                      ? "Camera off"
+                                      : "Camera on"
+                                }
+                                aria-label={
+                                  participant.isVideoMuted === null
+                                    ? "Camera status unavailable"
+                                    : participant.isVideoMuted
+                                      ? "Camera off"
+                                      : "Camera on"
+                                }
+                              >
+                                {participant.isVideoMuted === null ? (
+                                  <Video className="h-3.5 w-3.5 text-slate-500" />
+                                ) : participant.isVideoMuted ? (
+                                  <VideoOff className="h-3.5 w-3.5 text-rose-400" />
+                                ) : (
+                                  <Video className="h-3.5 w-3.5 text-emerald-400" />
+                                )}
+                              </span>
                             </div>
-                          </div>
+                          </motion.div>
                         ))
                       )}
                     </div>
@@ -2175,6 +2408,31 @@ setNotice("PDF uploaded successfully. It is now saved for this classroom.");
                   </button>
                 </>
               )}
+
+              <button
+                type="button"
+                disabled={!jitsiReady}
+                aria-label={isLocalPreviewVisible ? "Hide local self-view" : "Show local self-view"}
+                aria-pressed={isLocalPreviewVisible}
+                onClick={handleToggleLocalPreview}
+                title={
+                  isLocalPreviewVisible
+                    ? "Hide your self-view without turning off your camera"
+                    : "Show your self-view"
+                }
+                className={`px-3 py-2 min-w-[54px] ${iconBtnBase} ${
+                  isLocalPreviewVisible
+                    ? "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800"
+                    : "bg-indigo-950/60 border-indigo-500/40 text-indigo-300"
+                }`}
+              >
+                {isLocalPreviewVisible ? (
+                  <Eye className="w-4 h-4 mb-0.5" />
+                ) : (
+                  <EyeOff className="w-4 h-4 mb-0.5" />
+                )}
+                <span className="text-[10px]">Self view</span>
+              </button>
 
               <button
                 type="button"

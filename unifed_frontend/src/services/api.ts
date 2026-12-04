@@ -725,7 +725,13 @@ const fromZoomSnakeCase = (raw: any) => ({
   presentationPdfUrl: raw?.presentation_pdf_url ?? raw?.presentationPdfUrl ?? null,
   presentationPdfName: raw?.presentation_pdf_name ?? raw?.presentationPdfName ?? '',
   presentationPdfPublicId: raw?.presentation_pdf_public_id ?? raw?.presentationPdfPublicId ?? '',
-  id: String(raw?.id ?? ''),
+  id: String(
+    raw?.id !== undefined &&
+      raw?.id !== null &&
+      String(raw.id).trim() !== ''
+      ? raw.id
+      : raw?.session?.id ?? ''
+  ),
   courseId: raw?.course != null ? String(raw.course) : String(raw?.courseId ?? ''),
   courseCode: raw?.course_code ?? raw?.courseCode ?? '',
   courseTitle: raw?.course_title ?? raw?.courseTitle ?? '',
@@ -769,7 +775,12 @@ export const uploadZoomSessionPresentation = async (
     formData
   );
 
-  return fromZoomSnakeCase(data);
+  const session = fromZoomSnakeCase(data);
+  if (!session.id.trim()) {
+    throw new Error('The server returned a classroom without an ID after PDF upload.');
+  }
+
+  return session;
 };
 
 export const uploadZoomSessionRecording = async (
