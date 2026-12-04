@@ -941,11 +941,14 @@ class PhysicalAuditEntrySerializer(serializers.ModelSerializer):
 # =====================================================================
 # HARDWARE & IOT SERIALIZERS
 # =====================================================================
+# =====================================================================
+# HARDWARE & IOT SERIALIZERS
+# =====================================================================
 
 class SmartIoTDeviceSerializer(serializers.ModelSerializer):
     class Meta:
         model = SmartIoTDevice
-        fields = '__all__'
+        exclude = ('cameraUsernameEnc', 'cameraPasswordEnc')
         read_only_fields = ['id', 'lastHeartbeat']
 
 
