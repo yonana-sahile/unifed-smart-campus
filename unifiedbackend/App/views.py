@@ -12,6 +12,13 @@ from django.conf import settings
 from .models import *
 from .serializers import *
 from .permissions import *
+import requests
+from django.http import HttpResponse
+from rest_framework.exceptions import NotFound
+from .camera_utils import encrypt, decrypt, is_private_ip, camera_get
+
+SNAPSHOT_PATH = "/cgi-bin/snapshot.cgi?channel=1"
+CAMERA_ROLES = ("ADMIN", "MATERIAL_MANAGER")
 from django.db import transaction
 import json
 import random
@@ -2397,6 +2404,11 @@ class SmartIoTDeviceViewSet(BaseViewSet):
     queryset = SmartIoTDevice.objects.all().order_by('-id')
     serializer_class = SmartIoTDeviceSerializer
 
+    def check_permissions(self, request):
+        super().check_permissions(request)
+        if request.method not in permissions.SAFE_METHODS and request.user.role not in CAMERA_ROLES:
+            self.permission_denied(request, message='You are not allowed to manage devices.')
+
     @action(detail=True, methods=['post'])
     def toggle_relay(self, request, pk=None):
         device = self.get_object()
@@ -2407,6 +2419,68 @@ class SmartIoTDeviceViewSet(BaseViewSet):
             return Response({'status': 'Relay updated', 'relayState': new_state})
         return Response({'error': 'relayState required'}, status=status.HTTP_400_BAD_REQUEST)
 
+    @action(detail=False, methods=['post'])
+    def connect_camera(self, request):
+        ip = str(request.data.get('ipAddress') or '').strip()
+        username = request.data.get('username') or ''
+        password = request.data.get('password') or ''
+
+        if not ip or not username or not password:
+            return Response({'error': 'IP, username and password are required.'}, status=400)
+        if not is_private_ip(ip):
+            return Response({'error': 'Only local network (private) IP addresses are allowed.'}, status=400)
+
+        try:
+            r = camera_get(ip, username, password, SNAPSHOT_PATH)
+        except requests.exceptions.RequestException:
+            return Response({'error': 'Camera unreachable. Check the IP and network.'}, status=400)
+
+        if r.status_code == 401:
+            return Response({'error': 'Wrong camera username or password.'}, status=400)
+        if r.status_code != 200 or 'image' not in r.headers.get('Content-Type', ''):
+            return Response({'error': f'Unexpected response from camera (HTTP {r.status_code}).'}, status=400)
+
+        device, _ = SmartIoTDevice.objects.update_or_create(
+            deviceCode=f"CAM-{ip.replace('.', '-')}",
+            defaults={
+                'ipAddress': ip,
+                'name': 'University Security Camera',
+                'deviceType': 'SECURITY_CAMERA',
+                'campus': 'Tulu Awulia (Main)',
+                'buildingBlock': 'Main Gate',
+                'roomOrZone': 'Entrance',
+                'protocol': 'RTSP_STREAM',
+                'status': 'ONLINE',
+                'relayState': 'LOCKED',
+                'cameraUsernameEnc': encrypt(username),
+                'cameraPasswordEnc': encrypt(password),
+            },
+        )
+        return Response({'message': 'Camera connected.', 'deviceId': device.id, 'ipAddress': ip})
+
+    @action(detail=True, methods=['get'])
+    def snapshot(self, request, pk=None):
+        if request.user.role not in CAMERA_ROLES:
+            return Response({'error': 'You are not allowed to view cameras.'}, status=403)
+
+        device = self.get_object()
+        if not device.cameraUsernameEnc or not device.cameraPasswordEnc:
+            return Response({'error': 'No camera credentials saved for this device.'}, status=400)
+        if not is_private_ip(str(device.ipAddress)):
+            return Response({'error': 'Invalid camera IP.'}, status=400)
+
+        try:
+            r = camera_get(device.ipAddress, decrypt(device.cameraUsernameEnc),
+                           decrypt(device.cameraPasswordEnc), SNAPSHOT_PATH)
+        except requests.exceptions.RequestException:
+            return Response({'error': 'Camera offline.'}, status=502)
+
+        if r.status_code != 200 or 'image' not in r.headers.get('Content-Type', ''):
+            return Response({'error': 'Camera rejected the request.'}, status=502)
+
+        resp = HttpResponse(r.content, content_type='image/jpeg')
+        resp['Cache-Control'] = 'no-store'
+        return resp
 
 class SecurityCameraFeedViewSet(BaseViewSet):
     queryset = SecurityCameraFeed.objects.all().order_by('-id')
