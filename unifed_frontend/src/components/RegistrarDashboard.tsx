@@ -338,12 +338,13 @@ const loadData = async () => {
     const lastName = nameParts.slice(1).join(" ") || "";
 
     // Generate a temporary password (student changes it on first login)
-    const tempPassword = `${newStudentDraft.studentId.replace(/[^A-Za-z0-9]/g, "")}${Math.random().toString(36).slice(2, 6)}`;
+    const tempPassword = CampusDatabase.generateTemporaryPassword();
 
     try {
       const created: any = await CampusDatabase.addUser({
         username: newStudentDraft.username.trim(),
         email: newStudentDraft.email.trim(),
+        full_name: fullName,
         first_name: firstName,
         last_name: lastName,
         password: tempPassword,

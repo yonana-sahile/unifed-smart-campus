@@ -1,5 +1,6 @@
 import time
 from rest_framework import serializers
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth.password_validation import validate_password
 from django.db import transaction
 from django.utils import timezone
@@ -7,11 +8,19 @@ from .models import *
 
 
 # ---------- USER ----------
+def _apply_full_name(validated_data, full_name):
+    parts = full_name.strip().split()
+    validated_data['first_name'] = parts[0] if parts else ''
+    validated_data['last_name'] = ' '.join(parts[1:])
+
+
 class UserSerializer(serializers.ModelSerializer):
+    full_name = serializers.CharField(required=False)
     password = serializers.CharField(
         write_only=True,
         required=False,
         allow_blank=True,
+        validators=[validate_password],
     )
 
     class Meta:
@@ -32,6 +41,9 @@ class UserSerializer(serializers.ModelSerializer):
 
     def get_fields(self):
         fields = super().get_fields()
+        if self.instance is not None:
+            fields.pop('password', None)
+
         request = self.context.get('request')
         user = getattr(request, 'user', None)
 
@@ -65,18 +77,20 @@ class UserSerializer(serializers.ModelSerializer):
         return fields
 
     def create(self, validated_data):
-        password = validated_data.pop('password', None) or 'password'
-        validated_data.pop('full_name', None)
+        password = validated_data.pop('password', None)
+        if not password:
+            raise serializers.ValidationError({'password': 'A password is required.'})
+        full_name = validated_data.pop('full_name', '')
+        if full_name:
+            _apply_full_name(validated_data, full_name)
         validated_data.pop('id', None)
         user = User.objects.create_user(password=password, **validated_data)
         return user
 
     def update(self, instance, validated_data):
-        password = validated_data.pop('password', None)
-        if password:
-            instance.set_password(password)
-
-        validated_data.pop('full_name', None)
+        full_name = validated_data.pop('full_name', None)
+        if full_name is not None:
+            _apply_full_name(validated_data, full_name)
         validated_data.pop('id', None)
 
         for attr, value in validated_data.items():
@@ -86,16 +100,53 @@ class UserSerializer(serializers.ModelSerializer):
         return instance
 
 
+class StudentDirectorySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ['id', 'username', 'full_name', 'email', 'role', 'is_active', 'avatar_url', 'department']
+
+
+class InstructorStudentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = [
+            'id', 'username', 'full_name', 'email', 'role', 'is_active',
+            'avatar_url', 'student_id', 'department', 'program',
+        ]
+
+
 class UserCreateSerializer(serializers.ModelSerializer):
+    full_name = serializers.CharField()
     password = serializers.CharField(write_only=True, required=True, validators=[validate_password])
 
     class Meta:
         model = User
-        fields = ['id', 'username', 'full_name', 'email', 'password', 'role', 'is_active']
+        fields = ['id', 'username', 'full_name', 'email', 'password']
 
     def create(self, validated_data):
-        user = User.objects.create_user(**validated_data)
+        validated_data.pop('role', None)
+        validated_data.pop('is_active', None)
+        full_name = validated_data.pop('full_name')
+        _apply_full_name(validated_data, full_name)
+        user = User.objects.create_user(
+            role='STUDENT',
+            is_active=True,
+            **validated_data,
+        )
         return user
+
+
+class PasswordChangeSerializer(serializers.Serializer):
+    current_password = serializers.CharField(write_only=True, trim_whitespace=False)
+    new_password = serializers.CharField(write_only=True, trim_whitespace=False)
+
+    def validate_new_password(self, value):
+        request = self.context.get('request')
+        try:
+            validate_password(value, user=getattr(request, 'user', None))
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages) from exc
+        return value
 
 
 # ---------- COURSE ----------
@@ -153,6 +204,49 @@ class SubmissionSerializer(serializers.ModelSerializer):
         fields = '__all__'
         read_only_fields = ['id', 'submitted_at']
 
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if getattr(user, 'role', None) == 'STUDENT':
+            for name in (
+                'student', 'student_name', 'course', 'assignment_title',
+                'score', 'feedback', 'status', 'submitted_at',
+            ):
+                fields[name].read_only = True
+            if self.instance is not None:
+                fields['assignment'].read_only = True
+        elif self.instance is not None:
+            for name in (
+                'student', 'student_name', 'course', 'assignment',
+                'assignment_title', 'submitted_at',
+            ):
+                fields[name].read_only = True
+        return fields
+
+    def validate(self, attrs):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if getattr(user, 'role', None) == 'STUDENT':
+            protected = {
+                'student', 'student_name', 'course', 'assignment_title',
+                'score', 'feedback', 'status', 'submitted_at',
+            }
+            if self.instance is not None:
+                protected.add('assignment')
+            supplied = protected.intersection(self.initial_data)
+            if supplied:
+                raise serializers.ValidationError({
+                    name: 'This field is managed by the server or instructor.'
+                    for name in supplied
+                })
+
+        assignment = attrs.get('assignment') or getattr(self.instance, 'assignment', None)
+        course = attrs.get('course') or getattr(self.instance, 'course', None)
+        if assignment and course and assignment.course_id != course.id:
+            raise serializers.ValidationError({'course': 'Course must match the assignment.'})
+        return attrs
+
     def get_file_url(self, obj):
         if obj.file:
             request = self.context.get('request')
@@ -167,6 +261,18 @@ class QuestionSerializer(serializers.ModelSerializer):
     class Meta:
         model = Question
         fields = '__all__'
+        read_only_fields = ['id', 'created_by']
+
+
+class StudentExamQuestionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Question
+        fields = ['id', 'question_text', 'question_type', 'options', 'marks']
+
+
+class ReleasedExamQuestionSerializer(StudentExamQuestionSerializer):
+    class Meta(StudentExamQuestionSerializer.Meta):
+        fields = StudentExamQuestionSerializer.Meta.fields + ['correct_answer']
 
 
 # ---------- EXAM ----------
@@ -208,6 +314,45 @@ class ExamSerializer(serializers.ModelSerializer):
         return instance
 
 
+class StudentExamSerializer(serializers.ModelSerializer):
+    questions = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Exam
+        fields = [
+            'id', 'course', 'course_title', 'exam_title', 'exam_date',
+            'duration_minutes', 'total_marks', 'instructions', 'questions',
+            'status', 'is_pushed', 'pushed_at', 'created_by', 'category',
+        ]
+
+    def get_questions(self, obj):
+        request = self.context.get('request')
+        may_review_answers = (
+            obj.status == 'GRADED'
+            and request is not None
+            and getattr(request.user, 'is_authenticated', False)
+            and Grade.objects.filter(
+                student=request.user,
+                course=obj.course,
+            ).exists()
+            and ExamAttempt.objects.filter(
+                exam=obj,
+                student=request.user,
+                status='SUBMITTED',
+            ).exists()
+        )
+        serializer_class = (
+            ReleasedExamQuestionSerializer
+            if may_review_answers
+            else StudentExamQuestionSerializer
+        )
+        return serializer_class(
+            obj.questions.all(),
+            many=True,
+            context=self.context,
+        ).data
+
+
 # ---------- EXAM ATTEMPT ----------
 class ExamAttemptSerializer(serializers.ModelSerializer):
     class Meta:
@@ -220,7 +365,52 @@ class ExamAttemptSerializer(serializers.ModelSerializer):
             'submitted_at': {'required': False, 'allow_null': True},
             'score': {'required': False, 'allow_null': True},
             'status': {'required': False},
+            'student': {'required': False},
         }
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if getattr(user, 'role', None) == 'STUDENT':
+            for name in (
+                'student', 'student_name', 'exam_title', 'score',
+                'status', 'submitted_at', 'started_at',
+            ):
+                fields[name].read_only = True
+        elif self.instance is not None:
+            for name in (
+                'id', 'exam', 'exam_title', 'student', 'student_name',
+                'started_at', 'answers', 'status', 'submitted_at',
+            ):
+                fields[name].read_only = True
+        return fields
+
+    def validate(self, attrs):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if 'answers' in attrs and not isinstance(attrs['answers'], dict):
+            raise serializers.ValidationError({'answers': 'Answers must be an object.'})
+        if getattr(user, 'role', None) == 'STUDENT':
+            protected = {
+                'student', 'student_name', 'exam_title', 'score',
+                'status', 'submitted_at', 'started_at',
+            }
+            supplied = protected.intersection(self.initial_data)
+            if supplied:
+                raise serializers.ValidationError({
+                    name: 'This field is managed by the server.'
+                    for name in supplied
+                })
+            if self.instance and self.instance.status != 'IN_PROGRESS' and 'answers' in self.initial_data:
+                raise serializers.ValidationError({
+                    'answers': 'Submitted exam answers cannot be changed.'
+                })
+        elif getattr(user, 'role', None) == 'INSTRUCTOR' and 'status' in self.initial_data:
+            raise serializers.ValidationError({
+                'status': 'Exam attempt status is managed by the server.'
+            })
+        return attrs
 
     def create(self, validated_data):
         exam = validated_data.get('exam')
@@ -242,6 +432,51 @@ class GradeSerializer(serializers.ModelSerializer):
     class Meta:
         model = Grade
         fields = '__all__'
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        role = getattr(user, 'role', None)
+
+        if role == 'STUDENT':
+            for field in fields.values():
+                field.read_only = True
+        elif role == 'INSTRUCTOR' and self.instance is not None:
+            for name in (
+                'id', 'student', 'student_name', 'course', 'course_title',
+                'course_code', 'credit_hours', 'semester', 'created_at',
+                'updated_at',
+            ):
+                fields[name].read_only = True
+        elif role in ('REGISTRAR', 'DEAN', 'DEPARTMENT_HEAD'):
+            for name, field in fields.items():
+                if name not in ('status', 'comments'):
+                    field.read_only = True
+        return fields
+
+    def validate(self, attrs):
+        request = self.context.get('request')
+        role = getattr(getattr(request, 'user', None), 'role', None)
+        if role == 'INSTRUCTOR':
+            if attrs.get('status') in ('APPROVED', 'RETURNED'):
+                raise serializers.ValidationError({
+                    'status': 'Only academic approvers may approve or return grades.'
+                })
+        elif role in ('REGISTRAR', 'DEAN', 'DEPARTMENT_HEAD'):
+            if any(name in self.initial_data for name in (
+                'continuous_assessment_score', 'mid_exam_score', 'final_exam_score',
+                'total_grade', 'letter_grade', 'grade_point',
+            )):
+                raise serializers.ValidationError(
+                    'Academic approvers may update grade status, not scores.'
+                )
+            status_value = attrs.get('status')
+            if status_value in ('APPROVED', 'RETURNED') and self.instance and self.instance.status != 'SUBMITTED':
+                raise serializers.ValidationError({
+                    'status': 'Only submitted grades may be approved or returned.'
+                })
+        return attrs
 
 
 # ---------- TRANSCRIPT ----------

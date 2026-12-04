@@ -1,4 +1,6 @@
-from django.core.management.base import BaseCommand
+import os
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
 from django.contrib.auth import get_user_model
 
 DEMO_USERS = [
@@ -26,10 +28,17 @@ DEMO_USERS = [
 
 
 class Command(BaseCommand):
-    help = "Create demo users with password 'password'"
+    help = "Create demo users using DEMO_USER_PASSWORD"
 
     def handle(self, *args, **options):
+        if not settings.DEBUG:
+            raise CommandError('Demo users can only be seeded when DEBUG is enabled.')
+
         User = get_user_model()
+        demo_password = os.getenv('DEMO_USER_PASSWORD')
+        if not demo_password:
+            raise CommandError('Set DEMO_USER_PASSWORD before seeding demo accounts.')
+
         for u in DEMO_USERS:
             if User.objects.filter(username=u["username"]).exists():
                 self.stdout.write(self.style.WARNING(f"skip {u['username']} (exists)"))
@@ -44,7 +53,7 @@ class Command(BaseCommand):
                 data["last_name"] = name_parts[1]
 
             try:
-                User.objects.create_user(password="password", is_active=True, **data)
+                User.objects.create_user(password=demo_password, is_active=True, **data)
                 self.stdout.write(self.style.SUCCESS(f"created {u['username']} -> {u['role']}"))
             except Exception as e:
                 self.stdout.write(self.style.ERROR(f"Failed to create {u['username']}: {e}"))

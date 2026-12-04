@@ -2,13 +2,20 @@ from rest_framework import viewsets, status, permissions
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
-from rest_framework.exceptions import ValidationError as DRFValidationError
+from rest_framework.exceptions import (
+    PermissionDenied,
+    ValidationError as DRFValidationError,
+)
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import authenticate
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Avg, Count, Q, F
 from django.utils import timezone
 from django.core.mail import send_mail
 from django.conf import settings
+from django.core.cache import cache
+from django.db import transaction
 from .models import *
 from .serializers import *
 from .permissions import *
@@ -20,6 +27,8 @@ import string
 import uuid
 import os
 import cloudinary.uploader
+import hashlib
+import secrets
 
 from django.db import transaction
 from datetime import timedelta
@@ -91,11 +100,60 @@ class UserViewSet(BaseViewSet):
     serializer_class = UserSerializer
 
     def get_permissions(self):
-        if self.action == 'create':
+        if self.action in ('request_password_reset', 'confirm_password_reset'):
             return [permissions.AllowAny()]
         return super().get_permissions()
 
+    def get_queryset(self):
+        user = self.request.user
+        queryset = User.objects.all().order_by('id')
+        if not user.is_authenticated:
+            return queryset.none()
+        if user.role == 'INSTRUCTOR':
+            return queryset.filter(
+                Q(pk=user.pk)
+                | Q(grades__course__instructor=user, role='STUDENT')
+                | Q(submissions__course__instructor=user, role='STUDENT')
+                | Q(exam_attempts__exam__course__instructor=user, role='STUDENT')
+                | Q(attendance__course__instructor=user, role='STUDENT')
+            ).distinct()
+        if user.role == 'STUDENT':
+            if self.action == 'list':
+                return queryset.filter(
+                    Q(pk=user.pk)
+                    | Q(role__in=('INSTRUCTOR', 'DEPARTMENT_HEAD', 'DEAN'))
+                )
+            return queryset.filter(pk=user.pk)
+        if user.role == 'DEPARTMENT_HEAD':
+            department = (user.department or '').strip()
+            return queryset.filter(department__iexact=department) if department else queryset.none()
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN'):
+            return queryset
+        return queryset.filter(pk=user.pk)
+
+    def get_serializer_class(self):
+        if self.request.user.is_authenticated:
+            if self.action in ('list', 'retrieve') and self.request.user.role == 'STUDENT':
+                if self.action == 'retrieve':
+                    return UserSerializer
+                return StudentDirectorySerializer
+            if self.action in ('list', 'retrieve') and self.request.user.role == 'INSTRUCTOR':
+                return InstructorStudentSerializer
+        return super().get_serializer_class()
+
+    def create(self, request, *args, **kwargs):
+        if request.user.role not in ('ADMIN', 'REGISTRAR'):
+            raise PermissionDenied('Only authorized account administrators may provision users.')
+        return super().create(request, *args, **kwargs)
+
+    def _reject_password_update(self, request):
+        if 'password' in request.data:
+            raise DRFValidationError({
+                'password': 'Use the authenticated change_password endpoint.'
+            })
+
     def update(self, request, *args, **kwargs):
+        self._reject_password_update(request)
         target = self.get_object()
         user = request.user
         if user.role not in ('ADMIN', 'REGISTRAR') and target.id != user.id:
@@ -106,6 +164,7 @@ class UserViewSet(BaseViewSet):
         return super().update(request, *args, **kwargs)
 
     def partial_update(self, request, *args, **kwargs):
+        self._reject_password_update(request)
         target = self.get_object()
         user = request.user
         if user.role not in ('ADMIN', 'REGISTRAR') and target.id != user.id:
@@ -115,8 +174,28 @@ class UserViewSet(BaseViewSet):
             )
         return super().partial_update(request, *args, **kwargs)
 
+    def destroy(self, request, *args, **kwargs):
+        if request.user.role not in ('ADMIN', 'REGISTRAR'):
+            raise PermissionDenied('Only authorized account administrators may delete users.')
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=False, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    def change_password(self, request):
+        serializer = PasswordChangeSerializer(
+            data=request.data,
+            context={'request': request},
+        )
+        serializer.is_valid(raise_exception=True)
+        if not request.user.check_password(serializer.validated_data['current_password']):
+            raise DRFValidationError({'current_password': 'Current password is incorrect.'})
+
+        request.user.set_password(serializer.validated_data['new_password'])
+        request.user.save(update_fields=['password'])
+        return Response({'message': 'Password changed successfully.'})
+
     @action(detail=True, methods=['put'], permission_classes=[permissions.IsAuthenticated])
     def update_user(self, request, pk=None):
+        self._reject_password_update(request)
         target_user = self.get_object()
         current_user = request.user
 
@@ -169,17 +248,48 @@ class UserViewSet(BaseViewSet):
         if not email:
             return Response({"error": "Please provide an email address."}, status=status.HTTP_400_BAD_REQUEST)
 
+        normalized = email.casefold()
+        remote_addr = (request.META.get('REMOTE_ADDR') or '').strip()
+        trusted_proxy_ips = {
+            value.strip()
+            for value in getattr(settings, 'TRUSTED_PROXY_IPS', '')
+            .split(',')
+            if value.strip()
+        }
+        forwarded = ''
+        if remote_addr in trusted_proxy_ips:
+            forwarded = (
+                request.META.get('HTTP_X_FORWARDED_FOR', '')
+                .split(',')[0]
+                .strip()
+            )
+        ip = forwarded or remote_addr or 'unknown'
+        request_key = f'password-reset-request:{normalized}:{ip}'
+        request_count = cache.get(request_key, 0)
+        if request_count >= 5:
+            return Response(
+                {"message": "If an eligible account exists, a reset code will be sent."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+        cache.set(request_key, request_count + 1, timeout=3600)
+
         user = User.objects.filter(email__iexact=email).first()
         if not user:
             user = User.objects.filter(student_id__iexact=email).first()
 
         if not user:
-            return Response({"error": "User with this email or Student ID not found."},
-                            status=status.HTTP_404_NOT_FOUND)
+            return Response({"message": "If an eligible account exists, a reset code will be sent."})
 
         PasswordResetOTP.objects.filter(email=user.email).delete()
-        otp = str(random.randint(100000, 999999))
-        PasswordResetOTP.objects.create(email=user.email, otp_code=otp)
+        otp = f"{secrets.randbelow(1_000_000):06d}"
+        otp_hash = hashlib.sha256(
+            f"{settings.SECRET_KEY}:{otp}".encode('utf-8')
+        ).hexdigest()
+        PasswordResetOTP.objects.create(
+            email=user.email,
+            otp_hash=otp_hash,
+            failed_attempts=0,
+        )
 
         try:
             send_mail(
@@ -189,12 +299,13 @@ class UserViewSet(BaseViewSet):
                 [user.email],
                 fail_silently=False,
             )
-        except Exception as e:
-            print(f"Email failed to send: {e}")
-            return Response({"error": "Failed to send email. Please contact ICT."},
-                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except Exception:
+            PasswordResetOTP.objects.filter(email=user.email).delete()
+            return Response(
+                {"message": "If an eligible account exists, a reset code will be sent."}
+            )
 
-        return Response({"message": "OTP sent successfully", "email": user.email})
+        return Response({"message": "If an eligible account exists, a reset code will be sent."})
 
     @action(detail=False, methods=['post'], permission_classes=[permissions.AllowAny])
     def confirm_password_reset(self, request):
@@ -210,23 +321,61 @@ class UserViewSet(BaseViewSet):
             user = User.objects.filter(student_id__iexact=email).first()
 
         if not user:
-            return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+            return Response(
+                {"error": "Invalid reset code or account."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        reset_record = PasswordResetOTP.objects.filter(email=user.email).last()
+        with transaction.atomic():
+            reset_record = (
+                PasswordResetOTP.objects.select_for_update()
+                .filter(email=user.email)
+                .order_by('-created_at')
+                .first()
+            )
 
-        if not reset_record:
-            return Response({"error": "No OTP requested for this account."}, status=status.HTTP_400_BAD_REQUEST)
+            if not reset_record:
+                return Response(
+                    {"error": "Invalid reset code or account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        if reset_record.is_expired():
+            if reset_record.is_expired():
+                reset_record.delete()
+                return Response(
+                    {"error": "Invalid reset code or account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if reset_record.failed_attempts >= 5:
+                reset_record.delete()
+                return Response(
+                    {"error": "Too many invalid attempts. Request a new reset code."},
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+
+            otp_hash = hashlib.sha256(
+                f"{settings.SECRET_KEY}:{otp}".encode('utf-8')
+            ).hexdigest()
+            if not reset_record.otp_hash or not secrets.compare_digest(reset_record.otp_hash, otp_hash):
+                reset_record.failed_attempts += 1
+                reset_record.save(update_fields=['failed_attempts'])
+                return Response(
+                    {"error": "Invalid reset code or account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            try:
+                validate_password(new_password, user=user)
+            except DjangoValidationError as exc:
+                return Response(
+                    {'new_password': exc.messages},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            user.set_password(new_password)
+            user.save(update_fields=['password'])
             reset_record.delete()
-            return Response({"error": "OTP has expired. Please request a new one."}, status=status.HTTP_400_BAD_REQUEST)
-
-        if reset_record.otp_code != otp:
-            return Response({"error": "Invalid OTP code."}, status=status.HTTP_400_BAD_REQUEST)
-
-        user.set_password(new_password)
-        user.save()
-        reset_record.delete()
 
         return Response({"message": "Password reset successful."})
 
@@ -382,13 +531,81 @@ class SubmissionViewSet(BaseViewSet):
             return qs.filter(student=user)
         if user.role == 'INSTRUCTOR':
             return qs.filter(course__instructor=user)
-        return qs
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN', 'DEPARTMENT_HEAD'):
+            if user.role == 'DEPARTMENT_HEAD':
+                department = (user.department or '').strip()
+                return qs.filter(
+                    course__department__iexact=department
+                ) if department else qs.none()
+            return qs
+        return qs.none()
 
     def perform_create(self, serializer):
+        user = self.request.user
+        assignment = serializer.validated_data.get('assignment')
+        if user.role == 'STUDENT':
+            if not assignment or not Grade.objects.filter(
+                student=user,
+                course=assignment.course,
+            ).exists():
+                raise PermissionDenied('You may only submit work for an enrolled course.')
+            if timezone.now() > assignment.due_date:
+                raise DRFValidationError({
+                    'assignment': 'The assignment deadline has passed.',
+                })
+            serializer.save(
+                student=user,
+                student_name=user.full_name,
+                course=assignment.course,
+                assignment_title=assignment.title,
+                status='PENDING',
+                score=None,
+                feedback='',
+            )
+        elif user.role == 'INSTRUCTOR':
+            raise PermissionDenied('Instructors cannot submit student work.')
+        elif user.role in ('ADMIN', 'REGISTRAR'):
+            serializer.save()
+        else:
+            raise PermissionDenied('You are not authorized to create submissions.')
+
+        file = self.request.FILES.get('file')
+        if file and not serializer.instance.file_name:
+            serializer.instance.file_name = file.name
+            serializer.instance.save(update_fields=['file_name'])
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        submission = serializer.instance
+        if user.role == 'STUDENT':
+            if submission.student_id != user.id:
+                raise PermissionDenied('You may only update your own submission.')
+            if submission.status == 'GRADED':
+                raise PermissionDenied('A graded submission cannot be changed.')
+            if timezone.now() > submission.assignment.due_date:
+                raise DRFValidationError({
+                    'assignment': 'The assignment deadline has passed.',
+                })
+        elif user.role == 'INSTRUCTOR':
+            if submission.course.instructor_id != user.id:
+                raise PermissionDenied('You may only grade submissions for your courses.')
+        elif user.role not in ('ADMIN', 'REGISTRAR'):
+            raise PermissionDenied('You are not authorized to update submissions.')
+
         file = self.request.FILES.get('file')
         if file and not serializer.validated_data.get('file_name'):
             serializer.validated_data['file_name'] = file.name
         serializer.save()
+
+    def perform_destroy(self, instance):
+        user = self.request.user
+        if user.role == 'STUDENT' or (
+            user.role == 'INSTRUCTOR' and instance.course.instructor_id != user.id
+        ):
+            raise PermissionDenied('You are not authorized to delete this submission.')
+        if user.role not in ('INSTRUCTOR', 'ADMIN', 'REGISTRAR'):
+            raise PermissionDenied('You are not authorized to delete submissions.')
+        instance.delete()
 
 
 # ---------- QUESTION ----------
@@ -396,17 +613,123 @@ class QuestionViewSet(BaseViewSet):
     queryset = Question.objects.all()
     serializer_class = QuestionSerializer
 
-    def create(self, request, *args, **kwargs):
-        import sys
-        print("=" * 60, file=sys.stderr)
-        print("[ExamViewSet.create] PAYLOAD:", dict(request.data), file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        return super().create(request, *args, **kwargs)
+    def get_queryset(self):
+        user = self.request.user
+        if user.role in ('ADMIN', 'REGISTRAR'):
+            return Question.objects.all()
+        if user.role == 'INSTRUCTOR':
+            return Question.objects.filter(
+                Q(created_by=user) | Q(exams__course__instructor=user)
+            ).distinct()
+        return Question.objects.none()
+
+    def perform_create(self, serializer):
+        if self.request.user.role not in ('INSTRUCTOR', 'ADMIN', 'REGISTRAR'):
+            raise PermissionDenied('Only authorized academic staff may create exam questions.')
+        serializer.save(created_by=self.request.user)
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        question = serializer.instance
+        if user.role == 'INSTRUCTOR':
+            if not _instructor_owns_question(question, user):
+                raise PermissionDenied('You may only edit questions you own or that belong to your courses.')
+        elif user.role not in ('ADMIN', 'REGISTRAR'):
+            raise PermissionDenied('You are not authorized to edit exam questions.')
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        user = self.request.user
+        if user.role == 'INSTRUCTOR':
+            if not _instructor_owns_question(instance, user):
+                raise PermissionDenied('You may only delete questions you own or that belong to your courses.')
+        elif user.role not in ('ADMIN', 'REGISTRAR'):
+            raise PermissionDenied('You are not authorized to delete exam questions.')
+        instance.delete()
+
+
+def _instructor_owns_question(question, user):
+    if question.created_by_id == user.id:
+        return not question.exams.exclude(course__instructor=user).exists()
+    return (
+        question.created_by_id is None
+        and question.exams.exists()
+        and not question.exams.exclude(course__instructor=user).exists()
+    )
+
+
+def _can_manage_exam_course(user, course):
+    if user.role in ('ADMIN', 'REGISTRAR', 'DEAN'):
+        return True
+    if user.role == 'INSTRUCTOR':
+        return course.instructor_id == user.id
+    if user.role == 'DEPARTMENT_HEAD':
+        return (
+            (user.department or '').strip().casefold()
+            == (course.department or '').strip().casefold()
+        )
+    return False
+
+
+def _student_can_take_exam(student, exam):
+    if student.role != 'STUDENT' or not exam.is_pushed:
+        return False
+    return Grade.objects.filter(student=student, course=exam.course).exists()
+
+
+def _exam_is_open(exam, now=None):
+    now = now or timezone.now()
+    if exam.status in ('CLOSED', 'GRADED', 'ARCHIVED') or not exam.is_pushed:
+        return False
+    if now < exam.exam_date:
+        return False
+    return now <= exam.exam_date + timedelta(minutes=exam.duration_minutes)
+
+
+def _calculate_exam_score(exam, answers):
+    if not isinstance(answers, dict):
+        raise DRFValidationError({'answers': 'Answers must be an object.'})
+
+    score = 0
+    for index, question in enumerate(exam.questions.all()):
+        submitted = answers.get(str(index), answers.get(index))
+        if submitted is not None and str(submitted).strip().casefold() == question.correct_answer.strip().casefold():
+            score += question.marks
+    return score
+
+
+def _sync_exam_grade(student, exam, score):
+    grade_field = None
+    if exam.category == 'MID_EXAM':
+        grade_field = 'mid_exam_score'
+    elif exam.category == 'FINAL_EXAM':
+        grade_field = 'final_exam_score'
+
+    if grade_field is None:
+        return
+
+    grade = Grade.objects.select_for_update().filter(
+        student=student,
+        course=exam.course,
+    ).first()
+    if grade and grade.status != 'APPROVED':
+        setattr(grade, grade_field, score)
+        grade.total_grade = (
+            grade.continuous_assessment_score
+            + grade.mid_exam_score
+            + grade.final_exam_score
+        )
+        grade.save(update_fields=[grade_field, 'total_grade'])
 
 
 # ---------- EXAM ----------
 class ExamViewSet(BaseViewSet):
     serializer_class = ExamSerializer
+
+    def get_serializer_class(self):
+        if self.request.user.role == 'STUDENT':
+            return StudentExamSerializer
+        return super().get_serializer_class()
 
     def get_queryset(self):
         user = self.request.user
@@ -417,94 +740,140 @@ class ExamViewSet(BaseViewSet):
         if user.role == 'INSTRUCTOR':
             return qs.filter(course__instructor=user)
 
+        if user.role == 'DEPARTMENT_HEAD':
+            department = (user.department or '').strip()
+            return qs.filter(course__department__iexact=department) if department else qs.none()
+
         if user.role == 'STUDENT':
-            dept = (getattr(user, 'department', None) or '').strip()
-            enrolled = _student_course_ids(user)
-
-            if dept:
-                return qs.filter(
-                    Q(course_id__in=enrolled) | Q(course__department__iexact=dept),
-                    is_pushed=True,
-                ).distinct()
-
+            enrolled = Grade.objects.filter(student=user).values_list(
+                'course_id',
+                flat=True,
+            )
             return qs.filter(course_id__in=enrolled, is_pushed=True)
 
-        return qs
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN'):
+            return qs
+        return qs.none()
+
+    def _require_exam_manager(self, user, exam):
+        if not _can_manage_exam_course(user, exam.course):
+            raise PermissionDenied('You may only manage exams for courses you are authorized to manage.')
+
+    def _validate_question_ownership(self, user, questions):
+        if user.role != 'INSTRUCTOR':
+            return
+        for question in questions:
+            if not _instructor_owns_question(question, user):
+                raise PermissionDenied('You may only attach questions you own or that belong to your courses.')
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        course = serializer.validated_data.get('course')
+        if not course or not _can_manage_exam_course(user, course):
+            raise PermissionDenied(
+                'You may only create exams for courses you are authorized to manage.'
+            )
+        self._validate_question_ownership(user, serializer.validated_data.get('questions', []))
+        serializer.save(created_by=user.full_name)
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        exam = serializer.instance
+        course = serializer.validated_data.get('course', exam.course)
+        if not _can_manage_exam_course(user, course):
+            raise PermissionDenied('You may only update exams for courses you are authorized to manage.')
+        self._validate_question_ownership(
+            user,
+            serializer.validated_data.get('questions', []),
+        )
+        serializer.save()
+
+    def update(self, request, *args, **kwargs):
+        if request.user.role == 'STUDENT':
+            raise PermissionDenied('Students cannot modify exams.')
+        return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        if request.user.role == 'STUDENT':
+            raise PermissionDenied('Students cannot modify exams.')
+        return super().partial_update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        if request.user.role == 'STUDENT':
+            raise PermissionDenied('Students cannot delete exams.')
+        return super().destroy(request, *args, **kwargs)
 
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def submit_attempt(self, request, pk=None):
         exam = self.get_object()
         student = request.user
-
         if student.role != 'STUDENT':
-            return Response({'error': 'Only students can submit exam attempts'}, status=status.HTTP_403_FORBIDDEN)
+            raise PermissionDenied('Only students can submit exam attempts.')
+        if not _student_can_take_exam(student, exam):
+            raise PermissionDenied('You are not enrolled or authorized to take this exam.')
+        if not _exam_is_open(exam):
+            raise DRFValidationError({
+                'exam': 'The exam is not currently open for submission.',
+            })
 
-        serializer = ExamAttemptSerializer(data={
-            'exam': exam.id,
-            'exam_title': exam.exam_title,
-            'student': student.id,
-            'student_name': student.full_name,
-            'answers': request.data.get('answers', {}),
-            'status': 'SUBMITTED',
-            'submitted_at': timezone.now()
-        })
+        answers = request.data.get('answers', {})
+        if not isinstance(answers, dict):
+            raise DRFValidationError({'answers': 'Answers must be an object.'})
 
-        if serializer.is_valid():
-            attempt = serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        with transaction.atomic():
+            exam = Exam.objects.select_for_update().get(pk=exam.pk)
+            in_progress = ExamAttempt.objects.select_for_update().filter(
+                exam=exam,
+                student=student,
+                status='IN_PROGRESS',
+            ).order_by('started_at').first()
+
+            if in_progress is not None:
+                attempt = in_progress
+                attempt.answers = answers
+            else:
+                recent = ExamAttempt.objects.select_for_update().filter(
+                    exam=exam,
+                    student=student,
+                    status='SUBMITTED',
+                    answers=answers,
+                    submitted_at__gte=timezone.now() - timedelta(seconds=30),
+                ).order_by('-submitted_at').first()
+                if recent is not None:
+                    return Response(
+                        ExamAttemptSerializer(recent, context={'request': request}).data
+                    )
+                attempt = ExamAttempt(
+                    exam=exam,
+                    exam_title=exam.exam_title,
+                    student=student,
+                    student_name=student.full_name,
+                    answers=answers,
+                )
+
+            score = _calculate_exam_score(exam, answers)
+            attempt.score = score
+            attempt.status = 'SUBMITTED'
+            attempt.submitted_at = timezone.now()
+            attempt.save()
+            _sync_exam_grade(student, exam, score)
+        return Response(ExamAttemptSerializer(attempt, context={'request': request}).data)
 
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def push(self, request, pk=None):
         exam = self.get_object()
         user = request.user
-
-        if user.role == 'INSTRUCTOR':
-            if exam.course.instructor_id != user.id:
-                return Response(
-                    {'error': 'You can only manage exams for your own courses.'},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-
-        elif user.role == 'DEPARTMENT_HEAD':
-            user_department = (user.department or '').strip()
-            course_department = (exam.course.department or '').strip()
-
-            if (
-                not user_department
-                or not course_department
-                or user_department.casefold() != course_department.casefold()
-            ):
-                return Response(
-                    {'error': 'You can only manage exams in your department.'},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-
-        elif user.role not in ('ADMIN', 'REGISTRAR', 'DEAN'):
-            return Response(
-                {'error': 'You are not authorized to publish or unpublish exams.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        self._require_exam_manager(user, exam)
 
         is_pushed = request.data.get('is_pushed', True)
-
         if not isinstance(is_pushed, bool):
-            return Response(
-                {'error': 'is_pushed must be true or false.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
+            return Response({'error': 'is_pushed must be true or false.'}, status=status.HTTP_400_BAD_REQUEST)
         exam.is_pushed = is_pushed
         exam.status = 'ACTIVE' if is_pushed else 'DRAFT'
-
-        if is_pushed:
-            exam.pushed_at = timezone.now()
-            if not exam.created_by:
-                exam.created_by = user.full_name
-        else:
-            exam.pushed_at = None
+        exam.pushed_at = timezone.now() if is_pushed else None
+        if is_pushed and not exam.created_by:
+            exam.created_by = user.full_name
         exam.save()
-
         return Response(self.get_serializer(exam).data)
 # ---------- EXAM ATTEMPT ----------
 class ExamAttemptViewSet(BaseViewSet):
@@ -515,10 +884,93 @@ class ExamAttemptViewSet(BaseViewSet):
         qs = ExamAttempt.objects.all().order_by('-submitted_at')
         user = self.request.user
         if user.role == 'STUDENT':
-            return qs.filter(student=user, status='SUBMITTED')
+            return qs.filter(student=user)
         if user.role == 'INSTRUCTOR':
             return qs.filter(exam__course__instructor=user)
-        return qs
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN', 'DEPARTMENT_HEAD'):
+            if user.role == 'DEPARTMENT_HEAD':
+                department = (user.department or '').strip()
+                return qs.filter(
+                    exam__course__department__iexact=department
+                ) if department else qs.none()
+            return qs
+        return qs.none()
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        if user.role != 'STUDENT':
+            raise PermissionDenied('Only students may start an exam attempt.')
+        exam = serializer.validated_data.get('exam')
+        if not exam or not _student_can_take_exam(user, exam):
+            raise PermissionDenied('You are not enrolled or authorized to take this exam.')
+        if not _exam_is_open(exam):
+            raise DRFValidationError({
+                'exam': 'The exam is not currently open.',
+            })
+        serializer.save(
+            student=user,
+            student_name=user.full_name,
+            exam_title=exam.exam_title,
+            score=None,
+            status='IN_PROGRESS',
+            submitted_at=None,
+        )
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        with transaction.atomic():
+            attempt = ExamAttempt.objects.select_for_update().select_related('exam').get(
+                pk=serializer.instance.pk
+            )
+            if user.role == 'STUDENT':
+                if attempt.student_id != user.id:
+                    raise PermissionDenied('You may only update your own attempt.')
+                if attempt.status != 'IN_PROGRESS':
+                    raise PermissionDenied('A submitted attempt cannot be changed.')
+                if not _exam_is_open(attempt.exam):
+                    raise DRFValidationError({
+                        'exam': 'The exam is closed or outside its scheduled time.',
+                    })
+            elif user.role == 'INSTRUCTOR':
+                if attempt.exam.course.instructor_id != user.id:
+                    raise PermissionDenied('You may only grade attempts for your courses.')
+            elif user.role not in ('ADMIN', 'REGISTRAR'):
+                raise PermissionDenied('You are not authorized to update exam attempts.')
+
+            serializer.instance = attempt
+            serializer.save()
+
+    def perform_destroy(self, instance):
+        if self.request.user.role not in ('ADMIN', 'REGISTRAR'):
+            raise PermissionDenied('Only authorized academic administrators may delete exam attempts.')
+        instance.delete()
+
+    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    def submit(self, request, pk=None):
+        with transaction.atomic():
+            attempt = ExamAttempt.objects.select_for_update().select_related('exam').get(
+                pk=self.get_object().pk
+            )
+            if request.user.role != 'STUDENT' or attempt.student_id != request.user.id:
+                raise PermissionDenied('Only the student who started this attempt may submit it.')
+            if attempt.status != 'IN_PROGRESS':
+                raise DRFValidationError({'status': 'This attempt has already been submitted.'})
+            if not _exam_is_open(attempt.exam):
+                raise DRFValidationError({
+                    'exam': 'The exam is closed or outside its scheduled time.',
+                })
+
+            answers = request.data.get('answers', attempt.answers)
+            if not isinstance(answers, dict):
+                raise DRFValidationError({'answers': 'Answers must be an object.'})
+            score = _calculate_exam_score(attempt.exam, answers)
+            attempt.answers = answers
+            attempt.score = score
+            attempt.status = 'SUBMITTED'
+            attempt.submitted_at = timezone.now()
+            attempt.save(update_fields=['answers', 'score', 'status', 'submitted_at'])
+            _sync_exam_grade(request.user, attempt.exam, score)
+        return Response(self.get_serializer(attempt).data)
 
 
 # ---------- GRADE ----------
@@ -534,7 +986,39 @@ class GradeViewSet(BaseViewSet):
             return qs.filter(student=user)
         if user.role == 'INSTRUCTOR':
             return qs.filter(course__instructor=user)
-        return qs
+        if user.role == 'DEPARTMENT_HEAD':
+            department = (user.department or '').strip()
+            return qs.filter(course__department__iexact=department) if department else qs.none()
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN'):
+            return qs
+        return qs.none()
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        course = serializer.validated_data.get('course')
+        student = serializer.validated_data.get('student')
+        if user.role == 'INSTRUCTOR':
+            if not course or course.instructor_id != user.id:
+                raise PermissionDenied('You may only create grades for your courses.')
+            if not student or student.role != 'STUDENT':
+                raise DRFValidationError({'student': 'A student account is required.'})
+            serializer.save(
+                student_name=student.full_name,
+                course_title=course.course_title,
+                course_code=course.course_code,
+                credit_hours=course.credit_hours,
+                semester=course.semester,
+            )
+        elif user.role in ('ADMIN', 'REGISTRAR'):
+            serializer.save()
+        else:
+            raise PermissionDenied('You are not authorized to create grade records.')
+
+    def _require_update_permission(self, request):
+        if request.user.role not in (
+            'INSTRUCTOR', 'ADMIN', 'REGISTRAR', 'DEAN', 'DEPARTMENT_HEAD',
+        ):
+            raise PermissionDenied('Students cannot modify grade records.')
 
     def _lock_if_approved(self):
         grade = self.get_object()
@@ -546,16 +1030,27 @@ class GradeViewSet(BaseViewSet):
         return None
 
     def update(self, request, *args, **kwargs):
+        self._require_update_permission(request)
         denied = self._lock_if_approved()
         if denied:
             return denied
         return super().update(request, *args, **kwargs)
 
     def partial_update(self, request, *args, **kwargs):
+        self._require_update_permission(request)
         denied = self._lock_if_approved()
         if denied:
             return denied
         return super().partial_update(request, *args, **kwargs)
+
+    def perform_destroy(self, instance):
+        user = self.request.user
+        if user.role == 'INSTRUCTOR':
+            if instance.course.instructor_id != user.id or instance.status == 'APPROVED':
+                raise PermissionDenied('You may only delete unapproved grades for your courses.')
+        elif user.role not in ('ADMIN', 'REGISTRAR'):
+            raise PermissionDenied('You are not authorized to delete grade records.')
+        instance.delete()
 
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def approve(self, request, pk=None):

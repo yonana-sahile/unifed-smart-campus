@@ -136,6 +136,12 @@ const DEMO_USERS: User[] = [
   }
 ];
 
+const sanitizeUser = (value: User): User => {
+  const safeUser = { ...value } as User & { password?: unknown };
+  delete safeUser.password;
+  return safeUser;
+};
+
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [emailInput, setEmailInput] = useState("");
@@ -148,13 +154,44 @@ export default function App() {
 
   useEffect(() => {
     const savedUser = localStorage.getItem("uscms_current_user");
-    if (savedUser) {
+    if (!savedUser) return;
+
+    let cancelled = false;
+    const restoreSession = async () => {
       try {
-        setCurrentUser(JSON.parse(savedUser));
+        const cachedUser = JSON.parse(savedUser) as User;
+        if (
+          !localStorage.getItem("access_token") &&
+          !localStorage.getItem("refresh_token")
+        ) {
+          throw new Error("No authenticated session.");
+        }
+        const users = await CampusDatabase.getUsers();
+        const user = users.find(
+          (entry) =>
+            entry.id === cachedUser.id ||
+            entry.username?.toLowerCase() === cachedUser.username?.toLowerCase()
+        );
+        if (!user || !user.isActive) {
+          throw new Error("The saved account is unavailable.");
+        }
+        const safeUser = sanitizeUser(user);
+        localStorage.setItem("uscms_current_user", JSON.stringify(safeUser));
+        if (!cancelled) setCurrentUser(safeUser);
       } catch {
         localStorage.removeItem("uscms_current_user");
+        CampusDatabase.logout();
+        if (!cancelled) {
+          setCurrentUser(null);
+          setErrorMessage("Your saved session could not be verified. Please sign in again.");
+        }
       }
-    }
+    };
+
+    void restoreSession();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // ✅ NEW: react to token expiry coming from api.ts interceptor
@@ -177,7 +214,7 @@ export default function App() {
     setErrorMessage("");
 
     const usernameOrEmail = emailInput.trim().replace(/\s+/g, "");
-    const cleanPassword = passwordInput.trim();
+    const cleanPassword = passwordInput;
 
     if (!usernameOrEmail || !cleanPassword) {
       setErrorMessage("Please enter both username/email and password.");
@@ -197,20 +234,23 @@ export default function App() {
       );
 
       if (!me) {
+        CampusDatabase.logout();
         setErrorMessage("Login succeeded but user profile not found.");
         return;
       }
 
       if (!me.isActive) {
+        CampusDatabase.logout();
         setErrorMessage("This institutional account is currently deactivated by the University Registrar.");
         return;
       }
 
       // Save user + ensure tokens are settled before render
-      localStorage.setItem("uscms_current_user", JSON.stringify(me));
+      const safeUser = sanitizeUser(me);
+      localStorage.setItem("uscms_current_user", JSON.stringify(safeUser));
 
       // Small delay so token is fully in localStorage before dashboard fires background calls
-      setTimeout(() => setCurrentUser(me), 100);
+      setTimeout(() => setCurrentUser(safeUser), 100);
       return;
     } catch (err: any) {
       const status = err?.response?.status;
@@ -229,29 +269,13 @@ export default function App() {
             ? "Invalid username/email or password."
             : `Login failed (${status}): ${detail || "Unknown error"}`
         );
-        return;
+      } else {
+        setErrorMessage("Unable to reach the sign-in service. Please try again.");
       }
-      console.warn("[login] network error — trying demo fallback");
-    }
-
-    // ── 2️⃣ Fallback to DEMO_USERS (offline / demo mode) ──
-    const demo = DEMO_USERS.find(
-      (u) =>
-        (u.username.toLowerCase() === usernameOrEmail ||
-          u.email.toLowerCase() === usernameOrEmail) &&
-        cleanPassword === "password"
-    );
-
-    if (demo) {
-      // ⚠️ Demo mode: no tokens. Backend writes will 401. Read-only UI still works.
-      localStorage.setItem("uscms_current_user", JSON.stringify(demo));
-      setTimeout(() => setCurrentUser(demo), 100);
+      CampusDatabase.logout();
+      localStorage.removeItem("uscms_current_user");
       return;
     }
-
-    setErrorMessage(
-      "Invalid university credentials. You can click any of the authorized demo profiles below to sign in instantly."
-    );
   };
 
   const handleLogout = () => {
@@ -274,68 +298,16 @@ export default function App() {
     setPasswordInput("");
   };
 
-  // ✅ FIXED: real authentication for quick-login, with graceful demo fallback
-  const handleQuickLogin = async (email: string) => {
-    setEmailInput(email);
-    setPasswordInput("password");
-    setErrorMessage("");
-
+  const handleQuickLogin = (email: string) => {
     const localUser = DEMO_USERS.find((u) => u.email === email);
     if (!localUser) {
-      // Should never happen — but keep a safety net
-      notify.error("Unknown demo profile", "Contact IT if this persists.");
+      notify.error("Unknown account profile", "Please enter your campus credentials.");
       return;
     }
-
-    // ── 1️⃣ Try REAL backend auth using the demo user's username + "password" ──
-    try {
-      await CampusDatabase.login(localUser.username, "password");
-
-      // Verify the token works and pull the authoritative profile from the server
-      const users = await CampusDatabase.getUsers();
-      const me =
-        users.find((u) => u.username?.toLowerCase() === localUser.username.toLowerCase()) ||
-        users.find((u) => u.email?.toLowerCase() === email.toLowerCase()) ||
-        localUser; // fall back to local shape if server lookup is odd
-
-      localStorage.setItem("uscms_current_user", JSON.stringify(me));
-      setTimeout(() => setCurrentUser(me), 100);
-
-      void CampusDatabase.addAuditLog(
-        me.id,
-        me.fullName,
-        me.role,
-        "Institutional Login",
-        "User",
-        me.id,
-        "Quick demo authorization session established (real backend token)."
-      );
-      return;
-    } catch (err: any) {
-      console.warn(
-        "[App] Quick-login backend auth failed, using local demo user (read-only):",
-        err?.response?.status,
-        err?.response?.data || err?.message
-      );
-    }
-
-    // ── 2️⃣ Demo fallback: no tokens, no backend writes ──
-    localStorage.setItem("uscms_current_user", JSON.stringify(localUser));
-    setTimeout(() => setCurrentUser(localUser), 100);
-
-    try {
-      void CampusDatabase.addAuditLog(
-        localUser.id,
-        localUser.fullName,
-        localUser.role,
-        "Institutional Login",
-        "User",
-        localUser.id,
-        "Quick demo authorization session established (local fallback)."
-      );
-    } catch {
-      // Ignore audit failure
-    }
+    setEmailInput(localUser.email);
+    setPasswordInput("");
+    setErrorMessage("");
+    setErrorMessage("Account selected. Enter your password to sign in.");
   };
 
   // Render Dashboard based on role
@@ -590,7 +562,6 @@ export default function App() {
                 <div className="space-y-1.5 text-xs">
                   <div className="flex justify-between items-center">
                     <label className="block text-slate-800 dark:text-slate-200 font-semibold">University Password</label>
-                    <span className="text-[10px] text-slate-400 font-mono">Demo: "password"</span>
                   </div>
                   <div className="relative">
                     <Lock className="absolute left-3.5 top-3 w-4 h-4 text-slate-400" />
@@ -635,14 +606,14 @@ export default function App() {
                 </button>
               </form>
 
-              {/* Quick Demo Role Selector Cards */}
+              {/* Account profile shortcuts only prefill the sign-in form. */}
               <div className="bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] uppercase font-mono tracking-wider text-slate-500 dark:text-slate-400 font-bold">
-                    Quick Access Portal Profiles
+                    Account Profiles
                   </span>
                   <span className="text-[9px] font-mono bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 px-2 py-0.5 rounded font-bold">
-                    1-Click Login
+                    Prefill Email
                   </span>
                 </div>
 

@@ -173,6 +173,13 @@ class Question(models.Model):
     options = models.JSONField(default=list)
     correct_answer = models.CharField(max_length=500)
     marks = models.IntegerField(default=5)
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        related_name='created_questions',
+        blank=True,
+        null=True,
+    )
 
     def __str__(self):
         return self.question_text[:50]
@@ -995,7 +1002,8 @@ class FaceVerificationToken(models.Model):
 # ---------- PASSWORD RESET OTP ----------
 class PasswordResetOTP(models.Model):
     email = models.EmailField()
-    otp_code = models.CharField(max_length=6)
+    otp_hash = models.CharField(max_length=64, default='', blank=True)
+    failed_attempts = models.PositiveSmallIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def is_expired(self):
@@ -1003,7 +1011,7 @@ class PasswordResetOTP(models.Model):
         return timezone.now() > self.created_at + timedelta(minutes=10)
 
     def __str__(self):
-        return f"{self.email} - {self.otp_code}"
+        return f"{self.email} - OTP record"
 
 
 # ---------- DORMITORY MANAGEMENT ----------

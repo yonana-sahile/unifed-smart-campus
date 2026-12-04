@@ -393,49 +393,13 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
     }
 
     try {
-      const updated: any = await CampusDatabase.updateCourse(course.id, {
-        enrolled_students_count: course.enrolledStudentsCount + 1,
-      });
-      const normalized: Course = {
-        ...course,
-        enrolledStudentsCount:
-          updated?.enrolled_students_count ?? updated?.enrolledStudentsCount ?? course.enrolledStudentsCount + 1,
-      };
-      setCourses((prev) => prev.map((c) => (c.id === course.id ? normalized : c)));
-
-      const createdGrade: any = await CampusDatabase.addGrade({
-        student: Number(String(user.id).replace(/^U_/, "")),
-        student_name: user.fullName,
-        course: Number(String(course.id)),
-        course_title: course.courseTitle,
-        course_code: course.courseCode,
-        credit_hours: course.creditHours,
-        continuous_assessment_score: 0,
-        mid_exam_score: 0,
-        final_exam_score: 0,
-        total_grade: 0,
-        semester: course.semester,
-        status: "CALCULATED",
-      });
-
-      const newGrade: Grade = {
-        id: String(createdGrade?.id ?? "G_" + Date.now()),
-        studentId: user.id,
-        studentName: user.fullName,
-        courseId: course.id,
-        courseTitle: course.courseTitle,
-        courseCode: course.courseCode,
-        creditHours: course.creditHours,
-        continuousAssessmentScore: 0,
-        midExamScore: 0,
-        finalExamScore: 0,
-        totalGrade: 0,
-        letterGrade: "-",
-        gradePoint: 0,
-        semester: course.semester,
-        status: "CALCULATED",
-      };
-      setGrades((prev) => [...prev, newGrade]);
+      await CampusDatabase.enrollInCourse(course.id);
+      const [updatedCourses, updatedGrades] = await Promise.all([
+        CampusDatabase.getCourses(),
+        CampusDatabase.getGrades(),
+      ]);
+      setCourses(updatedCourses);
+      setGrades(updatedGrades);
       await CampusDatabase.addAuditLog(
         user.id, user.fullName, "STUDENT", "Enroll Course", "Course", course.id,
         `Student registered for course: ${course.courseCode} - ${course.courseTitle}${force ? " (dev override)" : ""}`
@@ -518,11 +482,6 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
 
       const formData = new FormData();
       formData.append("assignment", String(parseInt(String(assignmentId).replace(/\D/g, "")) || assignmentId));
-      formData.append("assignment_title", matchedAssignment?.title || "Assignment");
-      formData.append("course", String(matchedAssignment?.courseId || 1));
-      formData.append("student", String(parseInt(String(user.id).replace(/\D/g, "")) || user.id));
-      formData.append("student_name", user.fullName);
-      formData.append("status", "PENDING");
       formData.append("file", file);
 
       const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
@@ -629,10 +588,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
       // 2. Create exam attempt
       const createdAttempt: any = await CampusDatabase.createExamAttempt({
         exam: exam.id,
-        student: user.id,
-        student_name: user.fullName,
         answers: {},
-        status: "IN_PROGRESS",
       });
 
       if (!createdAttempt || createdAttempt.id == null) {
@@ -725,62 +681,32 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
     }
     examEndAtRef.current = null;
 
-    let calculatedScore = 0;
-    currentExam.questions.forEach((q, idx) => {
-      const studentAns = examAnswers[idx];
-      if (studentAns && studentAns === q.correctAnswer) {
-        calculatedScore += q.marks;
-      }
-    });
-
     try {
-      const updated: any = await CampusDatabase.updateExamAttempt(String(currentAttemptId), {
-        answers: examAnswers,
-        score: calculatedScore,
-        status: "SUBMITTED",
-        submitted_at: new Date().toISOString(),
-        exam: currentExam.id,
-        student: user.id,
-        student_name: user.fullName,
-        exam_title: currentExam.examTitle,
-      });
+      const updated = await CampusDatabase.submitExamAttempt(
+        String(currentAttemptId),
+        examAnswers
+      );
+      const calculatedScore = updated.score ?? 0;
 
       const normalizedAttempt: ExamAttempt = {
-        id: String(updated?.id ?? currentAttemptId),
+        id: String(updated.id || currentAttemptId),
         examId: currentExam.id,
         examTitle: currentExam.examTitle,
         studentId: user.id,
         studentName: user.fullName,
         answers: examAnswers,
         score: calculatedScore,
-        status: "SUBMITTED",
-        startedAt: updated.started_at || new Date().toISOString(),
-        submittedAt: updated.submitted_at || new Date().toISOString(),
+        status: updated.status,
+        startedAt: updated.startedAt,
+        submittedAt: updated.submittedAt,
       };
 
-      setExamAttempts((prev) => [...prev, normalizedAttempt]);
+      setExamAttempts((prev) => [
+        ...prev.filter((attempt) => attempt.id !== normalizedAttempt.id),
+        normalizedAttempt,
+      ]);
 
-      const allGrades = await CampusDatabase.getGrades();
-      const gradeList = Array.isArray(allGrades) ? allGrades : [];
-      const existingGrade = gradeList.find(
-        (g) => isMe(g.studentId) && String(g.courseId) === String(currentExam.courseId)
-      );
-
-      if (existingGrade) {
-        const updatedGrade: any = await CampusDatabase.updateGrade(existingGrade.id, {
-          mid_exam_score: calculatedScore,
-        });
-        const normalizedGrade: Grade = {
-          ...existingGrade,
-          midExamScore: updatedGrade?.mid_exam_score ?? calculatedScore,
-          totalGrade:
-            updatedGrade?.total_grade ??
-            (existingGrade.continuousAssessmentScore +
-              calculatedScore +
-              existingGrade.finalExamScore),
-        };
-        setGrades((prev) => prev.map((g) => (g.id === normalizedGrade.id ? normalizedGrade : g)));
-      }
+      setGrades(await CampusDatabase.getGrades());
 
       await CampusDatabase.addAuditLog(
         user.id, user.fullName, "STUDENT", "Submit Exam", "ExamAttempt", normalizedAttempt.id,

@@ -5,6 +5,8 @@ from pathlib import Path
 from datetime import timedelta
 import dj_database_url
 from dotenv import load_dotenv
+from django.core.exceptions import ImproperlyConfigured
+from django.core.management.utils import get_random_secret_key
 from corsheaders.defaults import default_headers  # ✅ ADDED
 
 load_dotenv()
@@ -19,8 +21,12 @@ cloudinary.config(
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-change-me')
 DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'
+SECRET_KEY = os.getenv('SECRET_KEY')
+if not SECRET_KEY:
+    if not DEBUG:
+        raise ImproperlyConfigured('SECRET_KEY must be configured when DEBUG is disabled.')
+    SECRET_KEY = get_random_secret_key()
 # ==============================================================================
 # JAAS (JITSI AS A SERVICE) CONFIGURATION
 # ==============================================================================
@@ -55,6 +61,28 @@ if EXTRA_ALLOWED_HOSTS:
     ALLOWED_HOSTS.extend([host.strip() for host in EXTRA_ALLOWED_HOSTS.split(',') if host.strip()])
 
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+TRUSTED_PROXY_IPS = os.getenv('TRUSTED_PROXY_IPS', '')
+
+REDIS_URL = os.getenv('REDIS_URL', '').strip()
+if not DEBUG and not REDIS_URL:
+    raise ImproperlyConfigured(
+        'REDIS_URL must be configured for shared OTP throttling when DEBUG is disabled.'
+    )
+
+CACHES = {
+    'default': (
+        {
+            'BACKEND': 'django_redis.cache.RedisCache',
+            'LOCATION': REDIS_URL,
+            'OPTIONS': {'CLIENT_CLASS': 'django_redis.client.DefaultClient'},
+        }
+        if REDIS_URL
+        else {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'unified-smart-campus-local',
+        }
+    )
+}
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -218,22 +246,36 @@ SIMPLE_JWT = {
 
 AUTH_USER_MODEL = 'App.User'
 # ==============================================================================
-# EMAIL CONFIGURATION (Real Gmail SMTP)
+# EMAIL CONFIGURATION
 # ==============================================================================
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-EMAIL_HOST = 'smtp.gmail.com'
-EMAIL_PORT = 465               # 👈 Changed from 587 to 465
-EMAIL_USE_TLS = False          # 👈 Must be False
-EMAIL_USE_SSL = True           # 👈 Must be True for port 465
+EMAIL_HOST = os.getenv('EMAIL_HOST', 'smtp.gmail.com')
+EMAIL_PORT = int(os.getenv('EMAIL_PORT', '465'))
+EMAIL_USE_TLS = os.getenv('EMAIL_USE_TLS', 'False').lower() == 'true'
+EMAIL_USE_SSL = os.getenv('EMAIL_USE_SSL', 'True').lower() == 'true'
+EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '')
+_EMAIL_CREDENTIALS_CONFIGURED = bool(EMAIL_HOST_USER and EMAIL_HOST_PASSWORD)
 
-# 👇 CHANGE THIS to your real Gmail address
-EMAIL_HOST_USER = 'tadessemersha2025@gmail.com' 
+if not DEBUG and not _EMAIL_CREDENTIALS_CONFIGURED:
+    raise ImproperlyConfigured(
+        'EMAIL_HOST_USER and EMAIL_HOST_PASSWORD must be configured when DEBUG is disabled.'
+    )
 
-# 👇 CHANGE THIS to the 16-letter App Password (remove spaces)
-EMAIL_HOST_PASSWORD = 'ndqwmouekpymgchv' 
-
-DEFAULT_FROM_EMAIL = f'Unified Smart Campus <{EMAIL_HOST_USER}>'
-ADMINS = [('Tadesse', 'tadessemersha2025@gmail.com')]
+EMAIL_BACKEND = os.getenv(
+    'EMAIL_BACKEND',
+    'django.core.mail.backends.smtp.EmailBackend'
+    if _EMAIL_CREDENTIALS_CONFIGURED
+    else 'django.core.mail.backends.locmem.EmailBackend',
+)
+DEFAULT_FROM_EMAIL = os.getenv(
+    'DEFAULT_FROM_EMAIL',
+    f'Unified Smart Campus <{EMAIL_HOST_USER}>' if EMAIL_HOST_USER else 'noreply@localhost',
+)
+ADMINS = [
+    ('Campus Admin', email.strip())
+    for email in os.getenv('DJANGO_ADMIN_EMAILS', '').split(',')
+    if email.strip()
+]
 
 LOGGING = {
     'version': 1,

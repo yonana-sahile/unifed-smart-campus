@@ -59,6 +59,13 @@ export const clearTokens = () => {
   localStorage.removeItem('refresh_token');
 };
 
+export const generateTemporaryPassword = (): string => {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%';
+  const values = new Uint32Array(24);
+  crypto.getRandomValues(values);
+  return Array.from(values, (value) => alphabet[value % alphabet.length]).join('');
+};
+
 const forceLogout = () => {
   const hasUser = !!localStorage.getItem('uscms_current_user');
   if (!hasUser) {
@@ -255,7 +262,7 @@ const mapExam = (e: any): Exam => ({
     questionText: q.question_text ?? q.questionText ?? '',
     questionType: q.question_type ?? q.questionType ?? 'MCQ',
     options: q.options ?? [],
-    correctAnswer: q.correct_answer ?? q.correctAnswer ?? '',
+    correctAnswer: q.correct_answer ?? q.correctAnswer,
     marks: q.marks ?? 5,
   })),
   status: e.status ?? 'DRAFT',
@@ -272,7 +279,7 @@ const mapExamAttempt = (a: any): ExamAttempt => ({
   studentId: String(a.student ?? a.studentId ?? ''),
   studentName: a.student_name ?? a.studentName ?? '',
   answers: a.answers ?? {},
-  score: a.score ?? 0,
+  score: a.score != null ? Number(a.score) : undefined,
   status: a.status ?? 'IN_PROGRESS',
   startedAt: a.started_at ?? a.startedAt ?? new Date().toISOString(),
   submittedAt: a.submitted_at ?? a.submittedAt ?? undefined,
@@ -351,6 +358,11 @@ export const saveUsers = (users: User[]): Promise<User[]> => api.put('/users/', 
 export const updateUser = (user: User): Promise<User> => api.put(`/users/${numericId(user.id, 'U_')}/`, user).then(r => r.data);
 export const addUser = (payload: any): Promise<User> => api.post('/users/', payload).then(r => mapUser(r.data));
 export const patchUser = (id: string, patch: any): Promise<User> => api.patch(`/users/${numericId(id, 'U_')}/`, patch).then(r => mapUser(r.data));
+export const changePassword = (currentPassword: string, newPassword: string): Promise<void> =>
+  api.post('/users/change_password/', {
+    current_password: currentPassword,
+    new_password: newPassword,
+  }).then(() => undefined);
 export const deleteUser = (id: string): Promise<void> => api.delete(`/users/${numericId(id, 'U_')}/`).then(() => undefined);
 export const login = async (username: string, password: string) => {
   const { data } = await api.post('/token/', { username, password });
@@ -369,6 +381,8 @@ export const getCourses = (): Promise<Course[]> => api.get('/courses/').then(r =
 export const saveCourses = (courses: Course[]): Promise<Course[]> => api.put('/courses/', courses).then(r => r.data);
 export const updateCourse = (id: string, course: any): Promise<Course> => api.patch(`/courses/${numericId(id)}/`, course).then(r => r.data);
 export const addCourse = (course: any): Promise<Course> => api.post('/courses/', course).then(r => mapCourse(r.data));
+export const enrollInCourse = (id: string): Promise<any> =>
+  api.post(`/courses/${numericId(id)}/enroll/`).then(r => r.data);
 export const deleteCourse = (id: string): Promise<void> => api.delete(`/courses/${numericId(id)}/`).then(() => undefined);
 
 // ---------- MATERIALS ----------
@@ -433,37 +447,24 @@ export const getExamAttempts = (): Promise<ExamAttempt[]> => api.get('/exam-atte
 export const saveExamAttempts = (attempts: ExamAttempt[]): Promise<ExamAttempt[]> => api.put('/exam-attempts/', attempts).then(r => r.data);
 export const createExamAttempt = (attempt: any): Promise<ExamAttempt> => {
   const examPk = toPk(attempt.exam);
-  const studentPk = toPk(attempt.student);
-  if (examPk == null || studentPk == null) {
-    const msg = `createExamAttempt: invalid IDs — exam=${JSON.stringify(attempt.exam)} student=${JSON.stringify(attempt.student)}`;
+  if (examPk == null) {
+    const msg = `createExamAttempt: invalid exam ID — exam=${JSON.stringify(attempt.exam)}`;
     console.error(msg);
     return Promise.reject(new Error(msg));
   }
-  return api.post('/exam-attempts/', { ...attempt, exam: examPk, student: studentPk }).then(r => mapExamAttempt(r.data));
+  return api.post('/exam-attempts/', {
+    exam: examPk,
+    answers: attempt.answers ?? {},
+  }).then(r => mapExamAttempt(r.data));
 };
 export const updateExamAttempt = async (id: string, patch: any): Promise<ExamAttempt> => {
   const attemptPk = numericId(id);
-  try {
-    const res = await api.patch(`/exam-attempts/${attemptPk}/`, patch);
-    return mapExamAttempt(res.data);
-  } catch (patchErr: any) {
-    if (patchErr?.response?.status !== 404) throw patchErr;
-    const fallbackPayload: any = {
-      exam: toPk(patch.exam),
-      student: toPk(patch.student),
-      student_name: patch.student_name || patch.studentName || '',
-      exam_title: patch.exam_title || patch.examTitle || '',
-      answers: patch.answers ?? {},
-      score: patch.score ?? 0,
-      status: patch.status ?? 'SUBMITTED',
-      submitted_at: patch.submitted_at ?? new Date().toISOString(),
-    };
-    if (fallbackPayload.exam == null || fallbackPayload.student == null) {
-      throw new Error(`Cannot recreate attempt — exam/student IDs missing. exam=${patch.exam}, student=${patch.student}`);
-    }
-    const created = await api.post('/exam-attempts/', fallbackPayload);
-    return mapExamAttempt(created.data);
-  }
+  const res = await api.patch(`/exam-attempts/${attemptPk}/`, patch);
+  return mapExamAttempt(res.data);
+};
+export const submitExamAttempt = async (id: string, answers: Record<string, string>): Promise<ExamAttempt> => {
+  const res = await api.post(`/exam-attempts/${numericId(id)}/submit/`, { answers });
+  return mapExamAttempt(res.data);
 };
 export const deleteExamAttempt = (id: string): Promise<void> => api.delete(`/exam-attempts/${numericId(id)}/`).then(() => undefined);
 
@@ -1236,10 +1237,10 @@ export const dispatchEmergencyAmbulance = (
 // ---------- EXPORT ----------
 export const CampusDatabase = {
   // Users
-  getUsers, saveUsers, updateUser, addUser, patchUser, deleteUser, login, logout, uploadAvatar, requestPasswordReset, confirmPasswordReset,
+  getUsers, saveUsers, updateUser, addUser, patchUser, deleteUser, login, logout, uploadAvatar, requestPasswordReset, confirmPasswordReset, changePassword, generateTemporaryPassword,
 
   // Courses
-  getCourses, saveCourses, updateCourse, addCourse, deleteCourse,
+  getCourses, saveCourses, updateCourse, addCourse, enrollInCourse, deleteCourse,
 
   // Materials
   getMaterials, saveMaterials, addMaterial, updateMaterial, deleteMaterial,
@@ -1257,7 +1258,7 @@ export const CampusDatabase = {
   getExams, addQuestion, createExam, updateExam, pushExam, deleteExam, saveExams,
 
   // Exam Attempts
-  getExamAttempts, saveExamAttempts, createExamAttempt, updateExamAttempt, deleteExamAttempt,
+  getExamAttempts, saveExamAttempts, createExamAttempt, updateExamAttempt, submitExamAttempt, deleteExamAttempt,
 
   // Monitoring
   logMonitoringEvent, getMonitoringEvents,

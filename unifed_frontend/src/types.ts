@@ -35,6 +35,7 @@ export interface User {
   staffId?: string;
   librarySection?: string;
   officerId?: string;
+  bio?: string;
 }
 
 export interface Course {
@@ -106,7 +107,7 @@ export interface Question {
   questionText: string;
   questionType: "MCQ" | "TF" | "short_answer";
   options: string[];
-  correctAnswer: string;
+  correctAnswer?: string;
   marks: number;
 }
 

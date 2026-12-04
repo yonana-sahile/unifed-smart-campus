@@ -92,13 +92,14 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
 
     setCreatingUser(true);
 
+    const temporaryPassword = CampusDatabase.generateTemporaryPassword();
     const payload: any = {
       username: newUserEmail.split("@")[0],
       email: newUserEmail,
       full_name: newUserFullName,
       role: newUserRole,
       is_active: true,
-      password: "password",
+      password: temporaryPassword,
     };
 
     if (newUserRole === "STUDENT") {
@@ -137,7 +138,9 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
         `Provisioned new user account: ${newUserFullName} with role ${newUserRole}`
       );
 
-      alert(`Successfully created user: ${newUserFullName}`);
+      alert(
+        `Successfully created user: ${newUserFullName}\n\nTemporary password (share through an approved secure channel): ${temporaryPassword}`
+      );
       setNewUserFullName("");
       setNewUserEmail("");
       await loadData();

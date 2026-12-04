@@ -170,22 +170,14 @@ export function UpdateProfileModal({
       return;
     }
 
-    // Password validation if requested
-    let updatedPassword = user.password || "password";
     if (wantPasswordChange) {
-      const expectedPassword = user.password || "password";
       if (!currentPassword) {
         setErrorMessage("Please enter your current university password.");
         setActiveTab("security");
         return;
       }
-      if (currentPassword !== expectedPassword) {
-        setErrorMessage("Current password does not match institutional records. (የአሁኑ የይለፍ ቃል ትክክል አይደለም)");
-        setActiveTab("security");
-        return;
-      }
-      if (!newPassword || newPassword.length < 6) {
-        setErrorMessage("New password must be at least 6 characters long.");
+      if (!newPassword) {
+        setErrorMessage("Please enter a new password.");
         setActiveTab("security");
         return;
       }
@@ -194,31 +186,37 @@ export function UpdateProfileModal({
         setActiveTab("security");
         return;
       }
-      updatedPassword = newPassword;
     }
 
     setIsSubmitting(true);
 
+    let profileSaved = false;
     try {
+      const safeUser = { ...user } as User & { password?: unknown };
+      delete safeUser.password;
       const updatedUser: User = {
-        ...user,
+        ...safeUser,
         fullName: fullName.trim(),
         phoneNumber: phoneNumber.trim() || undefined,
         bio: bio.trim() || undefined,
         avatarUrl: avatarUrl || undefined,
-        password: updatedPassword
       };
-
-      // 1. Update in CampusDatabase via API
-      await CampusDatabase.updateUser(updatedUser);
-
-      // 2. Update in current user session
+      const profileFields = {
+        full_name: fullName.trim(),
+        phone_number: phoneNumber.trim(),
+        bio: bio.trim(),
+        avatar_url: avatarUrl || "",
+      };
+      await CampusDatabase.patchUser(user.id, profileFields);
+      profileSaved = true;
       localStorage.setItem("uscms_current_user", JSON.stringify(updatedUser));
-
-      // 3. Dispatch system-wide broadcast event
       window.dispatchEvent(new CustomEvent("uscms_user_updated", { detail: updatedUser }));
+      onProfileUpdated(updatedUser);
 
-      // 4. Log in institutional audit trail (non-blocking)
+      if (wantPasswordChange) {
+        await CampusDatabase.changePassword(currentPassword, newPassword);
+      }
+
       try {
         await CampusDatabase.addAuditLog(
           user.id,
@@ -233,17 +231,29 @@ export function UpdateProfileModal({
         console.warn("Audit log failed:", auditErr);
       }
 
-      // 5. Notify parent component
       onProfileUpdated(updatedUser);
 
-      setSuccessMessage("Your profile and credentials have been updated successfully! • መገለጫዎ በተሳካ ሁኔታ ተዘምኗል!");
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setWantPasswordChange(false);
+      setSuccessMessage("Your profile has been updated successfully! • መገለጫዎ በተሳካ ሁኔታ ተዘምኗል!");
 
       setTimeout(() => {
         onClose();
       }, 1200);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to update profile:", error);
-      setErrorMessage("Failed to update profile. Please try again.");
+      const detail =
+        error?.response?.data?.new_password?.[0] ||
+        error?.response?.data?.current_password?.[0] ||
+        error?.response?.data?.detail ||
+        "Please verify your password and try again.";
+      setErrorMessage(
+        profileSaved
+          ? `Profile saved, but password change failed: ${detail}`
+          : detail
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -681,7 +691,7 @@ export function UpdateProfileModal({
                         required={wantPasswordChange}
                         value={currentPassword}
                         onChange={(e) => setCurrentPassword(e.target.value)}
-                        placeholder="Enter current password (demo: password)"
+                        placeholder="Enter your current password"
                         className="w-full pl-10 pr-10 py-2.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
                       />
                       <button

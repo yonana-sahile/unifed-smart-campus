@@ -18,6 +18,9 @@ export const ExamResultsModal: React.FC<ExamResultsModalProps> = ({
   const totalMarks = exam.totalMarks || 20;
   const score = attempt.score ?? 0;
   const percentage = Math.round((score / totalMarks) * 100);
+  const reviewReleased =
+    exam.status === "GRADED" &&
+    exam.questions.every((question) => typeof question.correctAnswer === "string");
 
   let letterGrade = "F";
   let gradeColor = "text-red-500 bg-red-500/10 border-red-500/30";
@@ -128,6 +131,11 @@ export const ExamResultsModal: React.FC<ExamResultsModalProps> = ({
               </span>
             </h4>
 
+            {!reviewReleased ? (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 p-4 text-sm text-slate-600 dark:text-slate-300">
+                Your score is available. The instructor has not released question-by-question review yet.
+              </div>
+            ) : (
             <div className="space-y-3">
               {exam.questions.map((q, idx) => {
                 const studentAns = attempt.answers[idx];
@@ -158,7 +166,7 @@ export const ExamResultsModal: React.FC<ExamResultsModalProps> = ({
                                 : "bg-red-100 dark:bg-red-900/60 text-red-700 dark:text-red-300"
                             }`}
                           >
-                            {isCorrect ? "Correct (+5)" : "Incorrect (0)"}
+                            {isCorrect ? `Correct (+${q.marks})` : "Incorrect (0)"}
                           </span>
                         </div>
                         <p className="font-semibold text-slate-800 dark:text-slate-200 text-xs sm:text-sm">
@@ -198,6 +206,7 @@ export const ExamResultsModal: React.FC<ExamResultsModalProps> = ({
                 );
               })}
             </div>
+            )}
           </div>
         </div>
 
