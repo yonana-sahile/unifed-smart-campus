@@ -302,3 +302,4 @@ LOGGING = {
         },
     },
 }
+CAMERA_CRED_KEY = os.environ["CAMERA_CRED_KEY"]

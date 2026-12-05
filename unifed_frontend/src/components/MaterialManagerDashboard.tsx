@@ -34,6 +34,7 @@ import { AssetDisposalTab } from "./mms/AssetDisposalTab";
 import { ChemicalSafetyTab } from "./mms/ChemicalSafetyTab";
 import { StockBinCardTab } from "./mms/StockBinCardTab";
 import { DepartmentBudgetsTab } from "./mms/DepartmentBudgetsTab";
+import { SecurityCameraFeed } from "./mms/SecurityCameraFeed";
 import {
   Package,
   Boxes,
@@ -1983,11 +1984,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
             </div>
 
             {/* <SmartCampusHardwareHub user={user} /> */}
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-12 text-center shadow-xs">
-              <Cctv className="w-12 h-12 text-slate-400 mx-auto mb-3 opacity-50" />
-              <h3 className="font-bold text-slate-900 dark:text-slate-100 text-lg">IoT & Hardware Hub</h3>
-              <p className="text-sm text-slate-500 mt-1">This advanced IoT telemetry dashboard is currently being integrated into the MMS.</p>
-            </div>
+             <SecurityCameraFeed />
           </div>
         )}
       </div>
