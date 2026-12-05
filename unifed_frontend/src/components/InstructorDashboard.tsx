@@ -1,13 +1,14 @@
-import { useState, useEffect, ChangeEvent } from "react";
+import { useState, useEffect, ChangeEvent, FormEvent, lazy, Suspense, useMemo } from "react";
 import {
-  User, Course, CourseMaterial, Announcement, Assignment, Submission, Exam, ExamAttempt, Grade, Question
+  User, Course, CourseMaterial, Announcement, Assignment, Submission, Exam, ExamAttempt, Grade, Question,
+  MaterialInventoryItem, MaterialRequisition
 } from "../types";
 import { CampusDatabase } from "../services/api";
-import { UniversityTopBar, AcademicFooter } from "./UniversityHeader";
-import { SmartCampusFacilities } from "./SmartCampusFacilities";
-import { SmartCampusAlerts } from "./SmartCampusAlerts";
-import { CourseMaterialModal } from "./CourseMaterialModal";
-import { ExamSubmissionsModal } from "./ExamSubmissionsModal";
+import { UniversityTopBar, AcademicFooter, UniversitySeal } from "./UniversityHeader";
+const SmartCampusFacilities = lazy(() => import("./SmartCampusFacilities").then((m) => ({ default: m.SmartCampusFacilities })));
+const SmartCampusAlerts = lazy(() => import("./SmartCampusAlerts").then((m) => ({ default: m.SmartCampusAlerts })));
+const CourseMaterialModal = lazy(() => import("./CourseMaterialModal").then((m) => ({ default: m.CourseMaterialModal })));
+const ExamSubmissionsModal = lazy(() => import("./ExamSubmissionsModal").then((m) => ({ default: m.ExamSubmissionsModal })));
 import { downloadCourseMaterial } from "../utils/fileDownloader";
 import { notify } from "../utils/notify";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -17,17 +18,59 @@ import {
   FileText, PlusCircle, Award, AlertTriangle, Users, Volume2, CheckCircle2,
   ChevronRight, Activity, BrainCircuit, Sparkles, Send, Trash, Layout, Check, Cpu,
   Radio, Video, Clock, Upload, Eye, Download, FileUp,
-  FilePlus, CheckSquare, Plus, ListChecks, X, Boxes
+  FilePlus, CheckSquare, Plus, ListChecks, X, Boxes, Package, Printer
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { InstructorZoomManager } from "./InstructorZoomManager";
-import { InstructorAttendanceManager } from "./InstructorAttendanceManager";
+const InstructorZoomManager = lazy(() => import("./InstructorZoomManager").then((m) => ({ default: m.InstructorZoomManager })));
+const InstructorAttendanceManager = lazy(() => import("./InstructorAttendanceManager").then((m) => ({ default: m.InstructorAttendanceManager })));
 import { StoreRequisitionsTab } from "./StoreRequisitionsTab";
 import { findAttendance, normalizeId, toApiId, computeContinuousAssessment, createQuestionsWithRollback, defaultDueDate, validateUpload } from "../utils/instructorUtils";
 import { ATTENDANCE_MINIMUM, EXAM_CATEGORIES, type ExamCategory } from "../utils/instructorConstants";
 interface InstructorDashboardProps {
   user: User;
   onLogout: () => void;
+}
+
+type PaginationControlsProps = {
+  page: number;
+  totalItems: number;
+  pageSize: number;
+  onPageChange: (page: number) => void;
+};
+
+function PaginationControls({ page, totalItems, pageSize, onPageChange }: PaginationControlsProps) {
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const start = totalItems === 0 ? 0 : (page - 1) * pageSize + 1;
+  const end = Math.min(page * pageSize, totalItems);
+
+  return (
+    <div className="flex flex-col sm:flex-row items-center justify-between gap-2 border-t border-slate-100 px-3 py-3" aria-label="Pagination">
+      <span className="text-[11px] text-slate-500">
+        {totalItems === 0 ? "0 items" : `${start}-${end} of ${totalItems}`}
+      </span>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={page <= 1}
+          onClick={() => onPageChange(page - 1)}
+          className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+          aria-label="Previous page"
+        >
+          Previous
+        </button>
+        <span className="text-xs font-mono text-slate-600">Page {page} / {totalPages}</span>
+        <button
+          type="button"
+          disabled={page >= totalPages}
+          onClick={() => onPageChange(page + 1)}
+          className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+          aria-label="Next page"
+        >
+          Next
+        </button>
+      </div>
+    </div>
+  );
 }
 
 type ConfirmAction =
@@ -50,6 +93,11 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const [examAttempts, setExamAttempts] = useState<ExamAttempt[]>([]);
 
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
+  const [dashboardLoading, setDashboardLoading] = useState(true);
+  const [submissionPage, setSubmissionPage] = useState(1);
+  const [gradePage, setGradePage] = useState(1);
+  const [attendancePage, setAttendancePage] = useState(1);
+  const PAGE_SIZE = 10;
 
   const [newMaterialTitle, setNewMaterialTitle] = useState("");
   const [newMaterialType, setNewMaterialType] = useState<"PDF" | "Video" | "Document" | "Slide">("PDF");
@@ -146,6 +194,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   // ✅ NEW: Store Requisitions State
   const [storeCatalog, setStoreCatalog] = useState<MaterialInventoryItem[]>([]);
   const [myStoreRequisitions, setMyStoreRequisitions] = useState<MaterialRequisition[]>([]);
+  const [loadingStoreRequisitions, setLoadingStoreRequisitions] = useState(false);
+  const [storeRequisitionsError, setStoreRequisitionsError] = useState("");
+  const [submittingStoreRequisition, setSubmittingStoreRequisition] = useState(false);
   const [showNewRequisitionModal, setShowNewRequisitionModal] = useState(false);
   const [activeRequisitionVoucher, setActiveRequisitionVoucher] = useState<MaterialRequisition | null>(null);
 
@@ -183,16 +234,32 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
 
   // ✅ FIX: getInventoryItems() returns a Promise — always await it
   const refreshStoreData = async () => {
-    try {
-      const [reqData, catalogData] = await Promise.all([
-        Promise.resolve(CampusDatabase.getMaterialRequisitions()).catch(() => []),
-        Promise.resolve(CampusDatabase.getInventoryItems()).catch(() => []),
-      ]);
-      setMyStoreRequisitions(filterMyRequisitions(reqData));
-      setStoreCatalog(Array.isArray(catalogData) ? (catalogData as MaterialInventoryItem[]) : []);
-    } catch (err) {
-      console.error("❌ [refreshStoreData] failed:", err);
+    setLoadingStoreRequisitions(true);
+    setStoreRequisitionsError("");
+
+    const [reqResult, catalogResult] = await Promise.allSettled([
+      CampusDatabase.getMaterialRequisitions(),
+      CampusDatabase.getInventoryItems(),
+    ]);
+
+    if (reqResult.status === "fulfilled") {
+      setMyStoreRequisitions(filterMyRequisitions(reqResult.value));
+    } else {
+      console.error("❌ [refreshStoreData] requisitions failed:", reqResult.reason);
+      setStoreRequisitionsError("Requisition history could not be loaded.");
     }
+
+    if (catalogResult.status === "fulfilled") {
+      setStoreCatalog(Array.isArray(catalogResult.value) ? (catalogResult.value as MaterialInventoryItem[]) : []);
+    } else {
+      console.error("❌ [refreshStoreData] catalog failed:", catalogResult.reason);
+      setStoreCatalog([]);
+      setStoreRequisitionsError((current) =>
+        current ? `${current} Store catalog could not be loaded.` : "Store catalog could not be loaded."
+      );
+    }
+
+    setLoadingStoreRequisitions(false);
   };
 
   useEffect(() => {
@@ -211,23 +278,21 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       setExamAttempts(Array.isArray(data) ? data : []);
     };
     // ✅ NEW: Listen for requisition and inventory changes
-    const handleRequisitionsChange = async () => {
-      const data = await CampusDatabase.getMaterialRequisitions();
-      setMyStoreRequisitions(
-        data.filter(
-          (r) => r.requesterId === user.id || r.department.toLowerCase().includes(user.department?.toLowerCase() || "software")
-        )
-      );
-      setStoreCatalog(CampusDatabase.getInventoryItems());
+    const handleRequisitionsChange = () => {
+      void refreshStoreData();
     };
 
     window.addEventListener("uscms_materials_changed", handleMaterialsChange);
     window.addEventListener("uscms_exams_changed", handleExamsChange);
     window.addEventListener("uscms_exam_attempts_changed", handleAttemptsChange);
+    window.addEventListener("uscms_requisitions_changed", handleRequisitionsChange);
+    window.addEventListener("uscms_inventory_changed", handleRequisitionsChange);
     return () => {
       window.removeEventListener("uscms_materials_changed", handleMaterialsChange);
       window.removeEventListener("uscms_exams_changed", handleExamsChange);
       window.removeEventListener("uscms_exam_attempts_changed", handleAttemptsChange);
+      window.removeEventListener("uscms_requisitions_changed", handleRequisitionsChange);
+      window.removeEventListener("uscms_inventory_changed", handleRequisitionsChange);
     };
   }, [user.id, user.department]);
 
@@ -263,6 +328,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   }, [activeTab]);
 
   const loadData = async () => {
+    setDashboardLoading(true);
     try {
       const coursesData = await CampusDatabase.getCourses();
       const allCourses = Array.isArray(coursesData) ? coursesData : [];
@@ -282,9 +348,12 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     }
 
     try {
+      setLoadingStoreRequisitions(true);
+      setStoreRequisitionsError("");
       const [
         materialsData, announcementsData, assignmentsData,
-        submissionsData, examsData, gradesData, attemptsData, attendanceData
+        submissionsData, examsData, gradesData, attemptsData, attendanceData,
+        reqData, catalogData
       ] = await Promise.all([
         CampusDatabase.getMaterials().catch(() => []),
         CampusDatabase.getAnnouncements().catch(() => []),
@@ -294,8 +363,18 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         CampusDatabase.getGrades().catch(() => []),
         CampusDatabase.getExamAttempts().catch(() => []),
         CampusDatabase.getAttendance().catch(() => []),
-        CampusDatabase.getMaterialRequisitions().catch(() => []),
-        Promise.resolve(CampusDatabase.getInventoryItems())
+        CampusDatabase.getMaterialRequisitions().catch((err) => {
+          console.error("❌ [loadData] Requisitions failed:", err);
+          setStoreRequisitionsError("Requisition history could not be loaded.");
+          return [];
+        }),
+        CampusDatabase.getInventoryItems().catch((err) => {
+          console.error("❌ [loadData] Catalog failed:", err);
+          setStoreRequisitionsError((current) =>
+            current ? `${current} Store catalog could not be loaded.` : "Store catalog could not be loaded."
+          );
+          return [];
+        })
       ]);
 
       setMaterials(Array.isArray(materialsData) ? materialsData : []);
@@ -308,16 +387,50 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       setAttendanceRecords(Array.isArray(attendanceData) ? attendanceData : []);
 
       // ✅ NEW: Set Requisitions Data
-      setMyStoreRequisitions(
-        reqData.filter(
-          (r: any) => r.requesterId === user.id || r.department.toLowerCase().includes(user.department?.toLowerCase() || "software")
-        )
-      );
-      setStoreCatalog(catalogData);
+      setMyStoreRequisitions(filterMyRequisitions(reqData));
+      setStoreCatalog(Array.isArray(catalogData) ? (catalogData as MaterialInventoryItem[]) : []);
+      setLoadingStoreRequisitions(false);
     } catch (err) {
       console.error("❌ [loadData] Failed to load secondary data:", err);
+      setStoreRequisitionsError("Some instructor data could not be loaded.");
+      setLoadingStoreRequisitions(false);
+    } finally {
+      setDashboardLoading(false);
     }
   };
+
+  useEffect(() => {
+    setSubmissionPage(1);
+    setGradePage(1);
+    setAttendancePage(1);
+  }, [selectedCourseId]);
+
+  const courseSubmissions = useMemo(
+    () => submissions.filter((sub) => String(sub.courseId) === String(selectedCourseId)),
+    [submissions, selectedCourseId]
+  );
+  const pagedSubmissions = useMemo(() => {
+    const start = (submissionPage - 1) * PAGE_SIZE;
+    return courseSubmissions.slice(start, start + PAGE_SIZE);
+  }, [courseSubmissions, submissionPage]);
+
+  const courseGrades = useMemo(
+    () => grades.filter((grade) => String(grade.courseId) === String(selectedCourseId)),
+    [grades, selectedCourseId]
+  );
+  const pagedGrades = useMemo(() => {
+    const start = (gradePage - 1) * PAGE_SIZE;
+    return courseGrades.slice(start, start + PAGE_SIZE);
+  }, [courseGrades, gradePage]);
+
+  const courseAttendance = useMemo(
+    () => attendanceRecords.filter((record) => String(record.courseId) === String(selectedCourseId)),
+    [attendanceRecords, selectedCourseId]
+  );
+  const pagedAttendance = useMemo(() => {
+    const start = (attendancePage - 1) * PAGE_SIZE;
+    return courseAttendance.slice(start, start + PAGE_SIZE);
+  }, [courseAttendance, attendancePage]);
 
   const getActiveCourse = () => {
     return (
@@ -1094,7 +1207,7 @@ status: created?.status ?? "DRAFT",
   };
 
   // ✅ NEW: Submit Material Requisition
-  const handleSubmitStoreRequisition = (e: FormEvent) => {
+  const handleSubmitStoreRequisition = async (e: FormEvent) => {
     e.preventDefault();
     if (!reqSelectedItemId) {
       alert("Please choose an item from the university store catalog.");
@@ -1126,24 +1239,31 @@ status: created?.status ?? "DRAFT",
       remarks: reqRemarks.trim() || undefined
     };
 
-    // Using Mock function from API
-    CampusDatabase.addMaterialRequisition(newReq);
+    setSubmittingStoreRequisition(true);
+    try {
+      await CampusDatabase.addMaterialRequisition(newReq);
+      setMyStoreRequisitions((current) => [newReq, ...current]);
+      setShowNewRequisitionModal(false);
+      setReqRemarks("");
 
-    setMyStoreRequisitions([newReq, ...myStoreRequisitions]);
-    setShowNewRequisitionModal(false);
-    setReqRemarks("");
-
-    CampusDatabase.addAuditLog(
+      void CampusDatabase.addAuditLog(
       user.id,
       user.fullName,
       "INSTRUCTOR",
       "Submit Store Requisition",
       "MaterialRequisition",
       newReq.id,
-      `Submitted Model 20 Requisition ${newReq.requisitionNumber} for ${itemObj.name} (${reqItemQty} ${itemObj.unit}) to Property & Store Administration.`
-    );
+        `Submitted Model 20 Requisition ${newReq.requisitionNumber} for ${itemObj.name} (${reqItemQty} ${itemObj.unit}) to Property & Store Administration.`
+      );
 
-    alert(`Model 20 Requisition ${newReq.requisitionNumber} submitted to Store Manager! Status: PENDING_APPROVAL`);
+      notify.success("Requisition submitted", `${newReq.requisitionNumber} · PENDING_APPROVAL`);
+      await refreshStoreData();
+    } catch (err: any) {
+      console.error("❌ [handleSubmitStoreRequisition] failed:", err);
+      notify.error("Failed to submit requisition", err?.message ?? "Unknown error");
+    } finally {
+      setSubmittingStoreRequisition(false);
+    }
   };
 
   const navItems = [
@@ -1396,6 +1516,11 @@ status: created?.status ?? "DRAFT",
         </aside>
 
         <main className="flex-1 p-3.5 sm:p-6 md:p-8 overflow-y-auto min-w-0">
+          {dashboardLoading && (
+            <div className="mb-4 rounded-lg border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600" role="status">
+              Loading instructor dashboard data…
+            </div>
+          )}
           <AnimatePresence mode="wait">
             {activeTab === "dashboard" && (
               <motion.div
@@ -1804,7 +1929,22 @@ status: created?.status ?? "DRAFT",
                     </span>
                   </div>
 
-                  {myStoreRequisitions.length === 0 ? (
+                  {loadingStoreRequisitions ? (
+                    <div className="p-8 text-center text-slate-500 text-xs" role="status">
+                      Loading requisitions…
+                    </div>
+                  ) : storeRequisitionsError ? (
+                    <div className="p-8 text-center text-red-600 text-xs" role="alert">
+                      <div>{storeRequisitionsError}</div>
+                      <button
+                        type="button"
+                        onClick={() => void refreshStoreData()}
+                        className="mt-3 px-3 py-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 font-semibold"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : myStoreRequisitions.length === 0 ? (
                     <div className="p-8 text-center text-slate-400 text-xs">
                       No requisitions submitted yet. Click "Submit New Requisition" to request lab kits or teaching supplies.
                     </div>
@@ -1865,33 +2005,41 @@ status: created?.status ?? "DRAFT",
                     <Package className="w-4 h-4 text-primary" />
                     <span>Available Store Catalog Items (የሚገኙ እቃዎች)</span>
                   </h4>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {storeCatalog.map((item) => (
-                      <div
-                        key={item.id}
-                        className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1.5 flex flex-col justify-between"
-                      >
-                        <div>
-                          <div className="flex items-center justify-between text-[11px] font-mono">
-                            <span className="font-bold text-slate-900">{item.itemCode}</span>
-                            <span className="text-emerald-700 font-bold">{item.quantityInStock} {item.unit} in stock</span>
-                          </div>
-                          <h5 className="font-semibold text-xs text-slate-800 mt-1 truncate">{item.name}</h5>
-                          <p className="text-[11px] text-slate-400 truncate">{item.warehouseLocation}</p>
-                        </div>
-                        <button
-                          onClick={() => {
-                            setReqSelectedItemId(item.id);
-                            setShowNewRequisitionModal(true);
-                          }}
-                          className="w-full py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-lg text-xs font-bold transition flex items-center justify-center space-x-1 mt-2"
+                  {loadingStoreRequisitions ? (
+                    <div className="p-4 text-center text-slate-500 text-xs" role="status">Loading store catalog…</div>
+                  ) : storeCatalog.length === 0 ? (
+                    <div className="p-4 text-center text-slate-400 text-xs">
+                      No store catalog items are available.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {storeCatalog.map((item) => (
+                        <div
+                          key={item.id}
+                          className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1.5 flex flex-col justify-between"
                         >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>Request This Item</span>
-                        </button>
-                      </div>
-                    ))}
-                  </div>
+                          <div>
+                            <div className="flex items-center justify-between text-[11px] font-mono">
+                              <span className="font-bold text-slate-900">{item.itemCode}</span>
+                              <span className="text-emerald-700 font-bold">{item.quantityInStock} {item.unit} in stock</span>
+                            </div>
+                            <h5 className="font-semibold text-xs text-slate-800 mt-1 truncate">{item.name}</h5>
+                            <p className="text-[11px] text-slate-400 truncate">{item.warehouseLocation}</p>
+                          </div>
+                          <button
+                            onClick={() => {
+                              setReqSelectedItemId(item.id);
+                              setShowNewRequisitionModal(true);
+                            }}
+                            className="w-full py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-lg text-xs font-bold transition flex items-center justify-center space-x-1 mt-2"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Request This Item</span>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </motion.div>
             )}
@@ -1957,17 +2105,28 @@ status: created?.status ?? "DRAFT",
                   <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 shadow-sm space-y-4">
                     <h3 className="font-display font-bold text-slate-800 text-base">Student Submissions</h3>
                     <div className="divide-y divide-slate-100">
-                      {submissions
-                        .filter((sub) => String(sub.courseId) === String(selectedCourseId))
-                        .map((sub) => (
+                      {courseSubmissions.length === 0 ? (
+                        <div className="py-8 text-center text-xs text-slate-400">No student submissions for this course.</div>
+                      ) : pagedSubmissions.map((sub) => (
                           <div
                             key={sub.id}
                             className={`py-4 first:py-0 flex justify-between items-center gap-4 cursor-pointer hover:bg-slate-50/50 p-2 rounded transition ${selectedSubmission?.id === sub.id ? "bg-blue-50/60" : ""
                               }`}
+                            role="button"
+                            tabIndex={0}
+                            aria-label={`Grade submission from ${sub.studentName}`}
                             onClick={() => {
                               setSelectedSubmission(sub);
                               setGradingScore(sub.score || 0);
                               setGradingFeedback(sub.feedback || "");
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                setSelectedSubmission(sub);
+                                setGradingScore(sub.score || 0);
+                                setGradingFeedback(sub.feedback || "");
+                              }
                             }}
                           >
                             <div className="space-y-1">
@@ -1990,6 +2149,12 @@ status: created?.status ?? "DRAFT",
                             </div>
                           </div>
                         ))}
+                      <PaginationControls
+                        page={submissionPage}
+                        totalItems={courseSubmissions.length}
+                        pageSize={PAGE_SIZE}
+                        onPageChange={setSubmissionPage}
+                      />
                     </div>
                   </div>
 
@@ -2191,11 +2356,7 @@ status: created?.status ?? "DRAFT",
                                 <div className="flex flex-wrap items-center gap-2 self-start md:self-center shrink-0">
                                   <button
                                     type="button"
-                                  onClick={() => {
-  console.log("[CLASSROOM DEBUG] Selected session:", s);
-  console.log("[CLASSROOM DEBUG] Selected session ID:", s?.id);
-  setSelectedSessionForClassroom(s);
-}}
+                                    onClick={() => setSelectedExamForSubmissions(ex)}
                                     className="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center space-x-1.5 transition cursor-pointer"
                                   >
                                     <Eye className="w-3.5 h-3.5 text-primary" />
@@ -2683,9 +2844,11 @@ status: created?.status ?? "DRAFT",
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-slate-700">
-                        {grades
-                          .filter((g) => String(g.courseId) === String(selectedCourseId))
-                          .map((g) => (
+                        {courseGrades.length === 0 ? (
+                          <tr>
+                            <td colSpan={8} className="p-8 text-center text-slate-400">No grade records for this course.</td>
+                          </tr>
+                        ) : pagedGrades.map((g) => (
                             <tr key={g.id}>
                               <td className="p-4 font-semibold text-slate-800">{g.studentName}</td>
                               <td className="p-4 font-mono">{g.continuousAssessmentScore}</td>
@@ -2742,6 +2905,12 @@ status: created?.status ?? "DRAFT",
                           ))}
                       </tbody>
                     </table>
+                    <PaginationControls
+                      page={gradePage}
+                      totalItems={courseGrades.length}
+                      pageSize={PAGE_SIZE}
+                      onPageChange={setGradePage}
+                    />
                   </div>
                 </div>
               </motion.div>
@@ -2755,12 +2924,14 @@ status: created?.status ?? "DRAFT",
                 className="space-y-6"
                 key="instructor-attendance-tab"
               >
-                <InstructorAttendanceManager
-                  instructor={user}
-                  courses={courses}
-                  selectedCourseId={selectedCourseId}
-                  onAttendanceUpdated={loadData}
-                />
+                <Suspense fallback={<div className="p-8 text-center text-xs text-slate-500" role="status">Loading attendance tools…</div>}>
+                  <InstructorAttendanceManager
+                    instructor={user}
+                    courses={courses}
+                    selectedCourseId={selectedCourseId}
+                    onAttendanceUpdated={loadData}
+                  />
+                </Suspense>
 
                 <div>
                   <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900">
@@ -2824,9 +2995,11 @@ status: created?.status ?? "DRAFT",
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-slate-700">
-                        {attendanceRecords
-                          .filter((a) => String(a.courseId) === String(selectedCourseId))
-                          .map((rec) => (
+                        {courseAttendance.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="p-8 text-center text-slate-400">No attendance records for this course.</td>
+                          </tr>
+                        ) : pagedAttendance.map((rec) => (
                             <tr key={rec.id} className="hover:bg-slate-50/40">
                               <td className="p-4">
                                 <div className="font-semibold text-slate-800">{rec.studentName || "Unnamed"}</div>
@@ -2868,15 +3041,14 @@ status: created?.status ?? "DRAFT",
                             </tr>
                           ))}
 
-                        {attendanceRecords.filter((a) => String(a.courseId) === String(selectedCourseId)).length === 0 && (
-                          <tr>
-                            <td colSpan={7} className="p-8 text-center text-slate-400 text-xs">
-                              No attendance records for {getActiveCourse()?.courseCode || "this course"} yet.
-                            </td>
-                          </tr>
-                        )}
                       </tbody>
                     </table>
+                    <PaginationControls
+                      page={attendancePage}
+                      totalItems={courseAttendance.length}
+                      pageSize={PAGE_SIZE}
+                      onPageChange={setAttendancePage}
+                    />
                   </div>
                 </div>
 
@@ -3092,7 +3264,9 @@ status: created?.status ?? "DRAFT",
                 exit={{ opacity: 0, y: -15 }}
                 key="instructor-facilities-tab"
               >
-                <SmartCampusFacilities user={user} />
+                <Suspense fallback={<div className="p-8 text-center text-xs text-slate-500" role="status">Loading facilities…</div>}>
+                  <SmartCampusFacilities user={user} />
+                </Suspense>
               </motion.div>
             )}
 
@@ -3103,11 +3277,13 @@ status: created?.status ?? "DRAFT",
                 exit={{ opacity: 0, y: -15 }}
                 key="instructor-zoom-tab"
               >
-                <InstructorZoomManager
-                  instructor={user}
-                  courses={courses}
-                  selectedCourseId={selectedCourseId}
-                />
+                <Suspense fallback={<div className="p-8 text-center text-xs text-slate-500" role="status">Loading Zoom classroom tools…</div>}>
+                  <InstructorZoomManager
+                    instructor={user}
+                    courses={courses}
+                    selectedCourseId={selectedCourseId}
+                  />
+                </Suspense>
               </motion.div>
             )}
 
@@ -3118,23 +3294,29 @@ status: created?.status ?? "DRAFT",
                 exit={{ opacity: 0, y: -15 }}
                 key="instructor-alerts-tab"
               >
-                <SmartCampusAlerts user={user} />
+                <Suspense fallback={<div className="p-8 text-center text-xs text-slate-500" role="status">Loading broadcast alerts…</div>}>
+                  <SmartCampusAlerts user={user} />
+                </Suspense>
               </motion.div>
             )}
           </AnimatePresence>
         </main>
       </div>
 
-      <CourseMaterialModal
-        material={previewMaterial}
-        onClose={() => setPreviewMaterial(null)}
-      />
+      <Suspense fallback={null}>
+        <CourseMaterialModal
+          material={previewMaterial}
+          onClose={() => setPreviewMaterial(null)}
+        />
+      </Suspense>
 
-      <ExamSubmissionsModal
-        exam={selectedExamForSubmissions}
-        attempts={examAttempts}
-        onClose={() => setSelectedExamForSubmissions(null)}
-      />
+      <Suspense fallback={null}>
+        <ExamSubmissionsModal
+          exam={selectedExamForSubmissions}
+          attempts={examAttempts}
+          onClose={() => setSelectedExamForSubmissions(null)}
+        />
+      </Suspense>
 
       <ConfirmDialog
         open={confirmAction !== null}
@@ -3338,9 +3520,10 @@ status: created?.status ?? "DRAFT",
                   </button>
                   <button
                     type="submit"
-                    className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold transition shadow-xs"
+                    disabled={submittingStoreRequisition}
+                    className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-white font-bold transition shadow-xs"
                   >
-                    Send to Store Manager
+                    {submittingStoreRequisition ? "Submitting…" : "Send to Store Manager"}
                   </button>
                 </div>
               </form>

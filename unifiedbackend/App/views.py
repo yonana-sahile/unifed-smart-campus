@@ -15,7 +15,7 @@ from django.utils import timezone
 from django.core.mail import send_mail
 from django.conf import settings
 from django.core.cache import cache
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from .models import *
 from .serializers import *
 from .permissions import *
@@ -92,6 +92,23 @@ def _student_course_ids(user):
     grd = Grade.objects.filter(student=user).values_list('course_id', flat=True)
     at = ExamAttempt.objects.filter(student=user).values_list('exam__course_id', flat=True)
     return set(list(sub) + list(grd) + list(at))
+
+
+ACADEMIC_MUTATION_ROLES = ('INSTRUCTOR', 'DEPARTMENT_HEAD', 'DEAN', 'REGISTRAR', 'ADMIN')
+
+
+def _can_manage_academic_course(user, course):
+    if not getattr(user, 'is_authenticated', False):
+        return False
+    if getattr(user, 'role', None) in ('ADMIN', 'REGISTRAR', 'DEAN'):
+        return True
+    if getattr(user, 'role', None) == 'INSTRUCTOR':
+        return course.instructor_id == user.id
+    if getattr(user, 'role', None) == 'DEPARTMENT_HEAD':
+        department = (getattr(user, 'department', None) or '').strip().casefold()
+        course_department = (getattr(course, 'department', '') or '').strip().casefold()
+        return bool(department and course_department == department)
+    return False
 
 
 # ---------- USER ----------
@@ -384,6 +401,33 @@ class UserViewSet(BaseViewSet):
 class CourseViewSet(BaseViewSet):
     serializer_class = CourseSerializer
 
+    def perform_create(self, serializer):
+        user = self.request.user
+        if user.role not in ACADEMIC_MUTATION_ROLES:
+            raise PermissionDenied('Only authorized academic staff may create courses.')
+
+        instructor = serializer.validated_data.get('instructor')
+        if user.role == 'INSTRUCTOR':
+            if instructor and instructor.id != user.id:
+                raise PermissionDenied('Instructors may only create courses assigned to themselves.')
+            serializer.save(instructor=user)
+            return
+
+        if user.role == 'DEPARTMENT_HEAD':
+            department = (user.department or '').strip().casefold()
+            if instructor and (instructor.department or '').strip().casefold() != department:
+                raise PermissionDenied('Department Heads may only assign instructors from their department.')
+            course_department = (serializer.validated_data.get('department') or '').strip().casefold()
+            if department and course_department != department:
+                raise PermissionDenied('Department Heads may only create courses in their department.')
+
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if not _can_manage_academic_course(self.request.user, instance):
+            raise PermissionDenied('You may only delete courses you are authorized to manage.')
+        instance.delete()
+
     def get_queryset(self):
         user = self.request.user
         if not user.is_authenticated:
@@ -433,12 +477,18 @@ class CourseViewSet(BaseViewSet):
         return None
 
     def update(self, request, *args, **kwargs):
+        course = self.get_object()
+        if not _can_manage_academic_course(request.user, course):
+            raise PermissionDenied('You may only update courses you are authorized to manage.')
         denied = self._guard_instructor_change(request)
         if denied:
             return denied
         return super().update(request, *args, **kwargs)
 
     def partial_update(self, request, *args, **kwargs):
+        course = self.get_object()
+        if not _can_manage_academic_course(request.user, course):
+            raise PermissionDenied('You may only update courses you are authorized to manage.')
         denied = self._guard_instructor_change(request)
         if denied:
             return denied
@@ -446,35 +496,49 @@ class CourseViewSet(BaseViewSet):
 
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def enroll(self, request, pk=None):
-        course = self.get_object()
         student = request.user
 
         if student.role != 'STUDENT':
             return Response({'error': 'Only students can enroll'}, status=status.HTTP_403_FORBIDDEN)
 
-        if Grade.objects.filter(student=student, course=course).exists():
-            return Response({'error': 'You are already enrolled in this course.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            with transaction.atomic():
+                course = Course.objects.select_for_update().get(pk=self.get_object().pk)
 
-        if course.enrolled_students_count >= course.capacity:
-            return Response({'error': 'Course is full'}, status=status.HTTP_400_BAD_REQUEST)
+                if Grade.objects.filter(student=student, course=course).exists():
+                    return Response(
+                        {'error': 'You are already enrolled in this course.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
-        course.enrolled_students_count += 1
-        course.save()
+                if course.enrolled_students_count >= course.capacity:
+                    return Response(
+                        {'error': 'Course is full'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
-        Grade.objects.create(
-            student=student,
-            student_name=student.full_name,
-            course=course,
-            course_title=course.course_title,
-            course_code=course.course_code,
-            credit_hours=course.credit_hours,
-            semester=course.semester,
-            continuous_assessment_score=0,
-            mid_exam_score=0,
-            final_exam_score=0,
-            total_grade=0,
-            status='CALCULATED'
-        )
+                Grade.objects.create(
+                    student=student,
+                    student_name=student.full_name,
+                    course=course,
+                    course_title=course.course_title,
+                    course_code=course.course_code,
+                    credit_hours=course.credit_hours,
+                    semester=course.semester,
+                    continuous_assessment_score=0,
+                    mid_exam_score=0,
+                    final_exam_score=0,
+                    total_grade=0,
+                    status='CALCULATED',
+                )
+
+                course.enrolled_students_count += 1
+                course.save(update_fields=['enrolled_students_count'])
+        except IntegrityError:
+            return Response(
+                {'error': 'You are already enrolled in this course.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         return Response({'message': 'Enrolled successfully'})
 
@@ -482,6 +546,23 @@ class CourseViewSet(BaseViewSet):
 # ---------- COURSE MATERIAL ----------
 class CourseMaterialViewSet(BaseViewSet):
     serializer_class = CourseMaterialSerializer
+
+    def perform_create(self, serializer):
+        course = serializer.validated_data.get('course')
+        if not course or not _can_manage_academic_course(self.request.user, course):
+            raise PermissionDenied('You may only add materials to courses you are authorized to manage.')
+        serializer.save()
+
+    def perform_update(self, serializer):
+        course = serializer.validated_data.get('course', serializer.instance.course)
+        if not _can_manage_academic_course(self.request.user, course):
+            raise PermissionDenied('You may only update materials for courses you are authorized to manage.')
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if not _can_manage_academic_course(self.request.user, instance.course):
+            raise PermissionDenied('You may only delete materials for courses you are authorized to manage.')
+        instance.delete()
 
     def get_queryset(self):
         user = self.request.user
@@ -492,7 +573,12 @@ class CourseMaterialViewSet(BaseViewSet):
             return qs.filter(course__instructor=user)
         if user.role == 'STUDENT':
             return qs.filter(course_id__in=_student_course_ids(user))
-        return qs
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN', 'DEPARTMENT_HEAD'):
+            if user.role == 'DEPARTMENT_HEAD':
+                department = (getattr(user, 'department', None) or '').strip()
+                return qs.filter(course__department__iexact=department) if department else qs.none()
+            return qs
+        return qs.none()
 
 
 # ---------- ANNOUNCEMENT ----------
@@ -500,10 +586,53 @@ class AnnouncementViewSet(BaseViewSet):
     queryset = Announcement.objects.all().order_by('-posted_at')
     serializer_class = AnnouncementSerializer
 
+    def _can_manage_announcement(self, announcement=None, course=None):
+        user = self.request.user
+        if user.role not in ACADEMIC_MUTATION_ROLES:
+            return False
+        target_course = course or getattr(announcement, 'course', None)
+        if target_course is None:
+            return user.role in ('ADMIN', 'REGISTRAR', 'DEAN', 'DEPARTMENT_HEAD')
+        return _can_manage_academic_course(user, target_course)
+
+    def perform_create(self, serializer):
+        course = serializer.validated_data.get('course')
+        if not self._can_manage_announcement(course=course):
+            raise PermissionDenied('You may only create announcements for courses you are authorized to manage.')
+        serializer.save()
+
+    def perform_update(self, serializer):
+        course = serializer.validated_data.get('course', serializer.instance.course)
+        if not self._can_manage_announcement(announcement=serializer.instance, course=course):
+            raise PermissionDenied('You may only update announcements you are authorized to manage.')
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if not self._can_manage_announcement(announcement=instance):
+            raise PermissionDenied('You may only delete announcements you are authorized to manage.')
+        instance.delete()
+
 
 # ---------- ASSIGNMENT ----------
 class AssignmentViewSet(BaseViewSet):
     serializer_class = AssignmentSerializer
+
+    def perform_create(self, serializer):
+        course = serializer.validated_data.get('course')
+        if not course or not _can_manage_academic_course(self.request.user, course):
+            raise PermissionDenied('You may only create assignments for courses you are authorized to manage.')
+        serializer.save()
+
+    def perform_update(self, serializer):
+        course = serializer.validated_data.get('course', serializer.instance.course)
+        if not _can_manage_academic_course(self.request.user, course):
+            raise PermissionDenied('You may only update assignments for courses you are authorized to manage.')
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if not _can_manage_academic_course(self.request.user, instance.course):
+            raise PermissionDenied('You may only delete assignments for courses you are authorized to manage.')
+        instance.delete()
 
     def get_queryset(self):
         user = self.request.user
@@ -514,7 +643,12 @@ class AssignmentViewSet(BaseViewSet):
             return qs.filter(course__instructor=user)
         if user.role == 'STUDENT':
             return qs.filter(course_id__in=_student_course_ids(user))
-        return qs
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN', 'DEPARTMENT_HEAD'):
+            if user.role == 'DEPARTMENT_HEAD':
+                department = (getattr(user, 'department', None) or '').strip()
+                return qs.filter(course__department__iexact=department) if department else qs.none()
+            return qs
+        return qs.none()
 
 
 # ---------- SUBMISSION ----------
@@ -658,19 +792,6 @@ def _instructor_owns_question(question, user):
     )
 
 
-def _can_manage_exam_course(user, course):
-    if user.role in ('ADMIN', 'REGISTRAR', 'DEAN'):
-        return True
-    if user.role == 'INSTRUCTOR':
-        return course.instructor_id == user.id
-    if user.role == 'DEPARTMENT_HEAD':
-        return (
-            (user.department or '').strip().casefold()
-            == (course.department or '').strip().casefold()
-        )
-    return False
-
-
 def _student_can_take_exam(student, exam):
     if student.role != 'STUDENT' or not exam.is_pushed:
         return False
@@ -686,15 +807,31 @@ def _exam_is_open(exam, now=None):
     return now <= exam.exam_date + timedelta(minutes=exam.duration_minutes)
 
 
-def _calculate_exam_score(exam, answers):
+def _validate_exam_answers(exam, answers):
     if not isinstance(answers, dict):
         raise DRFValidationError({'answers': 'Answers must be an object.'})
 
+    questions = list(exam.questions.all())
+    valid_indexes = {str(index) for index in range(len(questions))}
+    for key, value in answers.items():
+        string_key = str(key)
+        if string_key not in valid_indexes:
+            raise DRFValidationError({'answers': f'Unknown question index: {string_key}'})
+        if value is None or isinstance(value, (dict, list)):
+            raise DRFValidationError({'answers': f'Invalid answer for question {string_key}'})
+        if not isinstance(value, (str, int, float, bool)):
+            raise DRFValidationError({'answers': f'Invalid answer for question {string_key}'})
+
+
+def _calculate_exam_score(exam, answers):
+    _validate_exam_answers(exam, answers)
     score = 0
     for index, question in enumerate(exam.questions.all()):
         submitted = answers.get(str(index), answers.get(index))
-        if submitted is not None and str(submitted).strip().casefold() == question.correct_answer.strip().casefold():
-            score += question.marks
+        if submitted is not None:
+            normalized_answer = str(submitted).strip().casefold()
+            if normalized_answer == str(question.correct_answer).strip().casefold():
+                score += question.marks
     return score
 
 
@@ -756,7 +893,7 @@ class ExamViewSet(BaseViewSet):
         return qs.none()
 
     def _require_exam_manager(self, user, exam):
-        if not _can_manage_exam_course(user, exam.course):
+        if not _can_manage_academic_course(user, exam.course):
             raise PermissionDenied('You may only manage exams for courses you are authorized to manage.')
 
     def _validate_question_ownership(self, user, questions):
@@ -769,7 +906,7 @@ class ExamViewSet(BaseViewSet):
     def perform_create(self, serializer):
         user = self.request.user
         course = serializer.validated_data.get('course')
-        if not course or not _can_manage_exam_course(user, course):
+        if not course or not _can_manage_academic_course(user, course):
             raise PermissionDenied(
                 'You may only create exams for courses you are authorized to manage.'
             )
@@ -780,7 +917,7 @@ class ExamViewSet(BaseViewSet):
         user = self.request.user
         exam = serializer.instance
         course = serializer.validated_data.get('course', exam.course)
-        if not _can_manage_exam_course(user, course):
+        if not _can_manage_academic_course(user, course):
             raise PermissionDenied('You may only update exams for courses you are authorized to manage.')
         self._validate_question_ownership(
             user,
@@ -799,8 +936,10 @@ class ExamViewSet(BaseViewSet):
         return super().partial_update(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):
+        exam = self.get_object()
         if request.user.role == 'STUDENT':
             raise PermissionDenied('Students cannot delete exams.')
+        self._require_exam_manager(request.user, exam)
         return super().destroy(request, *args, **kwargs)
 
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
@@ -837,7 +976,6 @@ class ExamViewSet(BaseViewSet):
                     student=student,
                     status='SUBMITTED',
                     answers=answers,
-                    submitted_at__gte=timezone.now() - timedelta(seconds=30),
                 ).order_by('-submitted_at').first()
                 if recent is not None:
                     return Response(
@@ -1020,6 +1158,10 @@ class GradeViewSet(BaseViewSet):
         ):
             raise PermissionDenied('Students cannot modify grade records.')
 
+        grade = self.get_object()
+        if not _can_manage_academic_course(request.user, grade.course):
+            raise PermissionDenied('You may only modify grades for courses you are authorized to manage.')
+
     def _lock_if_approved(self):
         grade = self.get_object()
         if grade.status == 'APPROVED':
@@ -1104,7 +1246,77 @@ class AttendanceRecordViewSet(BaseViewSet):
             return qs.filter(course__instructor=user)
         if user.role == 'STUDENT':
             return qs.filter(student=user)
-        return qs
+        if user.role == 'DEPARTMENT_HEAD':
+            dept = (getattr(user, 'department', None) or '').strip()
+            if not dept:
+                return qs.none()
+            return qs.filter(course__department__iexact=dept)
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN'):
+            return qs
+        return qs.none()
+
+    def _deny_students(self):
+        if self.request.user.role == 'STUDENT':
+            return Response(
+                {'error': 'Students cannot modify attendance records.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
+    def _check_course_ownership(self, course):
+        user = self.request.user
+        if not _can_manage_academic_course(user, course):
+            return Response(
+                {'error': 'You may only manage attendance records for courses you are authorized to manage.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
+    def create(self, request, *args, **kwargs):
+        denied = self._deny_students()
+        if denied:
+            return denied
+        course_id = request.data.get('course')
+        if not course_id:
+            return Response({'error': 'course is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            course = Course.objects.get(pk=course_id)
+        except (Course.DoesNotExist, ValueError, TypeError):
+            return Response({'error': 'Course not found.'}, status=status.HTTP_404_NOT_FOUND)
+        denied = self._check_course_ownership(course)
+        if denied:
+            return denied
+        return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        denied = self._deny_students()
+        if denied:
+            return denied
+        instance = self.get_object()
+        denied = self._check_course_ownership(instance.course)
+        if denied:
+            return denied
+        return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        denied = self._deny_students()
+        if denied:
+            return denied
+        instance = self.get_object()
+        denied = self._check_course_ownership(instance.course)
+        if denied:
+            return denied
+        return super().partial_update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        denied = self._deny_students()
+        if denied:
+            return denied
+        instance = self.get_object()
+        denied = self._check_course_ownership(instance.course)
+        if denied:
+            return denied
+        return super().destroy(request, *args, **kwargs)
 
 
 # ============================================================================
@@ -1116,16 +1328,6 @@ ATTENDANCE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 
 def _generate_attendance_code():
     return ''.join(secrets.choice(ATTENDANCE_CODE_ALPHABET) for _ in range(6))
-
-
-def _can_manage_course(user, course):
-    if user.role in ('ADMIN', 'REGISTRAR'):
-        return True
-    if user.role == 'INSTRUCTOR':
-        return course.instructor_id == user.id
-    if user.role == 'DEPARTMENT_HEAD':
-        return (user.department or '').strip().lower() == (course.department or '').strip().lower()
-    return False
 
 
 def _ensure_attendance_records(course):
@@ -1235,7 +1437,7 @@ class AttendanceSessionViewSet(BaseViewSet):
         except (Course.DoesNotExist, ValueError, TypeError):
             return Response({'error': 'Course not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        if not _can_manage_course(request.user, course):
+        if not _can_manage_academic_course(request.user, course):
             return Response(
                 {'error': 'You are not allowed to open attendance for this course.'},
                 status=status.HTTP_403_FORBIDDEN,
@@ -1290,7 +1492,7 @@ class AttendanceSessionViewSet(BaseViewSet):
     def close_session(self, request, pk=None):
         session = self.get_object()
 
-        if not _can_manage_course(request.user, session.course):
+        if not _can_manage_academic_course(request.user, session.course):
             return Response(
                 {'error': 'You are not allowed to close this session.'},
                 status=status.HTTP_403_FORBIDDEN,
@@ -3272,28 +3474,104 @@ class ExamMonitoringEventViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        if not user.is_authenticated:
+            return ExamMonitoringEvent.objects.none()
         if user.role == 'STUDENT':
             return ExamMonitoringEvent.objects.filter(attempt__student=user)
-        return ExamMonitoringEvent.objects.all()
+        if user.role == 'INSTRUCTOR':
+            return ExamMonitoringEvent.objects.filter(attempt__exam__course__instructor=user)
+        if user.role == 'DEPARTMENT_HEAD':
+            dept = (getattr(user, 'department', None) or '').strip()
+            if not dept:
+                return ExamMonitoringEvent.objects.none()
+            return ExamMonitoringEvent.objects.filter(attempt__exam__course__department__iexact=dept)
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN'):
+            return ExamMonitoringEvent.objects.all()
+        return ExamMonitoringEvent.objects.none()
+
+    def _event_course(self, attempt):
+        if not attempt or not getattr(attempt, 'exam', None):
+            return None
+        return attempt.exam.course
+
+    def _can_manage_event(self, user, attempt):
+        course = self._event_course(attempt)
+        if course is None:
+            return False
+        return _can_manage_academic_course(user, course)
 
     def perform_create(self, serializer):
         attempt = serializer.validated_data.get('attempt')
         if not attempt:
             raise drf_serializers.ValidationError({"attempt": "Attempt ID is required."})
-        if self.request.user.role == 'STUDENT' and attempt.student != self.request.user:
-            raise permissions.PermissionDenied("You can only log events for your own exam attempts.")
+        user = self.request.user
+        if user.role == 'STUDENT':
+            if attempt.student != user:
+                raise PermissionDenied("You can only log events for your own exam attempts.")
+        elif user.role in ('INSTRUCTOR', 'DEPARTMENT_HEAD', 'ADMIN', 'REGISTRAR', 'DEAN'):
+            if not self._can_manage_event(user, attempt):
+                raise PermissionDenied(
+                    "You can only log events for exams in courses you are authorized to manage."
+                )
+        else:
+            raise PermissionDenied("You are not authorized to create monitoring events.")
         serializer.save()
+
+    def update(self, request, *args, **kwargs):
+        return Response({'error': 'Monitoring events are immutable.'}, status=status.HTTP_403_FORBIDDEN)
+
+    def partial_update(self, request, *args, **kwargs):
+        return Response({'error': 'Monitoring events are immutable.'}, status=status.HTTP_403_FORBIDDEN)
+
+    def destroy(self, request, *args, **kwargs):
+        return Response({'error': 'Monitoring events cannot be deleted.'}, status=status.HTTP_403_FORBIDDEN)
 
     @action(detail=True, methods=['patch'], permission_classes=[permissions.IsAuthenticated])
     def review(self, request, pk=None):
         event = self.get_object()
 
-        if request.user.role == 'STUDENT':
+        user = request.user
+        if user.role == 'STUDENT':
             return Response({'error': 'Only instructors can review events.'}, status=status.HTTP_403_FORBIDDEN)
 
-        event.review_status = request.data.get('review_status', event.review_status)
-        event.is_resolved = request.data.get('is_resolved', event.is_resolved)
-        event.instructor_notes = request.data.get('instructor_notes', event.instructor_notes)
+        attempt = event.attempt
+        if user.role in ('INSTRUCTOR', 'DEPARTMENT_HEAD') and not self._can_manage_event(user, attempt):
+            return Response(
+                {'error': 'You can only review events for exams in courses you are authorized to manage.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if user.role not in ('INSTRUCTOR', 'DEPARTMENT_HEAD', 'ADMIN', 'REGISTRAR', 'DEAN'):
+            return Response({'error': 'You are not authorized to review monitoring events.'}, status=status.HTTP_403_FORBIDDEN)
+
+        review_status = request.data.get('review_status', None)
+        if review_status is not None:
+            valid_statuses = dict(ExamMonitoringEvent._meta.get_field('review_status').choices).keys()
+            if review_status not in valid_statuses:
+                raise drf_serializers.ValidationError({
+                    'review_status': f'Invalid review status. Must be one of: {", ".join(valid_statuses)}.'
+                })
+            event.review_status = review_status
+
+        is_resolved = request.data.get('is_resolved', None)
+        if is_resolved is not None:
+            if not isinstance(is_resolved, bool):
+                raise drf_serializers.ValidationError({
+                    'is_resolved': 'is_resolved must be a boolean value (true or false).'
+                })
+            event.is_resolved = is_resolved
+
+        instructor_notes = request.data.get('instructor_notes', None)
+        if instructor_notes is not None:
+            if not isinstance(instructor_notes, str):
+                raise drf_serializers.ValidationError({
+                    'instructor_notes': 'instructor_notes must be a string.'
+                })
+            if len(instructor_notes) > 2000:
+                raise drf_serializers.ValidationError({
+                    'instructor_notes': 'instructor_notes cannot exceed 2000 characters.'
+                })
+            event.instructor_notes = instructor_notes
+
         event.reviewed_by = request.user
         event.save()
 
@@ -3308,21 +3586,99 @@ class ExamMonitoringSettingViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        qs = ExamMonitoringSetting.objects.all()
+        if not user.is_authenticated:
+            return qs.none()
         if user.role == 'STUDENT':
-            return ExamMonitoringSetting.objects.all()
+            return qs.none()
         if user.role == 'INSTRUCTOR':
-            return ExamMonitoringSetting.objects.filter(exam__course__instructor=user)
-        return ExamMonitoringSetting.objects.all()
+            return qs.filter(exam__course__instructor=user)
+        if user.role == 'DEPARTMENT_HEAD':
+            dept = (getattr(user, 'department', None) or '').strip()
+            if not dept:
+                return qs.none()
+            return qs.filter(exam__course__department__iexact=dept)
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN'):
+            return qs
+        return qs.none()
+
+    def _setting_exam(self, setting=None):
+        if setting is not None:
+            return setting.exam
+        exam_id = self.request.data.get('exam')
+        if not exam_id:
+            return None
+        try:
+            return Exam.objects.get(pk=exam_id)
+        except (Exam.DoesNotExist, ValueError, TypeError):
+            return None
+
+    def _can_manage_setting(self, user, setting):
+        exam = self._setting_exam(setting)
+        if exam is None:
+            return False
+        return _can_manage_academic_course(user, exam.course)
+
+    def _deny_students(self):
+        if self.request.user.role == 'STUDENT':
+            return Response(
+                {'error': 'Students cannot access monitoring settings.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
+    def _deny_unauthorized(self, setting):
+        user = self.request.user
+        if user.role in ('ADMIN', 'REGISTRAR', 'DEAN'):
+            return None
+        if user.role in ('INSTRUCTOR', 'DEPARTMENT_HEAD') and self._can_manage_setting(user, setting):
+            return None
+        return Response(
+            {'error': 'You may only manage monitoring settings for exams in courses you are authorized to manage.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
 
     def create(self, request, *args, **kwargs):
-        if request.user.role == 'STUDENT':
-            return Response({'error': 'Students cannot modify settings.'}, status=status.HTTP_403_FORBIDDEN)
+        denied = self._deny_students()
+        if denied:
+            return denied
+        exam = self._setting_exam()
+        if exam is None:
+            return Response({'error': 'exam is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        denied = self._deny_unauthorized(None)
+        if denied:
+            return denied
         return super().create(request, *args, **kwargs)
 
     def update(self, request, *args, **kwargs):
-        if request.user.role == 'STUDENT':
-            return Response({'error': 'Students cannot modify settings.'}, status=status.HTTP_403_FORBIDDEN)
+        denied = self._deny_students()
+        if denied:
+            return denied
+        instance = self.get_object()
+        denied = self._deny_unauthorized(instance)
+        if denied:
+            return denied
         return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        denied = self._deny_students()
+        if denied:
+            return denied
+        instance = self.get_object()
+        denied = self._deny_unauthorized(instance)
+        if denied:
+            return denied
+        return super().partial_update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        denied = self._deny_students()
+        if denied:
+            return denied
+        instance = self.get_object()
+        denied = self._deny_unauthorized(instance)
+        if denied:
+            return denied
+        return super().destroy(request, *args, **kwargs)
 
 
 # ---------- FACE VERIFICATION ----------

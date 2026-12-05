@@ -291,9 +291,9 @@ class ExamSerializer(serializers.ModelSerializer):
         fields = '__all__'
         read_only_fields = ['id', 'created_at', 'updated_at', 'pushed_at']
         extra_kwargs = {
-            'is_pushed': {'required': False},
+            'is_pushed': {'read_only': True},
             'pushed_at': {'required': False, 'read_only': True},
-            'created_by': {'required': False, 'allow_blank': True, 'allow_null': True},
+            'created_by': {'read_only': True},
             'category': {'required': False, 'allow_blank': True, 'allow_null': True},
             'status': {'required': False},
         }
@@ -381,7 +381,7 @@ class ExamAttemptSerializer(serializers.ModelSerializer):
         elif self.instance is not None:
             for name in (
                 'id', 'exam', 'exam_title', 'student', 'student_name',
-                'started_at', 'answers', 'status', 'submitted_at',
+                'started_at', 'answers', 'score', 'status', 'submitted_at',
             ):
                 fields[name].read_only = True
         return fields
@@ -406,10 +406,14 @@ class ExamAttemptSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     'answers': 'Submitted exam answers cannot be changed.'
                 })
-        elif getattr(user, 'role', None) == 'INSTRUCTOR' and 'status' in self.initial_data:
-            raise serializers.ValidationError({
-                'status': 'Exam attempt status is managed by the server.'
-            })
+        elif user is not None and getattr(user, 'is_authenticated', False):
+            protected = {'score', 'status', 'student', 'exam', 'exam_title', 'student_name'}
+            supplied = protected.intersection(self.initial_data)
+            if supplied:
+                raise serializers.ValidationError({
+                    name: 'Exam attempt fields are managed by the server.'
+                    for name in supplied
+                })
         return attrs
 
     def create(self, validated_data):
@@ -493,6 +497,34 @@ class AttendanceRecordSerializer(serializers.ModelSerializer):
     class Meta:
         model = AttendanceRecord
         fields = '__all__'
+        read_only_fields = ['id', 'attendance_percentage', 'meets_minimum']
+
+    def get_fields(self):
+        fields = super().get_fields()
+        if self.instance is not None:
+            # Prevent changing student/course relationships on update.
+            for name in ('student', 'course'):
+                if name in fields:
+                    fields[name].read_only = True
+        return fields
+
+    def validate(self, attrs):
+        total = attrs.get('total_sessions')
+        attended = attrs.get('attended_sessions')
+        instance = self.instance
+        if total is None and instance is not None:
+            total = instance.total_sessions
+        if attended is None and instance is not None:
+            attended = instance.attended_sessions
+        if total is not None and total < 0:
+            raise serializers.ValidationError({'total_sessions': 'Total sessions must be >= 0.'})
+        if attended is not None and attended < 0:
+            raise serializers.ValidationError({'attended_sessions': 'Attended sessions must be >= 0.'})
+        if total is not None and attended is not None and attended > total:
+            raise serializers.ValidationError({
+                'attended_sessions': 'Attended sessions cannot exceed total sessions.',
+            })
+        return attrs
 
 
 # ---------- LIVE ATTENDANCE ----------
@@ -873,7 +905,7 @@ class ExamMonitoringEventSerializer(serializers.ModelSerializer):
     class Meta:
         model = ExamMonitoringEvent
         fields = '__all__'
-        read_only_fields = ['id', 'timestamp']
+        read_only_fields = ['id', 'timestamp', 'reviewed_by', 'review_status', 'is_resolved', 'instructor_notes', 'requires_review']
 
 
 # ✅ NEW: EXAM MONITORING SETTINGS

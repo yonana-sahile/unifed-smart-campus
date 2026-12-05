@@ -276,6 +276,14 @@ class Grade(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=('student', 'course'),
+                name='uniq_grade_student_course',
+            ),
+        ]
+
     def save(self, *args, **kwargs):
         if self.total_grade >= 90:
             self.letter_grade = 'A'
