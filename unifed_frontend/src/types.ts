@@ -395,22 +395,55 @@ export interface StudentClearance {
   stages: ClearanceDepartmentStatus[];
 }
 
+export type FacilityType =
+  | "LAB"
+  | "AUDITORIUM"
+  | "SEMINAR_ROOM"
+  | "LECTURE_HALL"
+  | "LIBRARY_CUBICLE"
+  | "CONFERENCE_ROOM"
+  | "MEETING_ROOM";
+
+export type FacilityCampus = "Tulu Awulia (Main)" | "Masha Campus";
+
+export interface Facility {
+  id: number;
+  facility_code: string;
+  name: string;
+  campus: FacilityCampus;
+  building: string;
+  room_number: string;
+  facility_type: FacilityType;
+  capacity: number;
+  is_active: boolean;
+  maintenance_until: string | null;
+  maintenance_reason: string;
+  department: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface FacilityBooking {
-  id: string;
-  facilityName: string;
-  facilityCode: string;
-  campus: "Tulu Awulia (Main)" | "Masha Campus";
-  roomType: "LAB" | "AUDITORIUM" | "SEMINAR_ROOM" | "LIBRARY_CUBICLE";
-  bookedBy: string;
-  bookedByRole: string;
+  id: number;
+  facility: number | null;
+  facility_name: string;
+  facility_code: string;
+  facility_campus: FacilityCampus;
+  requested_by: number | null;
+  requester_name: string | null;
+  approved_by: number | null;
+  approver_name: string | null;
   department: string;
   date: string;
-  startTime: string;
-  endTime: string;
+  start_time: string;
+  end_time: string;
   purpose: string;
-  status: "CONFIRMED" | "PENDING" | "CANCELLED";
-  capacity: number;
-  resourcesEquipped: string[];
+  expected_attendees: number;
+  status: "PENDING" | "APPROVED" | "REJECTED" | "CANCELLED" | "COMPLETED";
+  rejection_reason: string;
+  created_at: string;
+  updated_at: string;
+  approved_at: string | null;
 }
 
 export interface CampusAlert {

@@ -24,6 +24,7 @@ import type {
   SystemSettings,
   AIRiskPrediction,
   StudentClearance,
+  Facility,
   FacilityBooking,
   CampusAlert,
   CampusMediaPost,
@@ -352,6 +353,48 @@ const mapAttendanceSession = (s: any): AttendanceSession => ({
   isExpired: s.is_expired ?? s.isExpired ?? false,
 } as AttendanceSession);
 
+// ---------- FACILITY ----------
+const mapFacility = (f: any): Facility => ({
+  id: f.id,
+  facility_code: f.facility_code ?? f.facilityCode ?? '',
+  name: f.name ?? '',
+  campus: f.campus ?? '',
+  building: f.building ?? '',
+  room_number: f.room_number ?? f.roomNumber ?? '',
+  facility_type: f.facility_type ?? f.facilityType ?? 'LAB',
+  capacity: f.capacity ?? 0,
+  is_active: f.is_active ?? f.isActive ?? true,
+  maintenance_until: f.maintenance_until ?? f.maintenanceUntil ?? null,
+  maintenance_reason: f.maintenance_reason ?? f.maintenanceReason ?? '',
+  department: f.department ?? '',
+  created_at: f.created_at ?? f.createdAt ?? '',
+  updated_at: f.updated_at ?? f.updatedAt ?? '',
+} as Facility);
+
+// ---------- FACILITY BOOKING ----------
+const mapFacilityBooking = (b: any): FacilityBooking => ({
+  id: b.id,
+  facility: b.facility == null ? null : Number(b.facility),
+  facility_name: b.facility_name ?? b.facilityName ?? '',
+  facility_code: b.facility_code ?? b.facilityCode ?? '',
+  facility_campus: b.facility_campus ?? b.facilityCampus ?? '',
+  requested_by: b.requested_by ?? b.requestedBy ?? null,
+  requester_name: b.requester_name ?? b.requesterName ?? null,
+  approved_by: b.approved_by ?? b.approvedBy ?? null,
+  approver_name: b.approver_name ?? b.approverName ?? null,
+  department: b.department ?? '',
+  date: b.date ?? '',
+  start_time: b.start_time ?? b.startTime ?? '',
+  end_time: b.end_time ?? b.endTime ?? '',
+  purpose: b.purpose ?? '',
+  expected_attendees: b.expected_attendees ?? b.expectedAttendees ?? 0,
+  status: b.status ?? 'PENDING',
+  rejection_reason: b.rejection_reason ?? b.rejectionReason ?? '',
+  created_at: b.created_at ?? b.createdAt ?? '',
+  updated_at: b.updated_at ?? b.updatedAt ?? '',
+  approved_at: b.approved_at ?? b.approvedAt ?? null,
+} as FacilityBooking);
+
 // ---------- USERS ----------
 export const getUsers = (): Promise<User[]> => api.get('/users/').then(r => unwrapList<any>(r.data).filter(u => u && typeof u === 'object').map(mapUser));
 export const saveUsers = (users: User[]): Promise<User[]> => api.put('/users/', users).then(r => r.data);
@@ -656,12 +699,13 @@ export const deleteClearance = (id: string): Promise<void> => api.delete(`/clear
 export const updateClearanceStage = (clearanceId: string, dept: 'LIBRARY' | 'FINANCE' | 'DORMITORY' | 'DEPARTMENT_LAB' | 'REGISTRAR', status: 'CLEARED' | 'REJECTED' | 'PENDING', officerName: string, remarks?: string): Promise<StudentClearance> => api.patch(`/clearances/${numericId(clearanceId)}/stage/`, { department: dept, status, officerName, remarks }).then(r => r.data);
 
 // ---------- FACILITY BOOKINGS ----------
-export const getFacilityBookings = (): Promise<FacilityBooking[]> => api.get('/facility-bookings/').then(r => unwrapList<FacilityBooking>(r.data));
+export const getFacilityBookings = (): Promise<FacilityBooking[]> => api.get('/facility-bookings/').then(r => unwrapList<any>(r.data).map(mapFacilityBooking));
 export const saveFacilityBookings = (bookings: FacilityBooking[]): Promise<FacilityBooking[]> => api.put('/facility-bookings/', bookings).then(r => r.data);
-export const addFacilityBooking = (booking: Omit<FacilityBooking, 'id'>): Promise<FacilityBooking> => api.post('/facility-bookings/', booking).then(r => r.data);
-export const updateFacilityBooking = (id: string, patch: any): Promise<FacilityBooking> => api.patch(`/facility-bookings/${numericId(id)}/`, patch).then(r => r.data);
+export const addFacilityBooking = (booking: { facility: number; date: string; start_time: string; end_time: string; purpose: string; expected_attendees: number }): Promise<FacilityBooking> =>
+  api.post('/facility-bookings/', booking).then(r => mapFacilityBooking(r.data));
+export const updateFacilityBooking = (id: string, patch: any): Promise<FacilityBooking> => api.patch(`/facility-bookings/${numericId(id)}/`, patch).then(r => mapFacilityBooking(r.data));
 export const deleteFacilityBooking = (id: string): Promise<void> => api.delete(`/facility-bookings/${numericId(id)}/`).then(() => undefined);
-export const getFacilities = (): Promise<any[]> => api.get('/facilities/').then(r => unwrapList<any>(r.data));
+export const getFacilities = (): Promise<Facility[]> => api.get('/facilities/').then(r => unwrapList<any>(r.data).map(mapFacility));
 export const approveFacilityBooking = (id: string): Promise<any> => api.post(`/facility-bookings/${numericId(id)}/approve/`).then(r => r.data);
 export const rejectFacilityBooking = (id: string, reason: string): Promise<any> => api.post(`/facility-bookings/${numericId(id)}/reject/`, { reason }).then(r => r.data);
 export const cancelFacilityBooking = (id: string): Promise<any> => api.post(`/facility-bookings/${numericId(id)}/cancel/`).then(r => r.data);
