@@ -84,3 +84,14 @@ class IsInstructorOrManager(permissions.BasePermission):
 
         # Only Managers/Admins can edit or delete
         return request.user.role in ('MATERIAL_MANAGER', 'ADMIN')
+
+
+class CanVerifyPayment(permissions.BasePermission):
+    """
+    Only financial staff (REGISTRAR, ADMIN, FINANCE_OFFICER) can verify payments.
+    """
+
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role in (
+            'REGISTRAR', 'ADMIN', 'FINANCE_OFFICER'
+        )

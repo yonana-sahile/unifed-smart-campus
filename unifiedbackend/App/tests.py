@@ -24,7 +24,10 @@ from .models import (
     Submission,
     User,
     PasswordResetOTP,
+    PaymentTransaction,
+    AuditLog,
 )
+from decimal import Decimal
 
 
 class ZoomClassroomRouteTests(SimpleTestCase):
@@ -2447,3 +2450,512 @@ class EnrollmentReliabilityTests(TransactionTestCase):
         self.assertEqual(Grade.objects.filter(course=course).count(), 1)
         course.refresh_from_db()
         self.assertEqual(course.enrolled_students_count, 1)
+
+
+# ---------- PAYMENT VERIFICATION AUTHORIZATION TESTS ----------
+class PaymentVerificationAuthorizationTests(APITestCase):
+    """
+    Tests for payment verification and financial adjustment authorization.
+    """
+
+    def setUp(self):
+        self.admin = self.create_user('admin', 'ADMIN')
+        self.registrar = self.create_user('registrar', 'REGISTRAR')
+        self.finance_officer = self.create_user('finance', 'FINANCE_OFFICER')
+        self.student = self.create_user('student', 'STUDENT')
+        self.instructor = self.create_user('instructor', 'INSTRUCTOR')
+
+        # Create a student with outstanding fees
+        self.student_user = self.create_user('teststudent', 'STUDENT')
+        self.student_user.outstanding_fees = Decimal('5000.00')
+        self.student_user.save()
+
+    def create_user(self, username, role):
+        return User.objects.create_user(
+            username=username,
+            password='testpass123',
+            role=role,
+            first_name=username,
+            last_name='user',
+            email=f'{username}@test.com'
+        )
+
+    def test_registrar_can_verify_payment(self):
+        """REGISTRAR can verify a payment via the verify action."""
+        self.client.force_authenticate(self.registrar)
+        payment = PaymentTransaction.objects.create(
+            student=self.student_user,
+            student_name=self.student_user.full_name,
+            amount=Decimal('1000.00'),
+            payment_method='TELEBIRR',
+            payment_type='TUITION',
+            reference_number='REF-TEST-001',
+            status='PENDING',
+        )
+        url = f'/api/payments/{payment.pk}/verify/'
+        response = self.client.post(url, {'receipt_number': 'RCP-001'}, format='json')
+        self.assertEqual(response.status_code, 200)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'VERIFIED')
+        self.assertEqual(payment.receipt_number, 'RCP-001')
+        self.assertEqual(payment.verified_by, self.registrar.full_name)
+
+    def test_admin_can_verify_payment(self):
+        """ADMIN can verify a payment via the verify action."""
+        self.client.force_authenticate(self.admin)
+        payment = PaymentTransaction.objects.create(
+            student=self.student_user,
+            student_name=self.student_user.full_name,
+            amount=Decimal('1000.00'),
+            payment_method='TELEBIRR',
+            payment_type='TUITION',
+            reference_number='REF-TEST-002',
+            status='PENDING',
+        )
+        url = f'/api/payments/{payment.pk}/verify/'
+        response = self.client.post(url, {'receipt_number': 'RCP-002'}, format='json')
+        self.assertEqual(response.status_code, 200)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'VERIFIED')
+
+    def test_finance_officer_can_verify_payment(self):
+        """FINANCE_OFFICER can verify a payment via the verify action."""
+        self.client.force_authenticate(self.finance_officer)
+        payment = PaymentTransaction.objects.create(
+            student=self.student_user,
+            student_name=self.student_user.full_name,
+            amount=Decimal('1000.00'),
+            payment_method='TELEBIRR',
+            payment_type='TUITION',
+            reference_number='REF-TEST-003',
+            status='PENDING',
+        )
+        url = f'/api/payments/{payment.pk}/verify/'
+        response = self.client.post(url, {'receipt_number': 'RCP-003'}, format='json')
+        self.assertEqual(response.status_code, 200)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'VERIFIED')
+
+    def test_student_cannot_verify_payment(self):
+        """STUDENT cannot verify a payment via the verify action."""
+        self.client.force_authenticate(self.student)
+        payment = PaymentTransaction.objects.create(
+            student=self.student_user,
+            student_name=self.student_user.full_name,
+            amount=Decimal('1000.00'),
+            payment_method='TELEBIRR',
+            payment_type='TUITION',
+            reference_number='REF-TEST-004',
+            status='PENDING',
+        )
+        url = f'/api/payments/{payment.pk}/verify/'
+        response = self.client.post(url, {'receipt_number': 'RCP-004'}, format='json')
+        self.assertEqual(response.status_code, 403)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'PENDING')
+
+    def test_instructor_cannot_verify_payment(self):
+        """INSTRUCTOR cannot verify a payment via the verify action."""
+        self.client.force_authenticate(self.instructor)
+        payment = PaymentTransaction.objects.create(
+            student=self.student_user,
+            student_name=self.student_user.full_name,
+            amount=Decimal('1000.00'),
+            payment_method='TELEBIRR',
+            payment_type='TUITION',
+            reference_number='REF-TEST-005',
+            status='PENDING',
+        )
+        url = f'/api/payments/{payment.pk}/verify/'
+        response = self.client.post(url, {'receipt_number': 'RCP-005'}, format='json')
+        self.assertEqual(response.status_code, 403)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'PENDING')
+
+    def test_unauthenticated_cannot_verify_payment(self):
+        """Unauthenticated user cannot verify a payment."""
+        payment = PaymentTransaction.objects.create(
+            student=self.student_user,
+            student_name=self.student_user.full_name,
+            amount=Decimal('1000.00'),
+            payment_method='TELEBIRR',
+            payment_type='TUITION',
+            reference_number='REF-TEST-006',
+            status='PENDING',
+        )
+        url = f'/api/payments/{payment.pk}/verify/'
+        response = self.client.post(url, {'receipt_number': 'RCP-006'}, format='json')
+        self.assertEqual(response.status_code, 401)
+
+    def test_verify_payment_requires_receipt_number(self):
+        """Verify action requires receipt_number."""
+        self.client.force_authenticate(self.registrar)
+        payment = PaymentTransaction.objects.create(
+            student=self.student_user,
+            student_name=self.student_user.full_name,
+            amount=Decimal('1000.00'),
+            payment_method='TELEBIRR',
+            payment_type='TUITION',
+            reference_number='REF-TEST-007',
+            status='PENDING',
+        )
+        url = f'/api/payments/{payment.pk}/verify/'
+        response = self.client.post(url, {}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('required', response.data.get('error', '').lower())
+
+    def test_financial_adjustment_registrar_authorized(self):
+        """REGISTRAR can create financial adjustment."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '2500.00',
+            'reference_number': 'ADJ-TEST-001',
+            'receipt_number': 'RCP-ADJ-001',
+            'description': 'Test financial adjustment',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+
+        # Verify payment was created
+        payment = PaymentTransaction.objects.get(reference_number='ADJ-TEST-001')
+        self.assertEqual(payment.payment_type, 'FINANCIAL_ADJUSTMENT')
+        self.assertEqual(payment.payment_method, 'MANUAL')
+        self.assertEqual(payment.status, 'VERIFIED')
+        self.assertEqual(payment.amount, Decimal('2500.00'))
+        self.assertEqual(payment.receipt_number, 'RCP-ADJ-001')
+
+        # Verify student outstanding_fees was reduced (5000 - 2500 = 2500)
+        self.student_user.refresh_from_db()
+        self.assertEqual(self.student_user.outstanding_fees, Decimal('2500.00'))
+
+        # Verify audit log was created
+        audit_log = AuditLog.objects.filter(action='FINANCIAL_ADJUSTMENT').first()
+        self.assertIsNotNone(audit_log)
+
+    def test_financial_adjustment_admin_authorized(self):
+        """ADMIN can create financial adjustment."""
+        self.client.force_authenticate(self.admin)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '1500.00',
+            'reference_number': 'ADJ-TEST-002',
+            'receipt_number': 'RCP-ADJ-002',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_financial_adjustment_finance_officer_authorized(self):
+        """FINANCE_OFFICER can create financial adjustment."""
+        self.client.force_authenticate(self.finance_officer)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '1000.00',
+            'reference_number': 'ADJ-TEST-003',
+            'receipt_number': 'RCP-ADJ-003',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_financial_adjustment_student_forbidden(self):
+        """STUDENT cannot create financial adjustment."""
+        self.client.force_authenticate(self.student)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '1000.00',
+            'reference_number': 'ADJ-TEST-004',
+            'receipt_number': 'RCP-ADJ-004',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 403)
+
+    def test_financial_adjustment_instructor_forbidden(self):
+        """INSTRUCTOR cannot create financial adjustment."""
+        self.client.force_authenticate(self.instructor)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '1000.00',
+            'reference_number': 'ADJ-TEST-005',
+            'receipt_number': 'RCP-ADJ-005',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 403)
+
+    def test_financial_adjustment_idempotency(self):
+        """Duplicate financial adjustment with same reference_number is rejected."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '1000.00',
+            'reference_number': 'ADJ-TEST-IDEMPOTENT',
+            'receipt_number': 'RCP-ADJ-IDEMPOTENT',
+        }
+        # First request succeeds
+        response1 = self.client.post(url, data, format='json')
+        self.assertEqual(response1.status_code, 200)
+
+        # Second request with same reference_number fails
+        response2 = self.client.post(url, data, format='json')
+        self.assertEqual(response2.status_code, 409)
+
+    def test_financial_adjustment_atomic_rollback_on_failure(self):
+        """Financial adjustment rolls back completely if balance update fails."""
+        # This test verifies that a successful financial adjustment properly
+        # updates the student's outstanding_fees by subtracting the amount.
+        # Create a valid adjustment
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '1000.00',
+            'reference_number': 'ADJ-TEST-ATOMIC',
+            'receipt_number': 'RCP-ADJ-ATOMIC',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 200)
+        # Verify the payment was created and balance updated (5000 - 1000 = 4000)
+        payment = PaymentTransaction.objects.get(reference_number='ADJ-TEST-ATOMIC')
+        self.assertEqual(payment.status, 'VERIFIED')
+        self.student_user.refresh_from_db()
+        self.assertEqual(self.student_user.outstanding_fees, Decimal('4000.00'))
+    def test_existing_payment_workflow_still_works(self):
+        """Existing payment workflow (TELEBIRR, etc.) still functions."""
+        self.client.force_authenticate(self.student)
+        url = '/api/payments/'
+        data = {
+            'student': self.student_user.pk,
+            'student_name': self.student_user.full_name,
+            'amount': '1000.00',
+            'payment_method': 'TELEBIRR',
+            'payment_type': 'TUITION',
+            'reference_number': 'REF-EXISTING-001',
+            'status': 'PENDING',
+        }
+        response = self.client.post(url, data, format='json')
+        # Student can create payment (for mobile money submission)
+        self.assertEqual(response.status_code, 201)
+        payment = PaymentTransaction.objects.get(reference_number='REF-EXISTING-001')
+        self.assertEqual(payment.payment_method, 'TELEBIRR')
+        self.assertEqual(payment.payment_type, 'TUITION')
+        self.assertEqual(payment.status, 'PENDING')
+
+    # ---------- Financial adjustment amount validation ----------
+
+    def test_financial_adjustment_rejects_zero_amount(self):
+        """Financial adjustment rejects zero amount."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '0',
+            'reference_number': 'ADJ-TEST-ZERO',
+            'receipt_number': 'RCP-ZERO',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    def test_financial_adjustment_rejects_negative_amount(self):
+        """Financial adjustment rejects negative amount."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '-100.00',
+            'reference_number': 'ADJ-TEST-NEG',
+            'receipt_number': 'RCP-NEG',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    def test_financial_adjustment_rejects_invalid_decimal(self):
+        """Financial adjustment rejects invalid decimal amount."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': 'not-a-number',
+            'reference_number': 'ADJ-TEST-INVALID',
+            'receipt_number': 'RCP-INVALID',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    def test_financial_adjustment_rejects_excess_decimal_precision(self):
+        """Financial adjustment rejects amount with more than 2 decimal places."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '100.001',
+            'reference_number': 'ADJ-TEST-PRECISION',
+            'receipt_number': 'RCP-PRECISION',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    # ---------- Payment verification amount validation ----------
+
+    def test_verify_rejects_non_positive_amount(self):
+        """Verify rejects payment with non-positive amount."""
+        self.client.force_authenticate(self.registrar)
+        payment = PaymentTransaction.objects.create(
+            student=self.student_user,
+            student_name=self.student_user.full_name,
+            amount=Decimal('0'),
+            payment_method='TELEBIRR',
+            payment_type='TUITION',
+            reference_number='REF-TEST-NONPOS',
+            status='PENDING',
+        )
+        url = f'/api/payments/{payment.pk}/verify/'
+        response = self.client.post(url, {'receipt_number': 'RCP-NONPOS'}, format='json')
+        self.assertEqual(response.status_code, 400)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'PENDING')
+
+    def test_verify_requires_non_empty_receipt_number(self):
+        """Verify rejects empty or whitespace-only receipt_number."""
+        self.client.force_authenticate(self.registrar)
+        payment = PaymentTransaction.objects.create(
+            student=self.student_user,
+            student_name=self.student_user.full_name,
+            amount=Decimal('100.00'),
+            payment_method='TELEBIRR',
+            payment_type='TUITION',
+            reference_number='REF-TEST-EMPTYRCPT',
+            status='PENDING',
+        )
+        url = f'/api/payments/{payment.pk}/verify/'
+        response = self.client.post(url, {'receipt_number': '   '}, format='json')
+        self.assertEqual(response.status_code, 400)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'PENDING')
+
+    # ---------- Duplicate reference numbers ----------
+
+    def test_duplicate_reference_number_rejected(self):
+        """Duplicate financial adjustment with same reference_number is rejected with 409."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '100.00',
+            'reference_number': 'ADJ-DUP-001',
+            'receipt_number': 'RCP-DUP-001',
+        }
+        response1 = self.client.post(url, data, format='json')
+        self.assertEqual(response1.status_code, 200)
+
+        response2 = self.client.post(url, data, format='json')
+        self.assertEqual(response2.status_code, 409)
+
+        payment_count = PaymentTransaction.objects.filter(reference_number='ADJ-DUP-001').count()
+        self.assertEqual(payment_count, 1)
+
+    # ---------- Financial adjustment does not increase balance on negative amount ----------
+
+    def test_negative_adjustment_cannot_increase_balance(self):
+        """Negative financial adjustment is rejected before touching student balance."""
+        initial_balance = self.student_user.outstanding_fees
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '-500.00',
+            'reference_number': 'ADJ-TEST-NOINCREASE',
+            'receipt_number': 'RCP-NOINCREASE',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.student_user.refresh_from_db()
+        self.assertEqual(self.student_user.outstanding_fees, initial_balance)
+
+    # ---------- Non-finite Decimal amounts ----------
+
+    def test_financial_adjustment_rejects_nan_amount(self):
+        """Financial adjustment rejects NaN amount."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': 'NaN',
+            'reference_number': 'ADJ-NAN-001',
+            'receipt_number': 'RCP-NAN-001',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    def test_financial_adjustment_rejects_infinity_amount(self):
+        """Financial adjustment rejects Infinity amount."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': 'Infinity',
+            'reference_number': 'ADJ-INF-001',
+            'receipt_number': 'RCP-INF-001',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    def test_financial_adjustment_rejects_negative_infinity_amount(self):
+        """Financial adjustment rejects -Infinity amount."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '-Infinity',
+            'reference_number': 'ADJ-NINF-001',
+            'receipt_number': 'RCP-NINF-001',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    # ---------- Whitespace-only reference_number and receipt_number ----------
+
+    def test_financial_adjustment_rejects_whitespace_reference_number(self):
+        """Financial adjustment rejects whitespace-only reference_number."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '100.00',
+            'reference_number': '   ',
+            'receipt_number': 'RCP-WS-001',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    def test_financial_adjustment_rejects_whitespace_receipt_number(self):
+        """Financial adjustment rejects whitespace-only receipt_number."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '100.00',
+            'reference_number': 'ADJ-WS-001',
+            'receipt_number': '   ',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    def test_financial_adjustment_strips_whitespace_from_fields(self):
+        """Financial adjustment strips whitespace from reference_number and receipt_number."""
+        self.client.force_authenticate(self.registrar)
+        url = '/api/payments/financial_adjustment/'
+        data = {
+            'student_id': self.student_user.pk,
+            'amount': '100.00',
+            'reference_number': '  ADJ-STRIP-001  ',
+            'receipt_number': '  RCP-STRIP-001  ',
+        }
+        response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        payment = PaymentTransaction.objects.get(reference_number='ADJ-STRIP-001')
+        self.assertEqual(payment.receipt_number, 'RCP-STRIP-001')

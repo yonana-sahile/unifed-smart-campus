@@ -13,9 +13,11 @@ import {
   Globe,
   Clock,
   Plus,
-  CheckCircle2
+  CheckCircle2,
+  Download,
 } from "lucide-react";
 import { motion } from "motion/react";
+import { generateCsv, downloadCsv } from "../utils/csvExport";
 
 interface SmartCampusAlertsProps {
   user: User;
@@ -159,13 +161,54 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
         </div>
 
         {canDispatch && (
-          <button
-            onClick={() => setShowCreateModal(true)}
-            className="px-4 py-2.5 rounded-xl bg-red-500 hover:bg-red-600 text-white font-bold text-xs sm:text-sm flex items-center space-x-2 transition shadow-lg cursor-pointer"
-          >
-            <Send className="w-4 h-4" />
-            <span>Dispatch Broadcast Alert</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (alerts.length === 0) {
+                  alert("No alerts to export");
+                  return;
+                }
+                const headers = [
+                  "ID",
+                  "Title",
+                  "Message",
+                  "Category",
+                  "Severity",
+                  "Target Audience",
+                  "Sender Name",
+                  "Active Until",
+                  "Channels Sent",
+                  "Created At",
+                ];
+                const rows = alerts.map((a) => [
+                  a.id,
+                  a.title,
+                  a.message,
+                  a.category,
+                  a.severity,
+                  a.targetAudience,
+                  a.senderName,
+                  a.activeUntil,
+                  Array.isArray(a.channelsSent) ? a.channelsSent.join(';') : (a.channelsSent || ''),
+                  a.createdAt || '',
+                ]);
+                const csv = generateCsv(headers, rows, (r) => r);
+                downloadCsv(csv, `alerts-export-${new Date().toISOString().slice(0, 10)}.csv`);
+                alert(`Exported ${alerts.length} alerts to CSV`);
+              }}
+              className="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setShowCreateModal(true)}
+              className="px-4 py-2.5 rounded-xl bg-red-500 hover:bg-red-600 text-white font-bold text-xs sm:text-sm flex items-center space-x-2 transition shadow-lg cursor-pointer"
+            >
+              <Send className="w-4 h-4" />
+              <span>Dispatch Broadcast Alert</span>
+            </button>
+          </div>
         )}
       </div>
 

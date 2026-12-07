@@ -38,6 +38,7 @@ export interface DerivedNotification {
 }
 
 const STORAGE_KEY = "uscms_read_notifications_v1";
+const SYNC_KEY = "uscms_notification_sync_v1";
 
 // ---------- READ STATE ----------
 export const getReadIds = (): Set<string> => {
@@ -71,6 +72,118 @@ export const markAllRead = (ids: string[]): Set<string> => {
   ids.forEach((id) => read.add(id));
   saveReadIds(read);
   return read;
+};
+
+// ---------- BACKEND SYNC ----------
+// These functions sync read status with the backend
+// They use the CampusDatabase API and handle failures gracefully
+
+let syncInProgress = false;
+
+export async function syncReadStatusToBackend(
+  notificationIds: string[],
+  token?: string
+): Promise<{ success: boolean; synced: number; error?: string }> {
+  if (syncInProgress || notificationIds.length === 0) {
+    return { success: true, synced: 0 };
+  }
+
+  syncInProgress = true;
+  try {
+    // Import CampusDatabase dynamically to avoid circular deps
+    const { CampusDatabase } = await import("../services/api");
+
+    // Use the addAuditLog or create a direct API call
+    // Since we don't have a direct notification-read endpoint in CampusDatabase,
+    // we'll use a direct API call
+    const api = (await import("../services/api")).default;
+    const authToken = token || localStorage.getItem("uscms_token");
+
+    if (!authToken) {
+      return { success: false, synced: 0, error: "No auth token" };
+    }
+
+    const response = await api.post(
+      "/notification-reads/mark_read/",
+      { notification_ids: notificationIds },
+      { headers: { Authorization: `Bearer ${authToken}` } }
+    );
+
+    return { success: true, synced: response.data.marked_read || 0 };
+  } catch (error: any) {
+    console.warn("[notifications] Backend sync failed:", error?.message);
+    return { success: false, synced: 0, error: error?.message };
+  } finally {
+    syncInProgress = false;
+  }
+}
+
+export async function syncReadStatusFromBackend(token?: string): Promise<Set<string>> {
+  try {
+    const { CampusDatabase } = await import("../services/api");
+    const api = (await import("../services/api")).default;
+    const authToken = token || localStorage.getItem("uscms_token");
+
+    if (!authToken) {
+      return getReadIds();
+    }
+
+    const response = await api.get("/notification-reads/", {
+      headers: { Authorization: `Bearer ${authToken}` }
+    });
+
+    const backendReadIds = new Set<string>();
+    const results = response.data?.results || response.data || [];
+    for (const item of results) {
+      if (item.notification_id) {
+        backendReadIds.add(item.notification_id);
+      }
+    }
+
+    // Merge with localStorage
+    const localReadIds = getReadIds();
+    const merged = new Set([...localReadIds, ...backendReadIds]);
+    saveReadIds(merged);
+
+    return merged;
+  } catch (error) {
+    console.warn("[notifications] Failed to sync from backend:", error);
+    return getReadIds();
+  }
+}
+
+// Enhanced markRead that also attempts backend sync
+export const markReadWithSync = async (id: string, token?: string): Promise<Set<string>> => {
+  const read = markRead(id);
+  // Fire-and-forget backend sync
+  syncReadStatusToBackend([id], token).catch(() => {});
+  return read;
+};
+
+// Enhanced markAllRead that also attempts backend sync
+export const markAllReadWithSync = async (ids: string[], token?: string): Promise<Set<string>> => {
+  const read = markAllRead(ids);
+  // Fire-and-forget backend sync
+  syncReadStatusToBackend(ids, token).catch(() => {});
+  return read;
+};
+
+// Get last sync timestamp
+export const getLastSyncTime = (): number | null => {
+  try {
+    const raw = localStorage.getItem(SYNC_KEY);
+    return raw ? parseInt(raw, 10) : null;
+  } catch {
+    return null;
+  }
+};
+
+export const setLastSyncTime = (time: number) => {
+  try {
+    localStorage.setItem(SYNC_KEY, String(time));
+  } catch {
+    // ignore
+  }
 };
 
 // ---------- DERIVATION ----------

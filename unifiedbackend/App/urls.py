@@ -69,6 +69,7 @@ router.register(r'iot/devices', views.SmartIoTDeviceViewSet, basename='iot-devic
 router.register(r'iot/cameras', views.SecurityCameraFeedViewSet, basename='iot-cameras')
 router.register(r'iot/biometrics', views.BiometricAttendanceEventViewSet, basename='iot-biometrics')
 router.register(r'iot/alerts', views.IoTHardwareAlertViewSet, basename='iot-alerts')
+router.register(r'notification-reads', views.NotificationReadViewSet, basename='notification-reads')
 
 urlpatterns = [
     path('ai/chat/', views.ai_chat, name='ai-chat'),

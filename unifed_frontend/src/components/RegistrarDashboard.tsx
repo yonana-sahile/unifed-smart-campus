@@ -29,6 +29,7 @@ import {
   RefreshCw,
   Home,
   Trash2,
+  Download,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { Toaster, toast } from "sonner";
@@ -270,7 +271,7 @@ const loadData = async () => {
 
       await CampusDatabase.deleteUser(numericId);
 
-      await CampusDatabase.addAuditLog(
+      const auditLog = await CampusDatabase.addAuditLog(
         user.id,
         user.fullName,
         "REGISTRAR",
@@ -280,11 +281,20 @@ const loadData = async () => {
         `Deleted student: ${deletingStudent.fullName} (${deletingStudent.studentId || "no ID"})`
       );
 
-      toast.success("Student deleted", {
-        id: tId,
-        description: `${deletingStudent.fullName} has been removed.`,
-        duration: 4000,
-      });
+      if (!auditLog) {
+        // Audit log failed - this is a critical compliance issue
+        toast.error("Student deleted but audit log failed - compliance issue!", {
+          id: tId,
+          description: `${deletingStudent.fullName} was deleted but the audit trail could not be recorded. Contact IT immediately.`,
+          duration: 15000,
+        });
+      } else {
+        toast.success("Student deleted", {
+          id: tId,
+          description: `${deletingStudent.fullName} has been removed. Audit log recorded.`,
+          duration: 4000,
+        });
+      }
 
       setDeletingStudent(null);
       setDeleteConfirmText("");
@@ -640,12 +650,17 @@ const filteredStudents = Array.isArray(students)
       )
     );
 
+    const successfulIds: string[] = [];
     try {
-      await Promise.all(
-        target.map((g) =>
-          CampusDatabase.updateGrade(g.id, { status: "APPROVED" })
-        )
-      );
+      for (const g of target) {
+        try {
+          await CampusDatabase.updateGrade(g.id, { status: "APPROVED" });
+          successfulIds.push(g.id);
+        } catch (err) {
+          console.error(`Failed to approve grade ${g.id}:`, err);
+          throw err;
+        }
+      }
       await CampusDatabase.addAuditLog(
         user.id,
         user.fullName,
@@ -661,6 +676,15 @@ const filteredStudents = Array.isArray(students)
         duration: 4000,
       });
     } catch (error: any) {
+      if (successfulIds.length > 0) {
+        try {
+          for (const id of successfulIds) {
+            await CampusDatabase.updateGrade(id, { status: "SUBMITTED" });
+          }
+        } catch (rollbackErr) {
+          console.error("Rollback failed:", rollbackErr);
+        }
+      }
       setGrades(prevSnapshot);
       const detail = error?.response?.data
         ? JSON.stringify(error.response.data)
@@ -866,10 +890,9 @@ const navItems = [
                 <span className="text-slate-400">Week</span>
                 <span className="text-white font-mono tabular-nums">
                   {(() => {
-                    const s: any = settings;
-                    if (!s?.semester_start || !s?.semester_end) return "—";
-                    const start = new Date(s.semester_start).getTime();
-                    const end = new Date(s.semester_end).getTime();
+                    if (!settings?.semesterDates?.start || !settings?.semesterDates?.end) return "—";
+                    const start = new Date(settings.semesterDates.start).getTime();
+                    const end = new Date(settings.semesterDates.end).getTime();
                     const now = Date.now();
                     if (now < start || now > end) return "—";
                     const weeks = Math.round((end - start) / (7 * 24 * 60 * 60 * 1000));
@@ -1626,34 +1649,62 @@ const navItems = [
                             toast.info("No selected students have outstanding fees");
                             return;
                           }
-                          if (!confirm(`Clear outstanding fees for ${selected.length} student${selected.length !== 1 ? "s" : ""}?`)) return;
+                          if (!confirm(`Clear outstanding fees for ${selected.length} student${selected.length !== 1 ? "s" : ""}? This will create financial adjustment records.`)) return;
                           setBulkBusy(true);
-                          const tId = toast.loading(`Clearing fees for ${selected.length} student${selected.length !== 1 ? "s" : ""}…`);
+                          const tId = toast.loading(`Processing financial adjustments for ${selected.length} student${selected.length !== 1 ? "s" : ""}…`);
                           const prevSnapshot = students;
+                          const failedStudents: string[] = [];
+                          const successfulStudents: typeof selected = [];
                           try {
+                            for (const s of selected) {
+                              try {
+                                const amount = s.outstandingFees ?? 0;
+                                if (amount <= 0) continue;
+
+                                // Use the atomic financial adjustment endpoint
+                                const referenceNumber = `ADJ-${Date.now()}-${String(s.id).replace(/^U_/, '').padStart(6, '0')}`;
+                                const receiptNumber = `RCP-${referenceNumber}`;
+                                await CampusDatabase.createFinancialAdjustment({
+                                  student_id: String(s.id).replace(/^U_/, ''),
+                                  amount: amount,
+                                  reference_number: referenceNumber,
+                                  receipt_number: receiptNumber,
+                                  description: `Bulk financial adjustment for ${s.fullName || s.username} (${amount} ETB)`,
+                                });
+
+                                successfulStudents.push(s);
+                              } catch (err: any) {
+                                console.error(`Failed to clear fees for student ${s.id}:`, err);
+                                failedStudents.push(s.fullName || s.username || s.id);
+                              }
+                            }
+
+                            // Update local state for successful students
                             setStudents((prev) =>
                               prev.map((s) =>
-                                selectedIds.has(s.id) ? { ...s, outstandingFees: 0 } : s
+                                successfulStudents.some((ss) => ss.id === s.id)
+                                  ? { ...s, outstandingFees: 0 }
+                                  : s
                               )
                             );
-                            await Promise.all(
-                              selected.map((s) =>
-                                CampusDatabase.updateUser({
-                                  id: String(s.id).replace(/^U_/, ""),
-                                  outstanding_fees: 0,
-                                } as any)
-                              )
-                            );
-                            await CampusDatabase.addAuditLog(
-                              user.id, user.fullName, "REGISTRAR", "Bulk Clear Fees",
-                              "User", `${selected.length} students`,
-                              `Bulk cleared outstanding fees for ${selected.length} students.`
-                            );
-                            toast.success("Fees cleared", {
-                              id: tId,
-                              description: `${selected.length} student${selected.length !== 1 ? "s" : ""} updated.`,
-                              duration: 4000,
-                            });
+
+                            // Audit log is now created by the backend
+
+                            if (successfulStudents.length > 0) {
+                              toast.success("Fees cleared via financial adjustments", {
+                                id: tId,
+                                description: `${successfulStudents.length} student${successfulStudents.length !== 1 ? "s" : ""} updated. ${failedStudents.length > 0 ? `${failedStudents.length} failed.` : ''}`,
+                                duration: 5000,
+                              });
+                            }
+
+                            if (failedStudents.length > 0) {
+                              toast.error(`${failedStudents.length} student${failedStudents.length !== 1 ? "s" : ""} failed`, {
+                                description: failedStudents.join(', '),
+                                duration: 8000,
+                              });
+                            }
+
                             setSelectedIds(new Set());
                           } catch (error: any) {
                             setStudents(prevSnapshot);
@@ -2198,6 +2249,60 @@ const navItems = [
                 />
               </div>
 
+              {/* Export CSV */}
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (grades.length === 0) {
+                      toast.info("No grades to export");
+                      return;
+                    }
+                    const headers = [
+                      "Student ID",
+                      "Student Name",
+                      "Course Code",
+                      "Course Title",
+                      "Credit Hours",
+                      "Continuous Assessment",
+                      "Mid Exam",
+                      "Final Exam",
+                      "Total Grade (%)",
+                      "Letter Grade",
+                      "Grade Point",
+                      "Semester",
+                      "Status",
+                      "Comments",
+                    ];
+                    const rows = grades.map((g) => [
+                      g.studentId,
+                      g.studentName,
+                      g.courseCode,
+                      g.courseTitle,
+                      String(g.creditHours),
+                      String(g.continuousAssessmentScore),
+                      String(g.midExamScore),
+                      String(g.finalExamScore),
+                      String(g.totalGrade),
+                      g.letterGrade,
+                      String(g.gradePoint),
+                      g.semester,
+                      g.status,
+                      g.comments ?? '',
+                    ]);
+                    const { generateCsv, downloadCsv } = require('../utils/csvExport');
+                    const csv = generateCsv(headers, rows, (r) => r);
+                    downloadCsv(csv, `grades-export-${new Date().toISOString().slice(0, 10)}.csv`);
+                    toast.success(`Exported ${grades.length} grade records to CSV`);
+                  }}
+                  disabled={grades.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export CSV</span>
+                </button>
+              </div>
+
               {/* Empty state */}
               {gradeGroups.length === 0 && (
                 <div className="bg-white border border-slate-200/70 rounded-2xl py-20 text-center">
@@ -2370,6 +2475,45 @@ const navItems = [
                 <p className="text-sm text-slate-500 mt-1.5">
                   Semester dates, registration deadlines, and academic periods.
                 </p>
+              </div>
+
+              {/* Export CSV */}
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!settings) {
+                      toast.info("No calendar settings to export");
+                      return;
+                    }
+                    const headers = [
+                      "Milestone",
+                      "Date",
+                      "Description",
+                    ];
+                    const rows: string[][] = [];
+                    const s = settings;
+                    if (s.semesterDates?.start) rows.push(["Semester Start", s.semesterDates.start, "Semester begins"]);
+                    if (s.semesterDates?.end) rows.push(["Semester End", s.semesterDates.end, "Semester ends"]);
+                    if (s.registrationDeadline) rows.push(["Registration Deadline", s.registrationDeadline, "Add/drop deadline"]);
+                    if (s.addDropDeadline) rows.push(["Add/Drop Deadline", s.addDropDeadline, "Course add/drop deadline"]);
+                    if (s.gradeSubmissionDeadline) rows.push(["Grade Submission Deadline", s.gradeSubmissionDeadline, "Instructor grade submission deadline"]);
+                    if (s.examPeriodStart) rows.push(["Exam Period Start", s.examPeriodStart, "Final exams begin"]);
+                    if (rows.length === 0) {
+                      toast.info("No calendar milestones to export");
+                      return;
+                    }
+                    const { generateCsv, downloadCsv } = require('../utils/csvExport');
+                    const csv = generateCsv(headers, rows, (r) => r);
+                    downloadCsv(csv, `calendar-export-${new Date().toISOString().slice(0, 10)}.csv`);
+                    toast.success(`Exported ${rows.length} calendar milestones to CSV`);
+                  }}
+                  disabled={!settings}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export CSV</span>
+                </button>
               </div>
 
               {!settings ? (

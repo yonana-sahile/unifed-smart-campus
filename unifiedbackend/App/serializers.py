@@ -1380,3 +1380,11 @@ class IoTHardwareAlertSerializer(serializers.ModelSerializer):
         model = IoTHardwareAlert
         fields = '__all__'
         read_only_fields = ['id', 'timestamp']
+
+
+# ---------- NOTIFICATION READ ----------
+class NotificationReadSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = NotificationRead
+        fields = '__all__'
+        read_only_fields = ['id', 'read_at']

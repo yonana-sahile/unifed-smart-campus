@@ -17,6 +17,7 @@ import {
   GraduationCap,
 } from "lucide-react";
 import { motion } from "motion/react";
+import { generateCsv, downloadCsv } from "../utils/csvExport";
 
 interface SmartClearancePortalProps {
   user: User;
@@ -136,13 +137,54 @@ export function SmartClearancePortal({ user, isOfficerMode = false }: SmartClear
         </div>
 
         {activeClearance?.overallStatus === "APPROVED" && (
-          <button
-            onClick={() => setShowCertificateModal(true)}
-            className="px-4 py-2.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-bold text-xs sm:text-sm flex items-center space-x-2 transition shadow-lg cursor-pointer"
-          >
-            <Download className="w-4 h-4" />
-            <span>Download Clearance Certificate</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (clearances.length === 0) {
+                  alert("No clearances to export");
+                  return;
+                }
+                const headers = [
+                  "Clearance ID",
+                  "Student ID",
+                  "Student Name",
+                  "Program",
+                  "Academic Year",
+                  "Reason",
+                  "Initiated Date",
+                  "Overall Status",
+                  "Digital Stamp Hash",
+                  "Stages",
+                ];
+                const rows = clearances.map((c) => [
+                  c.id,
+                  c.studentId,
+                  c.studentName,
+                  c.program,
+                  String(c.academicYear),
+                  c.reason,
+                  c.initiatedDate,
+                  c.overallStatus,
+                  c.digitalStampHash || '',
+                  c.stages.map(s => `${s.department}:${s.status}`).join('; '),
+                ]);
+                const csv = generateCsv(headers, rows, (r) => r);
+                downloadCsv(csv, `clearances-export-${new Date().toISOString().slice(0, 10)}.csv`);
+                alert(`Exported ${clearances.length} clearances to CSV`);
+              }}
+              className="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setShowCertificateModal(true)}
+              className="px-4 py-2.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-bold text-xs sm:text-sm flex items-center space-x-2 transition shadow-lg cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              <span>Download Clearance Certificate</span>
+            </button>
+          </div>
         )}
       </div>
 

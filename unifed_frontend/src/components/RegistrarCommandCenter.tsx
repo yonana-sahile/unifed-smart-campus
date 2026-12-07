@@ -61,14 +61,13 @@ export function RegistrarCommandCenter({
 
   // ── Deadlines from settings (registration_deadline + semester_end) ──
   const deadlines = useMemo(() => {
-    const s: any = settings;
-    if (!s) return [];
+    if (!settings) return [];
     const out: { label: string; date: Date }[] = [];
     const push = (label: string, raw: any) => {
       if (raw) out.push({ label, date: new Date(raw) });
     };
-    push("Add / Drop Deadline", s.registration_deadline ?? s.registrationDeadline);
-    push("Semester Ends", s.semester_end);
+    push("Add / Drop Deadline", settings.registrationDeadline);
+    push("Semester Ends", settings.semesterDates?.end);
     return out
       .filter((d) => !Number.isNaN(d.date.getTime()))
       .sort((a, b) => a.date.getTime() - b.date.getTime());

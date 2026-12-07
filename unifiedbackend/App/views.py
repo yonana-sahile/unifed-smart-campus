@@ -23,10 +23,10 @@ import requests
 from django.http import HttpResponse
 from rest_framework.exceptions import NotFound
 from .camera_utils import encrypt, decrypt, is_private_ip, camera_get
+from decimal import Decimal, InvalidOperation
 
 SNAPSHOT_PATH = "/cgi-bin/snapshot.cgi?channel=1"
 CAMERA_ROLES = ("ADMIN", "MATERIAL_MANAGER")
-from django.db import transaction
 import json
 import random
 import secrets
@@ -201,6 +201,27 @@ class UserViewSet(BaseViewSet):
     def destroy(self, request, *args, **kwargs):
         if request.user.role not in ('ADMIN', 'REGISTRAR'):
             raise PermissionDenied('Only authorized account administrators may delete users.')
+
+        target = self.get_object()
+        role_hierarchy = {
+            'STUDENT': 0,
+            'INSTRUCTOR': 1,
+            'LIBRARY_STAFF': 1,
+            'FINANCE_OFFICER': 1,
+            'MATERIAL_MANAGER': 1,
+            'DEPARTMENT_HEAD': 2,
+            'DEAN': 3,
+            'REGISTRAR': 4,
+            'ADMIN': 5,
+            'AUDITOR': 3,
+        }
+
+        requester_level = role_hierarchy.get(request.user.role, 0)
+        target_level = role_hierarchy.get(target.role, 0)
+
+        if target_level >= requester_level and request.user.role != 'ADMIN':
+            raise PermissionDenied(f'Cannot delete a user with role {target.role} (equal or higher authority).')
+
         return super().destroy(request, *args, **kwargs)
 
     @action(detail=False, methods=['post'], permission_classes=[permissions.IsAuthenticated])
@@ -1212,6 +1233,14 @@ class GradeViewSet(BaseViewSet):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
+        if user.role == 'DEPARTMENT_HEAD':
+            department = (user.department or '').strip()
+            if not department or grade.course.department.strip().lower() != department.lower():
+                return Response(
+                    {'error': 'Department Heads can only approve grades for courses in their own department.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
         if grade.status == 'APPROVED':
             return Response({'error': 'This grade is already APPROVED.'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1653,13 +1682,160 @@ class PaymentTransactionViewSet(BaseViewSet):
     queryset = PaymentTransaction.objects.all()
     serializer_class = PaymentTransactionSerializer
 
-    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    def get_permissions(self):
+        if self.action in ('verify', 'financial_adjustment'):
+            return [CanVerifyPayment()]
+        return super().get_permissions()
+
+    @action(detail=True, methods=['post'])
     def verify(self, request, pk=None):
-        payment = self.get_object()
-        payment.status = 'VERIFIED'
-        payment.verified_by = request.user.full_name
-        payment.save()
-        return Response({'message': 'Payment verified'})
+        receipt_number = request.data.get('receipt_number')
+        if not receipt_number:
+            return Response({'error': 'Receipt number is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        receipt_number = str(receipt_number).strip()
+        if not receipt_number:
+            return Response({'error': 'Receipt number is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            payment = PaymentTransaction.objects.select_for_update().get(pk=pk)
+
+            if payment.amount <= 0:
+                return Response(
+                    {'error': 'Cannot verify payment with non-positive amount'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if payment.status == 'VERIFIED':
+                return Response(
+                    {'error': 'Payment is already verified', 'receipt_number': payment.receipt_number},
+                    status=status.HTTP_409_CONFLICT
+                )
+
+            student = User.objects.select_for_update().get(pk=payment.student_id)
+
+            payment.status = 'VERIFIED'
+            payment.verified_by = request.user.full_name
+            payment.receipt_number = receipt_number
+            payment.save(update_fields=['status', 'verified_by', 'receipt_number'])
+
+            if payment.payment_type == 'TUITION':
+                student.outstanding_fees = max(Decimal('0'), student.outstanding_fees - payment.amount)
+            elif payment.payment_type == 'COST_SHARING':
+                student.cost_sharing_balance = max(Decimal('0'), student.cost_sharing_balance - payment.amount)
+            student.save(update_fields=['outstanding_fees', 'cost_sharing_balance'])
+
+            AuditLog.objects.create(
+                user=request.user,
+                user_name=request.user.full_name,
+                user_role=request.user.role,
+                action='PAYMENT_VERIFIED',
+                entity_type='PaymentTransaction',
+                entity_id=str(payment.id),
+                description=f'Payment verified for {student.full_name} ({payment.payment_type})',
+            )
+
+        return Response({'message': 'Payment verified', 'receipt_number': receipt_number})
+
+    @action(detail=False, methods=['post'])
+    def financial_adjustment(self, request):
+        """
+        Create and verify a financial adjustment payment in a single atomic transaction.
+        Updates student's outstanding_fees and creates audit log.
+        Expected payload:
+        {
+            "student_id": "<numeric_user_id>",
+            "amount": <decimal>,
+            "reference_number": "<unique_ref>",
+            "receipt_number": "<receipt_num>",
+            "description": "<audit_description>"
+        }
+        """
+        student_id = request.data.get('student_id')
+        amount = request.data.get('amount')
+        reference_number = request.data.get('reference_number')
+        receipt_number = request.data.get('receipt_number')
+        description = request.data.get('description', 'Financial adjustment')
+
+        if not all([student_id, amount, reference_number, receipt_number]):
+            return Response(
+                {'error': 'student_id, amount, reference_number, and receipt_number are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        reference_number = str(reference_number).strip()
+        receipt_number = str(receipt_number).strip()
+        if not reference_number or not receipt_number:
+            return Response(
+                {'error': 'reference_number and receipt_number must not be empty'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            amount = Decimal(str(amount))
+        except (TypeError, ValueError, InvalidOperation):
+            return Response({'error': 'Invalid amount'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not amount.is_finite():
+            return Response({'error': 'Amount must be a finite number'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if amount <= 0:
+            return Response({'error': 'Amount must be positive'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if amount.as_tuple().exponent < -2:
+            return Response(
+                {'error': 'Amount exceeds supported decimal precision (2 decimal places)'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            with transaction.atomic():
+                student = User.objects.select_for_update().get(pk=student_id, role='STUDENT')
+
+                try:
+                    with transaction.atomic():
+                        payment = PaymentTransaction.objects.create(
+                            student=student,
+                            student_name=student.full_name,
+                            amount=amount,
+                            payment_method='MANUAL',
+                            payment_type='FINANCIAL_ADJUSTMENT',
+                            reference_number=reference_number,
+                            status='VERIFIED',
+                            receipt_number=receipt_number,
+                            verified_by=request.user.full_name,
+                        )
+                except IntegrityError:
+                    return Response(
+                        {'error': 'Financial adjustment with this reference number already exists'},
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                student.outstanding_fees = max(Decimal('0'), student.outstanding_fees - amount)
+                student.save(update_fields=['outstanding_fees'])
+
+                AuditLog.objects.create(
+                    user=request.user,
+                    user_name=request.user.full_name,
+                    user_role=request.user.role,
+                    action='FINANCIAL_ADJUSTMENT',
+                    entity_type='PaymentTransaction',
+                    entity_id=str(payment.id),
+                    description=description,
+                )
+
+                return Response({
+                    'message': 'Financial adjustment completed',
+                    'payment': PaymentTransactionSerializer(payment).data
+                })
+
+        except User.DoesNotExist:
+            return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception as e:
+            return Response(
+                {'error': f'Financial adjustment failed: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
 
 
 # ---------- SCHOLARSHIP ----------
@@ -4575,3 +4751,36 @@ class IoTHardwareAlertViewSet(BaseViewSet):
         alert.acknowledgedBy = request.user.full_name
         alert.save()
         return Response({'status': 'Alert acknowledged'})
+
+
+# ---------- NOTIFICATION READ ----------
+class NotificationReadViewSet(BaseViewSet):
+    serializer_class = NotificationReadSerializer
+
+    def get_queryset(self):
+        return NotificationRead.objects.filter(user=self.request.user)
+
+    @action(detail=False, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    def mark_read(self, request):
+        notification_ids = request.data.get('notification_ids', [])
+        if not notification_ids:
+            return Response({'error': 'notification_ids required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        created = 0
+        for nid in notification_ids:
+            obj, was_created = NotificationRead.objects.get_or_create(
+                user=request.user,
+                notification_id=nid
+            )
+            if was_created:
+                created += 1
+
+        return Response({'marked_read': created, 'total': len(notification_ids)})
+
+    @action(detail=False, methods=['get'], permission_classes=[permissions.IsAuthenticated])
+    def unread_count(self, request):
+        # This is a placeholder - actual unread count depends on derived notifications
+        # For now, return total notifications minus read ones
+        # In a real implementation, you'd derive notifications and subtract read ones
+        read_ids = set(NotificationRead.objects.filter(user=request.user).values_list('notification_id', flat=True))
+        return Response({'read_count': len(read_ids)})

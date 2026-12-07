@@ -283,8 +283,8 @@ export interface PaymentTransaction {
   studentId: string;
   studentName: string;
   amount: number;
-  paymentMethod: "TELEBIRR" | "CBE_BIRR" | "AWASH_BANK" | "DIRECT_DEPOSIT";
-  paymentType: "TUITION" | "COST_SHARING" | "DORMITORY" | "ID_CARD" | "REGISTRATION";
+  paymentMethod: "TELEBIRR" | "CBE_BIRR" | "AWASH_BANK" | "BANK_TRANSFER" | "MANUAL";
+  paymentType: "TUITION" | "COST_SHARING" | "DORMITORY" | "ID_CARD" | "REGISTRATION" | "FINANCIAL_ADJUSTMENT";
   referenceNumber: string;
   status: "VERIFIED" | "PENDING" | "REJECTED";
   receiptNumber: string;

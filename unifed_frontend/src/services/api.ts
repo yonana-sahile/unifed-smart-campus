@@ -395,6 +395,42 @@ const mapFacilityBooking = (b: any): FacilityBooking => ({
   approved_at: b.approved_at ?? b.approvedAt ?? null,
 } as FacilityBooking);
 
+// ---------- CLEARANCE ----------
+const mapClearance = (c: any): StudentClearance => ({
+  id: String(c.id),
+  studentId: String(c.student ?? c.studentId ?? ''),
+  studentName: c.student_name ?? c.studentName ?? '',
+  program: c.program ?? '',
+  academicYear: c.academic_year ?? c.academicYear ?? 0,
+  reason: c.reason ?? 'GRADUATION',
+  initiatedDate: c.initiated_date ?? c.initiatedDate ?? '',
+  overallStatus: c.overall_status ?? c.overallStatus ?? 'IN_PROGRESS',
+  digitalStampHash: c.digital_stamp_hash ?? c.digitalStampHash ?? undefined,
+  stages: (c.stages || []).map((s: any) => ({
+    department: s.department ?? '',
+    status: s.status ?? 'PENDING',
+    officerName: s.officer_name ?? s.officerName ?? '',
+    clearedAt: s.cleared_at ?? s.clearedAt ?? undefined,
+    remarks: s.remarks ?? undefined,
+    duesAmount: s.dues_amount ?? s.duesAmount ?? undefined,
+  })),
+} as StudentClearance);
+
+// ---------- PAYMENT ----------
+const mapPayment = (p: any): PaymentTransaction => ({
+  id: String(p.id),
+  studentId: String(p.student ?? p.studentId ?? ''),
+  studentName: p.student_name ?? p.studentName ?? '',
+  amount: Number(p.amount ?? 0),
+  paymentMethod: p.payment_method ?? p.paymentMethod ?? 'MANUAL',
+  paymentType: p.payment_type ?? p.paymentType ?? 'FINANCIAL_ADJUSTMENT',
+  referenceNumber: p.reference_number ?? p.referenceNumber ?? '',
+  status: p.status ?? 'PENDING',
+  receiptNumber: p.receipt_number ?? p.receiptNumber ?? '',
+  timestamp: p.timestamp ?? new Date().toISOString(),
+  verifiedBy: p.verified_by ?? p.verifiedBy ?? undefined,
+} as PaymentTransaction);
+
 // ---------- USERS ----------
 export const getUsers = (): Promise<User[]> => api.get('/users/').then(r => unwrapList<any>(r.data).filter(u => u && typeof u === 'object').map(mapUser));
 export const saveUsers = (users: User[]): Promise<User[]> => api.put('/users/', users).then(r => r.data);
@@ -559,11 +595,21 @@ export const updateLibraryResource = (id: string, patch: any): Promise<LibraryRe
 export const deleteLibraryResource = (id: string): Promise<void> => api.delete(`/library-resources/${numericId(id, 'LIB_')}/`).then(() => undefined);
 
 // ---------- PAYMENTS ----------
-export const getPayments = (): Promise<PaymentTransaction[]> => api.get('/payments/').then(r => unwrapList<PaymentTransaction>(r.data));
+export const getPayments = (): Promise<PaymentTransaction[]> => api.get('/payments/').then(r => unwrapList<any>(r.data).map(mapPayment));
 export const savePayments = (payments: PaymentTransaction[]): Promise<PaymentTransaction[]> => api.put('/payments/', payments).then(r => r.data);
-export const addPayment = (payload: any): Promise<PaymentTransaction> => api.post('/payments/', payload).then(r => r.data);
-export const updatePayment = (id: string, patch: any): Promise<PaymentTransaction> => api.patch(`/payments/${numericId(id, 'PAY_')}/`, patch).then(r => r.data);
+export const addPayment = (payload: any): Promise<PaymentTransaction> => api.post('/payments/', payload).then(r => mapPayment(r.data));
+export const updatePayment = (id: string, patch: any): Promise<PaymentTransaction> => api.patch(`/payments/${numericId(id, 'PAY_')}/`, patch).then(r => mapPayment(r.data));
 export const deletePayment = (id: string): Promise<void> => api.delete(`/payments/${numericId(id, 'PAY_')}/`).then(() => undefined);
+export const verifyPayment = (id: string, receiptNumber: string): Promise<PaymentTransaction> =>
+  api.post(`/payments/${numericId(id, 'PAY_')}/verify/`, { receipt_number: receiptNumber }).then(r => mapPayment(r.data));
+export const createFinancialAdjustment = (payload: {
+  student_id: string;
+  amount: number;
+  reference_number: string;
+  receipt_number: string;
+  description?: string;
+}): Promise<PaymentTransaction> =>
+  api.post('/payments/financial_adjustment/', payload).then(r => mapPayment(r.data.payment));
 
 // ---------- SCHOLARSHIPS ----------
 export const getScholarships = (): Promise<Scholarship[]> => api.get('/scholarships/').then(r => unwrapList<Scholarship>(r.data));
@@ -643,10 +689,29 @@ export const getAuditLogs = (): Promise<AuditLog[]> => api.get('/audit-logs/').t
 export const saveAuditLogs = (logs: AuditLog[]): Promise<AuditLog[]> => api.put('/audit-logs/', logs).then(r => r.data);
 
 // ---------- SETTINGS ----------
+const mapSystemSettings = (s: any): SystemSettings => ({
+  semesterDates: {
+    start: s.semester_start ?? s.semesterStart ?? '',
+    end: s.semester_end ?? s.semesterEnd ?? '',
+  },
+  registrationDeadline: s.registration_deadline ?? s.registrationDeadline ?? '',
+  examPeriod: {
+    start: s.exam_start ?? s.examStart ?? '',
+    end: s.exam_end ?? s.examEnd ?? '',
+  },
+  gradingScale: {
+    A: s.grade_a_threshold ?? s.gradeAThreshold ?? 90,
+    B: s.grade_b_threshold ?? s.gradeBThreshold ?? 80,
+    C: s.grade_c_threshold ?? s.gradeCThreshold ?? 70,
+    D: s.grade_d_threshold ?? s.gradeDThreshold ?? 60,
+  },
+  academicYearFrozen: s.academic_year_frozen ?? s.academicYearFrozen ?? false,
+} as SystemSettings);
+
 export const getSettings = (): Promise<SystemSettings> => api.get('/settings/').then(r => {
   const raw = r.data;
-  if (raw && Array.isArray(raw.results)) return raw.results[0] ?? raw;
-  return raw;
+  const settings = Array.isArray(raw.results) ? raw.results[0] : raw;
+  return settings ? mapSystemSettings(settings) : null;
 });
 export const saveSettings = (settings: SystemSettings): Promise<SystemSettings> => api.put('/settings/', settings).then(r => r.data);
 export const updateSettings = (id: string, patch: any): Promise<SystemSettings> => api.patch(`/settings/${numericId(id)}/`, patch).then(r => r.data);
@@ -691,12 +756,12 @@ export const addAuditLog = async (userId: string, userName: string, userRole: st
 };
 
 // ---------- CLEARANCES ----------
-export const getClearances = (): Promise<StudentClearance[]> => api.get('/clearances/').then(r => unwrapList<StudentClearance>(r.data));
+export const getClearances = (): Promise<StudentClearance[]> => api.get('/clearances/').then(r => unwrapList<any>(r.data).map(mapClearance));
 export const saveClearances = (clearances: StudentClearance[]): Promise<StudentClearance[]> => api.put('/clearances/', clearances).then(r => r.data);
 export const addClearance = (payload: any): Promise<StudentClearance> => api.post('/clearances/', payload).then(r => r.data);
-export const updateClearance = (id: string, patch: any): Promise<StudentClearance> => api.patch(`/clearances/${numericId(id)}/`, patch).then(r => r.data);
+export const updateClearance = (id: string, patch: any): Promise<StudentClearance> => api.patch(`/clearances/${numericId(id)}/`, patch).then(r => mapClearance(r.data));
 export const deleteClearance = (id: string): Promise<void> => api.delete(`/clearances/${numericId(id)}/`).then(() => undefined);
-export const updateClearanceStage = (clearanceId: string, dept: 'LIBRARY' | 'FINANCE' | 'DORMITORY' | 'DEPARTMENT_LAB' | 'REGISTRAR', status: 'CLEARED' | 'REJECTED' | 'PENDING', officerName: string, remarks?: string): Promise<StudentClearance> => api.patch(`/clearances/${numericId(clearanceId)}/stage/`, { department: dept, status, officerName, remarks }).then(r => r.data);
+export const updateClearanceStage = (clearanceId: string, dept: 'LIBRARY' | 'FINANCE' | 'DORMITORY' | 'DEPARTMENT_LAB' | 'REGISTRAR', status: 'CLEARED' | 'REJECTED' | 'PENDING', officerName: string, remarks?: string): Promise<StudentClearance> => api.patch(`/clearances/${numericId(clearanceId)}/stage/`, { department: dept, status, officerName, remarks }).then(r => mapClearance(r.data));
 
 // ---------- FACILITY BOOKINGS ----------
 export const getFacilityBookings = (): Promise<FacilityBooking[]> => api.get('/facility-bookings/').then(r => unwrapList<any>(r.data).map(mapFacilityBooking));
@@ -1323,7 +1388,7 @@ export const CampusDatabase = {
   getLibraryResources, saveLibraryResources, addLibraryResource, updateLibraryResource, deleteLibraryResource,
 
   // Payments
-  getPayments, savePayments, addPayment, updatePayment, deletePayment,
+  getPayments, savePayments, addPayment, updatePayment, deletePayment, verifyPayment, createFinancialAdjustment,
 
   // Scholarships
   getScholarships, saveScholarships, addScholarship, updateScholarship, deleteScholarship,

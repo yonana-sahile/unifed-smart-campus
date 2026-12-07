@@ -509,6 +509,7 @@ class PaymentTransaction(models.Model):
         ('CBE_BIRR', 'CBE Birr'),
         ('AWASH_BANK', 'Awash Bank'),
         ('BANK_TRANSFER', 'Bank Transfer'),
+        ('MANUAL', 'Manual Entry'),
     )
     PAYMENT_TYPE_CHOICES = (
         ('TUITION', 'Tuition'),
@@ -516,6 +517,7 @@ class PaymentTransaction(models.Model):
         ('DORMITORY', 'Dormitory'),
         ('ID_CARD', 'ID Card'),
         ('REGISTRATION', 'Registration'),
+        ('FINANCIAL_ADJUSTMENT', 'Financial Adjustment'),
     )
     STATUS_CHOICES = (
         ('VERIFIED', 'Verified'),
@@ -1610,5 +1612,19 @@ class IoTHardwareAlert(models.Model):
     acknowledgedBy = models.CharField(max_length=255, blank=True, null=True)
     autoActionTaken = models.CharField(max_length=255, blank=True, null=True)
 
+
+# ---------- NOTIFICATION READ STATUS ----------
+class NotificationRead(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='notification_reads')
+    notification_id = models.CharField(max_length=255)
+    read_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('user', 'notification_id')
+        indexes = [
+            models.Index(fields=['user', 'notification_id']),
+            models.Index(fields=['user', 'read_at']),
+        ]
+
     def __str__(self):
-        return f"{self.severity} - {self.title}"
+        return f"{self.user.username} - {self.notification_id}"
