@@ -13,12 +13,44 @@ from .models import *
 from .serializers import *
 from .permissions import *
 import requests
-from django.http import HttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 from rest_framework.exceptions import NotFound
-from .camera_utils import encrypt, decrypt, is_private_ip, camera_get
+from .camera_utils import encrypt, decrypt, is_private_ip, camera_get, camera_stream
 
 SNAPSHOT_PATH = "/cgi-bin/snapshot.cgi?channel=1"
 CAMERA_ROLES = ("ADMIN", "MATERIAL_MANAGER")
+
+
+# ---------- QUERY-STRING JWT AUTH (for <img src> MJPEG streams) ----------
+from rest_framework.authentication import BaseAuthentication
+from rest_framework.exceptions import AuthenticationFailed
+from rest_framework_simplejwt.authentication import JWTAuthentication
+from rest_framework_simplejwt.tokens import AccessToken as _AccessToken
+from django.contrib.auth import get_user_model as _get_user_model
+
+
+class QueryStringJWTAuth(BaseAuthentication):
+    """
+    Accept ``?token=<access_token>`` in the query string.
+
+    Needed because <img src="..."> tags cannot send an Authorization header.
+    Only used by the ``video_stream`` action — every other endpoint still
+    uses the default JWTAuthentication from settings.
+    """
+
+    def authenticate(self, request):
+        token = request.query_params.get("token")
+        if not token:
+            return None  # let the next auth class try (Bearer header path)
+
+        try:
+            validated = _AccessToken(token)
+            user = _get_user_model().objects.get(id=validated["user_id"])
+            return (user, validated)
+        except Exception as exc:
+            raise AuthenticationFailed(f"Invalid stream token: {exc}")
+
+
 from django.db import transaction
 import json
 import random
@@ -2481,6 +2513,78 @@ class SmartIoTDeviceViewSet(BaseViewSet):
         resp = HttpResponse(r.content, content_type='image/jpeg')
         resp['Cache-Control'] = 'no-store'
         return resp
+
+    @action(
+        detail=True,
+        methods=['get'],
+        authentication_classes=[QueryStringJWTAuth, JWTAuthentication],
+    )
+    def video_stream(self, request, pk=None):
+        """
+        Real-time MJPEG proxy for Dahua cameras.
+
+        Browser uses it via:
+            <img src="/api/iot/devices/{id}/video_stream/?token=<access_token>">
+
+        Auth: accepts either `?token=<jwt>` (for <img>) or the normal
+        `Authorization: Bearer <jwt>` header (for curl / debugging).
+        Only ADMIN and MATERIAL_MANAGER can view streams.
+        """
+        if request.user.role not in CAMERA_ROLES:
+            return Response({'error': 'Not authorized'}, status=403)
+
+        device = self.get_object()
+        if device.deviceType != 'SECURITY_CAMERA':
+            return Response({'error': 'Not a camera device'}, status=400)
+
+        if not device.cameraUsernameEnc or not device.cameraPasswordEnc:
+            return Response({'error': 'No camera credentials saved for this device.'}, status=400)
+
+        if not is_private_ip(str(device.ipAddress)):
+            return Response({'error': 'Invalid camera IP.'}, status=400)
+
+        try:
+            upstream = camera_stream(
+                str(device.ipAddress),
+                decrypt(device.cameraUsernameEnc),
+                decrypt(device.cameraPasswordEnc),
+            )
+
+            if upstream.status_code != 200:
+                upstream.close()
+                return Response(
+                    {'error': f'Camera returned HTTP {upstream.status_code}'},
+                    status=502,
+                )
+
+            def event_stream():
+                try:
+                    for chunk in upstream.iter_content(chunk_size=8192):
+                        if chunk:
+                            yield chunk
+                except Exception as exc:
+                    print(f"[video_stream] stream error: {type(exc).__name__}: {exc}")
+                finally:
+                    upstream.close()
+
+            response = StreamingHttpResponse(
+                event_stream(),
+                content_type='multipart/x-mixed-replace; boundary=--jpgboundary',
+            )
+            response['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+            response['Pragma'] = 'no-cache'
+            response['Expires'] = '0'
+            response['X-Accel-Buffering'] = 'no'  # nginx: don't buffer MJPEG
+            return response
+
+        except requests.exceptions.RequestException as exc:
+            return Response(
+                {'error': f'Camera offline: {exc}'},
+                status=502,
+            )
+        except Exception as exc:
+            return Response({'error': str(exc)}, status=500)
+
 
 class SecurityCameraFeedViewSet(BaseViewSet):
     queryset = SecurityCameraFeed.objects.all().order_by('-id')
