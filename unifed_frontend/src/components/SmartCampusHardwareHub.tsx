@@ -8,6 +8,7 @@ import {
 } from "../types";
 import { CampusDatabase } from "../services/api";
 import { EthiopianFlag, UniversitySeal } from "./UniversityHeader";
+import { UniversalHardwarePanel } from "./UniversalHardwarePanel";
 import {
   Cpu,
   Video,
@@ -47,7 +48,7 @@ interface SmartCampusHardwareHubProps {
 
 export function SmartCampusHardwareHub({ user }: SmartCampusHardwareHubProps) {
   const [activeSubTab, setActiveSubTab] = useState<
-    "CAMERAS" | "TELEMETRY" | "BIOMETRIC" | "ALERTS" | "SIMULATOR"
+    "CAMERAS" | "TELEMETRY" | "BIOMETRIC" | "ALERTS" | "SIMULATOR" | "UNIVERSAL"
   >("CAMERAS");
 
   // ✅ FIXED: Initialize with empty arrays, not Promises
@@ -278,6 +279,18 @@ export function SmartCampusHardwareHub({ user }: SmartCampusHardwareHubProps) {
           >
             <Bell className="w-4 h-4" />
             Edge Hardware Alerts ({alerts.filter((a) => !a.isAcknowledged).length})
+          </button>
+
+          <button
+            onClick={() => setActiveSubTab("UNIVERSAL")}
+            className={`px-3.5 py-1.5 rounded-lg transition-all flex items-center gap-2 ${
+              activeSubTab === "UNIVERSAL"
+                ? "bg-emerald-600 text-white shadow-sm"
+                : "text-emerald-300 hover:text-white hover:bg-slate-800"
+            }`}
+          >
+            <Server className="w-4 h-4" />
+            Device Connector
           </button>
 
           <button
@@ -741,6 +754,9 @@ export function SmartCampusHardwareHub({ user }: SmartCampusHardwareHubProps) {
           </div>
         </div>
       )}
+
+      {/* TAB 6: UNIVERSAL DEVICE CONNECTOR */}
+      {activeSubTab === "UNIVERSAL" && <UniversalHardwarePanel />}
 
       {/* FULLSCREEN CAMERA MODAL */}
       <AnimatePresence>
