@@ -144,9 +144,11 @@ EXTRA_CORS_ORIGINS = os.getenv('CORS_ALLOWED_ORIGINS', '')
 if EXTRA_CORS_ORIGINS:
     CORS_ALLOWED_ORIGINS.extend([origin.strip() for origin in EXTRA_CORS_ORIGINS.split(',') if origin.strip()])
 
-# ✅ ADDED: Allow custom headers (X-API-Key) for external integrations
+# ✅ ADDED: Allow custom headers (X-API-Key, gateway/device headers) for external integrations
 CORS_ALLOW_HEADERS = list(default_headers) + [
     'x-api-key',
+    'x-gateway-key',
+    'x-device-token',
 ]
 
 CSRF_TRUSTED_ORIGINS = [
@@ -154,7 +156,7 @@ CSRF_TRUSTED_ORIGINS = [
     "http://127.0.0.1:5173",
     "http://frontend:5173",
     "https://unifed-smart-campus.onrender.com",
-     "https://unifed-smart-campus-2.onrender.com", 
+    "https://unifed-smart-campus-2.onrender.com",
     "https://*.onrender.com",
     "https://*.vercel.app",
 ]
@@ -190,6 +192,7 @@ SIMPLE_JWT = {
 }
 
 AUTH_USER_MODEL = 'App.User'
+
 # ==============================================================================
 # EMAIL CONFIGURATION (Real Gmail SMTP)
 # ==============================================================================
@@ -200,10 +203,10 @@ EMAIL_USE_TLS = False          # 👈 Must be False
 EMAIL_USE_SSL = True           # 👈 Must be True for port 465
 
 # 👇 CHANGE THIS to your real Gmail address
-EMAIL_HOST_USER = 'tadessemersha2025@gmail.com' 
+EMAIL_HOST_USER = 'tadessemersha2025@gmail.com'
 
 # 👇 CHANGE THIS to the 16-letter App Password (remove spaces)
-EMAIL_HOST_PASSWORD = 'ndqwmouekpymgchv' 
+EMAIL_HOST_PASSWORD = 'ndqwmouekpymgchv'
 
 DEFAULT_FROM_EMAIL = f'Unified Smart Campus <{EMAIL_HOST_USER}>'
 ADMINS = [('Tadesse', 'tadessemersha2025@gmail.com')]
@@ -233,4 +236,18 @@ LOGGING = {
         },
     },
 }
+
 CAMERA_CRED_KEY = os.environ["CAMERA_CRED_KEY"]
+
+IOT_GATEWAY_KEY = os.getenv('IOT_GATEWAY_KEY', '')
+
+MQTT_BROKER_HOST = os.getenv('MQTT_BROKER_HOST', '127.0.0.1')
+MQTT_BROKER_PORT = int(os.getenv('MQTT_BROKER_PORT', '1883'))
+MQTT_BROKER_USERNAME = os.getenv('MQTT_BROKER_USERNAME', '')
+MQTT_BROKER_PASSWORD = os.getenv('MQTT_BROKER_PASSWORD', '')
+MQTT_TOPIC_PREFIX = os.getenv('MQTT_TOPIC_PREFIX', 'mau/campus/')
+MQTT_USE_TLS = os.getenv('MQTT_USE_TLS', 'false').lower() == 'true'
+MQTT_CA_CERT = os.getenv('MQTT_CA_CERT') or None
+
+# Optional RTSP relay URL used by the adapters health check
+RTSP_RELAY_URL = os.getenv('RTSP_RELAY_URL') or None
