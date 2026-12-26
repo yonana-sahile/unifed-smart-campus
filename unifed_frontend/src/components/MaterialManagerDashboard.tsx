@@ -22,7 +22,6 @@ import {
 import { CampusDatabase } from "../services/api";
 import { UniversityTopBar, AcademicFooter, EthiopianFlag, UniversitySeal } from "./UniversityHeader";
 // import { SmartCampusAlerts } from "./SmartCampusAlerts";
-import { SmartCampusHardwareHub } from "./SmartCampusHardwareHub";
 import { InterStoreTransfersTab } from "./mms/InterStoreTransfersTab";
 import { PropertyReturnsTab } from "./mms/PropertyReturnsTab";
 import { CampusGatePassTab } from "./mms/CampusGatePassTab";
@@ -34,7 +33,7 @@ import { AssetDisposalTab } from "./mms/AssetDisposalTab";
 import { ChemicalSafetyTab } from "./mms/ChemicalSafetyTab";
 import { StockBinCardTab } from "./mms/StockBinCardTab";
 import { DepartmentBudgetsTab } from "./mms/DepartmentBudgetsTab";
-import { SecurityCameraFeed } from "./mms/SecurityCameraFeed";
+import { HardwareHubTab } from "./mms/HardwareHubTab";
 import {
   Package,
   Boxes,
@@ -1962,31 +1961,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 8: FIXED ASSET HARDWARE & IOT DEVICES TELEMETRY          */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "hardware_iot" && (
-          <div className="space-y-6">
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4.5 text-white flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-md">
-              <div className="space-y-1">
-                <div className="flex items-center space-x-2.5">
-                  <Cctv className="w-5 h-5 text-amber-400" />
-                  <h3 className="font-bold text-sm text-slate-100">
-                    Property Administration · Fixed Asset Physical Hardware & IoT Telemetry
-                  </h3>
-                </div>
-                <p className="text-xs text-slate-400 max-w-2xl">
-                  Unified institutional surveillance cameras, turnstiles, biometric scanners, and IoT environmental micro-sensors registered as capital university property. Real-time RTSP AI video streams, telemetry sensors, and automated safety relays.
-                </p>
-              </div>
-              <div className="flex items-center space-x-2 shrink-0">
-                <span className="text-[11px] font-mono px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-300 font-bold border border-emerald-500/30">
-                  ● ACTIVE HARDWARE ASSETS
-                </span>
-              </div>
-            </div>
-
-            <SmartCampusHardwareHub user={user} />
-            <SecurityCameraFeed />
-          </div>
-        )}
+        {activeTab === "hardware_iot" && <HardwareHubTab user={user} />}
       </div>
 
       {/* ------------------------------------------------------------- */}
@@ -2644,100 +2619,121 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                   </button>
                   <button
                     onClick={() => setActiveVoucherRequisition(null)}
-                    className="p-1 rounded-lg text-slate-400 hover:text-white"
+                    className="p-1 rounded-lg text-slate-300 hover:text-white hover:bg-white/10"
                   >
-                    <X className="w-5 h-5" />
+                    <X className="w-4 h-4" />
                   </button>
                 </div>
               </div>
 
-              {/* Printable Document Body */}
-              <div className="p-8 space-y-6 max-h-[75vh] overflow-y-auto text-xs font-serif">
-                {/* Ministry & University Official Header */}
-                <div className="text-center space-y-1 border-b-2 border-slate-900 pb-4">
-                  <div className="flex items-center justify-center space-x-3 mb-2">
-                    <EthiopianFlag className="w-7 h-4.5 rounded-xs" />
+              {/* Voucher Body */}
+              <div className="p-6 space-y-4 max-h-[72vh] overflow-y-auto bg-white">
+                {/* Institutional Header */}
+                <div className="border-b-2 border-slate-300 pb-3 flex items-start justify-between">
+                  <div className="flex items-center space-x-3">
                     <UniversitySeal className="w-12 h-12" />
+                    <div>
+                      <h4 className="font-bold text-slate-900 text-sm">
+                        Mattu University (MAU)
+                      </h4>
+                      <p className="text-[11px] text-slate-600">
+                        Property Administration & Store Directorate
+                      </p>
+                      <p className="text-[10px] text-slate-500 font-serif">
+                        የንብረት አስተዳደርና መዝገብ ክፍል · ማቱ ዩኒቨርሲቲ
+                      </p>
+                    </div>
                   </div>
-                  <h2 className="font-bold text-sm tracking-wide uppercase">Federal Democratic Republic of Ethiopia</h2>
-                  <h3 className="font-bold text-base text-slate-900">MEKDELA AMBA UNIVERSITY</h3>
-                  <p className="text-xs text-slate-700 italic">Property Administration & Store Directorate (የንብረትና ዕቃ አስተዳደር ዳይሬክቶሬት)</p>
-                  <div className="inline-block border border-slate-900 px-3 py-0.5 rounded mt-1 font-mono font-bold text-xs bg-amber-50">
-                    MODEL 20 / 22: MATERIAL REQUISITION & ISSUE VOUCHER (የዕቃ መጠየቂያ እና ማውጫ ደረሰኝ)
+                  <div className="text-right">
+                    <div className="text-[10px] font-mono text-slate-500">Document Ref</div>
+                    <div className="font-mono font-bold text-xs text-slate-900">
+                      {activeVoucherRequisition.requisitionNumber}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500 mt-1">
+                      Date: {activeVoucherRequisition.requestedDate}
+                    </div>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4 text-xs font-sans">
+                {/* Title */}
+                <div className="text-center py-2 border-y border-dashed border-slate-300">
+                  <h3 className="font-bold text-sm text-slate-900">
+                    MODEL 20 / MODEL 22 — MATERIAL ISSUE VOUCHER
+                  </h3>
+                  <p className="text-[11px] text-slate-500 font-serif">
+                    የዕቃ መጠየቂያ እና የዕቃ ማስረከቢያ ቫውቸር
+                  </p>
+                </div>
+
+                {/* Requester info */}
+                <div className="grid grid-cols-2 gap-3 text-xs">
                   <div className="space-y-1">
-                    <div><strong>Requisition No:</strong> <span className="font-mono font-bold">{activeVoucherRequisition.requisitionNumber}</span></div>
-                    <div><strong>Requester:</strong> {activeVoucherRequisition.requesterName}</div>
-                    <div><strong>Department:</strong> {activeVoucherRequisition.department}</div>
+                    <div className="text-[10px] text-slate-500 uppercase font-mono">Requester</div>
+                    <div className="font-bold text-slate-900">
+                      {activeVoucherRequisition.requesterName}
+                    </div>
+                    <div className="text-slate-600 text-[11px]">
+                      {activeVoucherRequisition.department}
+                    </div>
                   </div>
-                  <div className="space-y-1 text-right">
-                    <div><strong>Date Requested:</strong> <span className="font-mono">{activeVoucherRequisition.requestedDate}</span></div>
-                    <div><strong>Urgency:</strong> <span className="font-mono font-bold">{activeVoucherRequisition.urgency}</span></div>
-                    <div><strong>Status:</strong> <span className="font-mono font-bold">{activeVoucherRequisition.status}</span></div>
+                  <div className="space-y-1">
+                    <div className="text-[10px] text-slate-500 uppercase font-mono">Purpose</div>
+                    <div className="text-slate-800 text-[11px]">
+                      {activeVoucherRequisition.purpose}
+                    </div>
                   </div>
                 </div>
 
-                <table className="w-full text-left text-xs border border-slate-300 font-sans">
-                  <thead className="bg-slate-100 font-mono text-[11px] uppercase border-b border-slate-300">
+                {/* Items table */}
+                <table className="w-full text-left text-xs border border-slate-200">
+                  <thead className="bg-slate-100 text-slate-700 font-mono text-[10px] uppercase">
                     <tr>
-                      <th className="py-2 px-3 border-r border-slate-300">Item Code</th>
-                      <th className="py-2 px-3 border-r border-slate-300">Item Description</th>
-                      <th className="py-2 px-3 border-r border-slate-300 text-right">Requested Qty</th>
-                      <th className="py-2 px-3">Unit</th>
+                      <th className="py-2 px-2 border-r border-slate-200">#</th>
+                      <th className="py-2 px-2 border-r border-slate-200">Item Code</th>
+                      <th className="py-2 px-2 border-r border-slate-200">Description</th>
+                      <th className="py-2 px-2 border-r border-slate-200 text-right">Qty</th>
+                      <th className="py-2 px-2 text-right">Unit</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {activeVoucherRequisition.items.map((it, idx) => (
-                      <tr key={idx}>
-                        <td className="py-2 px-3 border-r border-slate-300 font-mono font-bold">{it.itemCode}</td>
-                        <td className="py-2 px-3 border-r border-slate-300">{it.itemName}</td>
-                        <td className="py-2 px-3 border-r border-slate-300 text-right font-mono font-bold">{it.quantityRequested}</td>
-                        <td className="py-2 px-3 font-mono">{it.unit}</td>
+                  <tbody>
+                    {activeVoucherRequisition.items.map((item, idx) => (
+                      <tr key={idx} className="border-t border-slate-200">
+                        <td className="py-1.5 px-2 border-r border-slate-200 text-slate-500">{idx + 1}</td>
+                        <td className="py-1.5 px-2 border-r border-slate-200 font-mono text-slate-800">{item.itemCode}</td>
+                        <td className="py-1.5 px-2 border-r border-slate-200 text-slate-800">{item.itemName}</td>
+                        <td className="py-1.5 px-2 border-r border-slate-200 text-right font-mono font-bold">{item.quantityRequested}</td>
+                        <td className="py-1.5 px-2 text-right text-slate-600">{item.unit}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
 
-                <p className="text-[11px] font-sans text-slate-700 bg-slate-50 p-2.5 rounded border border-slate-200">
-                  <strong>Purpose / Justification:</strong> {activeVoucherRequisition.purpose}
-                </p>
+                {/* Remarks */}
+                {activeVoucherRequisition.remarks && (
+                  <div className="p-2 bg-slate-50 border border-slate-200 rounded text-[11px] text-slate-600 italic">
+                    Remarks: {activeVoucherRequisition.remarks}
+                  </div>
+                )}
 
-                <div className="grid grid-cols-3 gap-4 pt-6 text-[11px] font-sans text-center border-t border-slate-200">
-                  <div className="space-y-6">
-                    <p className="font-semibold text-slate-700">Requested By:</p>
-                    <div className="border-t border-slate-400 pt-1">
-                      <p className="font-bold">{activeVoucherRequisition.requesterName}</p>
-                      <p className="text-[10px] text-slate-400">Signature & Date</p>
-                    </div>
+                {/* Signatures */}
+                <div className="grid grid-cols-3 gap-4 pt-4 border-t border-slate-200 text-[11px]">
+                  <div className="text-center space-y-8">
+                    <div className="text-slate-500 font-mono text-[10px]">Store Officer</div>
+                    <div className="border-t border-slate-400 pt-1 text-slate-500 text-[10px]">Signature / Date</div>
                   </div>
-                  <div className="space-y-6">
-                    <p className="font-semibold text-slate-700">Approved By (Store Manager):</p>
-                    <div className="border-t border-slate-400 pt-1">
-                      <p className="font-bold">Solomon Kassa</p>
-                      <p className="text-[10px] text-slate-400">Signature & Date</p>
-                    </div>
+                  <div className="text-center space-y-8">
+                    <div className="text-slate-500 font-mono text-[10px]">Requester</div>
+                    <div className="border-t border-slate-400 pt-1 text-slate-500 text-[10px]">Signature / Date</div>
                   </div>
-                  <div className="space-y-6">
-                    <p className="font-semibold text-slate-700">Received By:</p>
-                    <div className="border-t border-slate-400 pt-1">
-                      <p className="font-bold">{activeVoucherRequisition.status === "DISPATCHED" ? activeVoucherRequisition.requesterName : "Pending Dispatch"}</p>
-                      <p className="text-[10px] text-slate-400">Signature & Date</p>
-                    </div>
+                  <div className="text-center space-y-8">
+                    <div className="text-slate-500 font-mono text-[10px]">Property Admin</div>
+                    <div className="border-t border-slate-400 pt-1 text-slate-500 text-[10px]">Signature / Date</div>
                   </div>
                 </div>
-              </div>
 
-              <div className="bg-slate-50 p-4 border-t border-slate-200 flex justify-end print:hidden">
-                <button
-                  type="button"
-                  onClick={() => setActiveVoucherRequisition(null)}
-                  className="px-5 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold"
-                >
-                  Close Voucher
-                </button>
+                <div className="text-center pt-2 text-[10px] text-slate-400 font-serif">
+                  Mattu University · Property Administration & Store Directorate
+                </div>
               </div>
             </motion.div>
           </div>
@@ -2745,7 +2741,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
       </AnimatePresence>
 
       {/* ------------------------------------------------------------- */}
-      {/* MODAL: MODEL 19 GRN PREVIEW                                   */}
+      {/* MODAL: MODEL 19 GRN PREVIEW                                    */}
       {/* ------------------------------------------------------------- */}
       <AnimatePresence>
         {activeGRNPreview && (
@@ -2756,110 +2752,150 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
               exit={{ opacity: 0, scale: 0.95 }}
               className="bg-white text-slate-900 rounded-3xl max-w-2xl w-full shadow-2xl overflow-hidden font-sans border border-slate-200"
             >
-              <div className="bg-slate-900 text-white p-4 flex items-center justify-between">
+              {/* Header Toolbar */}
+              <div className="bg-emerald-900 text-white p-4 flex items-center justify-between">
                 <div className="flex items-center space-x-2">
-                  <Printer className="w-5 h-5 text-amber-400" />
-                  <span className="font-bold text-sm">Official Model 19 GRN Voucher</span>
+                  <FileText className="w-5 h-5 text-emerald-300" />
+                  <span className="font-bold text-sm">
+                    Goods Receiving Note (Model 19) · {activeGRNPreview.grnNumber}
+                  </span>
                 </div>
                 <div className="flex items-center space-x-2">
                   <button
                     onClick={() => window.print()}
-                    className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-bold transition flex items-center space-x-1 cursor-pointer"
+                    className="px-3 py-1 bg-emerald-500 hover:bg-emerald-400 text-white rounded-lg text-xs font-bold transition flex items-center space-x-1 cursor-pointer"
                   >
                     <Printer className="w-3.5 h-3.5" />
                     <span>Print GRN</span>
                   </button>
                   <button
                     onClick={() => setActiveGRNPreview(null)}
-                    className="p-1 rounded-lg text-slate-400 hover:text-white"
+                    className="p-1 rounded-lg text-emerald-100 hover:text-white hover:bg-white/10"
                   >
-                    <X className="w-5 h-5" />
+                    <X className="w-4 h-4" />
                   </button>
                 </div>
               </div>
 
-              <div className="p-8 space-y-6 max-h-[75vh] overflow-y-auto text-xs font-serif">
-                <div className="text-center space-y-1 border-b-2 border-slate-900 pb-4">
-                  <div className="flex items-center justify-center space-x-3 mb-2">
-                    <EthiopianFlag className="w-7 h-4.5 rounded-xs" />
+              {/* GRN Body */}
+              <div className="p-6 space-y-4 max-h-[72vh] overflow-y-auto bg-white text-xs">
+                {/* Institutional Header */}
+                <div className="border-b-2 border-slate-300 pb-3 flex items-start justify-between">
+                  <div className="flex items-center space-x-3">
                     <UniversitySeal className="w-12 h-12" />
+                    <div>
+                      <h4 className="font-bold text-slate-900 text-sm">Mattu University (MAU)</h4>
+                      <p className="text-[11px] text-slate-600">
+                        Property Administration & Store Directorate
+                      </p>
+                      <p className="text-[10px] text-slate-500 font-serif">
+                        የዕቃ መቀበያ ደረሰኝ · Model 19
+                      </p>
+                    </div>
                   </div>
-                  <h2 className="font-bold text-sm tracking-wide uppercase">Federal Democratic Republic of Ethiopia</h2>
-                  <h3 className="font-bold text-base text-slate-900">MEKDELA AMBA UNIVERSITY</h3>
-                  <p className="text-xs text-slate-700 italic">Property Administration & Store Directorate (የንብረትና ዕቃ አስተዳደር ዳይሬክቶሬት)</p>
-                  <div className="inline-block border border-slate-900 px-3 py-0.5 rounded mt-1 font-mono font-bold text-xs bg-emerald-50">
-                    MODEL 19: GOODS RECEIVING NOTE (ዕቃ መቀበያ ደረሰኝ)
+                  <div className="text-right">
+                    <div className="text-[10px] font-mono text-slate-500">GRN Number</div>
+                    <div className="font-mono font-bold text-xs text-slate-900">
+                      {activeGRNPreview.grnNumber}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500 mt-1">
+                      Date: {activeGRNPreview.receivedDate}
+                    </div>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4 text-xs font-sans">
+                {/* Reference Grid */}
+                <div className="grid grid-cols-2 gap-3 text-[11px]">
                   <div className="space-y-1">
-                    <div><strong>GRN Number:</strong> <span className="font-mono font-bold">{activeGRNPreview.grnNumber}</span></div>
-                    <div><strong>PO Number:</strong> {activeGRNPreview.poNumber}</div>
-                    <div><strong>Invoice Number:</strong> {activeGRNPreview.invoiceNumber}</div>
+                    <div className="text-[10px] text-slate-500 uppercase font-mono">PO Number</div>
+                    <div className="font-mono font-bold text-slate-900">{activeGRNPreview.poNumber}</div>
                   </div>
-                  <div className="space-y-1 text-right">
-                    <div><strong>Date Received:</strong> <span className="font-mono">{activeGRNPreview.receivedDate}</span></div>
-                    <div><strong>Supplier:</strong> {activeGRNPreview.supplierName}</div>
-                    <div><strong>Warehouse:</strong> {activeGRNPreview.warehouseLocation}</div>
+                  <div className="space-y-1">
+                    <div className="text-[10px] text-slate-500 uppercase font-mono">Invoice Number</div>
+                    <div className="font-mono font-bold text-slate-900">{activeGRNPreview.invoiceNumber}</div>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-[10px] text-slate-500 uppercase font-mono">Supplier / Vendor</div>
+                    <div className="font-semibold text-slate-900">{activeGRNPreview.supplierName}</div>
+                    {activeGRNPreview.supplierTIN && (
+                      <div className="text-[10px] font-mono text-slate-500">
+                        TIN: {activeGRNPreview.supplierTIN}
+                      </div>
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-[10px] text-slate-500 uppercase font-mono">Received By</div>
+                    <div className="font-semibold text-slate-900">{activeGRNPreview.receivedBy}</div>
+                    <div className="text-[10px] text-slate-500 truncate">
+                      {activeGRNPreview.warehouseLocation}
+                    </div>
                   </div>
                 </div>
 
-                <table className="w-full text-left text-xs border border-slate-300 font-sans">
-                  <thead className="bg-slate-100 font-mono text-[11px] uppercase border-b border-slate-300">
+                {/* Items Received Table */}
+                <table className="w-full text-left text-xs border border-slate-200">
+                  <thead className="bg-slate-100 text-slate-700 font-mono text-[10px] uppercase">
                     <tr>
-                      <th className="py-2 px-3 border-r border-slate-300">Item Code</th>
-                      <th className="py-2 px-3 border-r border-slate-300">Description</th>
-                      <th className="py-2 px-3 border-r border-slate-300 text-right">Qty Received</th>
-                      <th className="py-2 px-3 border-r border-slate-300 text-right">Unit Cost</th>
-                      <th className="py-2 px-3 text-right">Total Cost</th>
+                      <th className="py-2 px-2 border-r border-slate-200">#</th>
+                      <th className="py-2 px-2 border-r border-slate-200">Code</th>
+                      <th className="py-2 px-2 border-r border-slate-200">Item</th>
+                      <th className="py-2 px-2 border-r border-slate-200 text-right">Qty</th>
+                      <th className="py-2 px-2 border-r border-slate-200 text-right">Unit Cost</th>
+                      <th className="py-2 px-2 text-right">Total</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {activeGRNPreview.items.map((it, idx) => (
-                      <tr key={idx}>
-                        <td className="py-2 px-3 border-r border-slate-300 font-mono font-bold">{it.itemCode}</td>
-                        <td className="py-2 px-3 border-r border-slate-300">{it.itemName}</td>
-                        <td className="py-2 px-3 border-r border-slate-300 text-right font-mono">{it.quantityReceived}</td>
-                        <td className="py-2 px-3 border-r border-slate-300 text-right font-mono">{it.unitCostETB.toLocaleString()}</td>
-                        <td className="py-2 px-3 text-right font-mono font-bold">{it.totalCostETB.toLocaleString()}</td>
+                  <tbody>
+                    {activeGRNPreview.items.map((item, idx) => (
+                      <tr key={idx} className="border-t border-slate-200">
+                        <td className="py-1.5 px-2 border-r border-slate-200 text-slate-500">{idx + 1}</td>
+                        <td className="py-1.5 px-2 border-r border-slate-200 font-mono">{item.itemCode}</td>
+                        <td className="py-1.5 px-2 border-r border-slate-200">{item.itemName}</td>
+                        <td className="py-1.5 px-2 border-r border-slate-200 text-right font-mono font-bold">
+                          {item.quantityReceived}
+                        </td>
+                        <td className="py-1.5 px-2 border-r border-slate-200 text-right font-mono">
+                          {item.unitCostETB.toLocaleString()}
+                        </td>
+                        <td className="py-1.5 px-2 text-right font-mono font-bold">
+                          {item.totalCostETB.toLocaleString()}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                   <tfoot>
-                    <tr className="bg-slate-50 font-bold border-t border-slate-300">
-                      <td colSpan={4} className="py-2 px-3 text-right">Total Amount (ETB):</td>
-                      <td className="py-2 px-3 text-right font-mono text-sm">{activeGRNPreview.totalAmountETB.toLocaleString()}</td>
+                    <tr className="border-t-2 border-slate-300 bg-slate-50">
+                      <td colSpan={5} className="py-2 px-2 text-right font-bold text-slate-700">
+                        TOTAL AMOUNT (ETB):
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono font-bold text-slate-900">
+                        {activeGRNPreview.totalAmountETB.toLocaleString()} ETB
+                      </td>
                     </tr>
                   </tfoot>
                 </table>
 
-                <div className="grid grid-cols-2 gap-8 pt-6 text-[11px] font-sans text-center border-t border-slate-200">
-                  <div className="space-y-6">
-                    <p className="font-semibold text-slate-700">Delivered By (Supplier Rep):</p>
-                    <div className="border-t border-slate-400 pt-1">
-                      <p className="font-bold">{activeGRNPreview.supplierName}</p>
-                      <p className="text-[10px] text-slate-400">Signature & Date</p>
-                    </div>
+                {/* Notes */}
+                {activeGRNPreview.notes && (
+                  <div className="p-2 bg-slate-50 border border-slate-200 rounded text-[11px] text-slate-600 italic">
+                    Inspection Notes: {activeGRNPreview.notes}
                   </div>
-                  <div className="space-y-6">
-                    <p className="font-semibold text-slate-700">Received By (Storekeeper):</p>
-                    <div className="border-t border-slate-400 pt-1">
-                      <p className="font-bold">{activeGRNPreview.receivedBy}</p>
-                      <p className="text-[10px] text-slate-400">Signature & Date</p>
-                    </div>
+                )}
+
+                {/* Signatures */}
+                <div className="grid grid-cols-3 gap-4 pt-4 border-t border-slate-200 text-[11px]">
+                  <div className="text-center space-y-8">
+                    <div className="text-slate-500 font-mono text-[10px]">Received By</div>
+                    <div className="border-t border-slate-400 pt-1 text-slate-500 text-[10px]">Signature / Date</div>
+                  </div>
+                  <div className="text-center space-y-8">
+                    <div className="text-slate-500 font-mono text-[10px]">Technical Committee</div>
+                    <div className="border-t border-slate-400 pt-1 text-slate-500 text-[10px]">Signature / Date</div>
+                  </div>
+                  <div className="text-center space-y-8">
+                    <div className="text-slate-500 font-mono text-[10px]">Store Manager</div>
+                    <div className="border-t border-slate-400 pt-1 text-slate-500 text-[10px]">Signature / Date</div>
                   </div>
                 </div>
-              </div>
-
-              <div className="bg-slate-50 p-4 border-t border-slate-200 flex justify-end print:hidden">
-                <button
-                  type="button"
-                  onClick={() => setActiveGRNPreview(null)}
-                  className="px-5 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold"
-                >
-                  Close
-                </button>
               </div>
             </motion.div>
           </div>
@@ -2868,3 +2904,5 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
     </div>
   );
 }
+
+export default MaterialManagerDashboard;
