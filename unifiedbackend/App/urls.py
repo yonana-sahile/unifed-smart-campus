@@ -2,6 +2,7 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from . import views
+from iot.demo_views import DemoDeviceListView, DemoTelemetryView
 
 router = DefaultRouter()
 router.register(r'auth', views.AuthViewSet, basename='auth')
@@ -75,5 +76,7 @@ urlpatterns = [
     path('ai/transcribe/', views.ai_transcribe, name='ai-transcribe'),
     path('ai/speak/', views.ai_speak, name='ai-speak'),
     path('iot/universal/', include('App.universal_iot.urls')),
+    path('iot/universal/demo/devices/', DemoDeviceListView.as_view(), name='iot-demo-devices'),
+    path('iot/universal/demo/telemetry/', DemoTelemetryView.as_view(), name='iot-demo-telemetry'),
     path('', include(router.urls)),
 ]
