@@ -22,7 +22,7 @@ import {
 import { CampusDatabase } from "../services/api";
 import { UniversityTopBar, AcademicFooter, EthiopianFlag, UniversitySeal } from "./UniversityHeader";
 // import { SmartCampusAlerts } from "./SmartCampusAlerts";
-// import { SmartCampusHardwareHub } from "./SmartCampusHardwareHub";
+import { SmartCampusHardwareHub } from "./SmartCampusHardwareHub";
 import { InterStoreTransfersTab } from "./mms/InterStoreTransfersTab";
 import { PropertyReturnsTab } from "./mms/PropertyReturnsTab";
 import { CampusGatePassTab } from "./mms/CampusGatePassTab";
@@ -1983,8 +1983,8 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
               </div>
             </div>
 
-            {/* <SmartCampusHardwareHub user={user} /> */}
-             <SecurityCameraFeed />
+            <SmartCampusHardwareHub user={user} />
+            <SecurityCameraFeed />
           </div>
         )}
       </div>

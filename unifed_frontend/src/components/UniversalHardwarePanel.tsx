@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { iot, streamSrc } from "../../services/iotApi";
+import { iot, streamSrc } from "../services/iotApi";
 
 const box = "rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900";
 const card = "space-y-2 rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-900";
