@@ -1530,3 +1530,90 @@ class IoTHardwareAlert(models.Model):
 
     def __str__(self):
         return f"{self.severity} - {self.title}"
+# =====================================================================
+# UNIVERSAL IOT LAYER (separate from SmartIoTDevice — do not remove)
+# =====================================================================
+import secrets as _secrets
+
+
+def _new_device_token():
+    return _secrets.token_urlsafe(32)
+
+
+class IoTUniversalDevice(models.Model):
+    device_code = models.CharField(max_length=64, unique=True)
+    name = models.CharField(max_length=200)
+    category = models.CharField(max_length=100, blank=True, default='')
+    device_type = models.CharField(max_length=100, blank=True, default='')
+    protocol = models.CharField(max_length=50, default='HTTP')
+    campus = models.CharField(max_length=100, blank=True, default='')
+    location = models.CharField(max_length=200, blank=True, default='')
+    device_token = models.CharField(max_length=128, default=_new_device_token)
+    is_active = models.BooleanField(default=True)
+    mapping_config = models.JSONField(default=dict, blank=True)
+    control_config = models.JSONField(default=dict, blank=True)
+    stream_config = models.JSONField(default=dict, blank=True)
+    last_seen = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.device_code} - {self.name}"
+
+
+class IoTTelemetry(models.Model):
+    device = models.ForeignKey(IoTUniversalDevice, on_delete=models.CASCADE, related_name='telemetry')
+    metric_name = models.CharField(max_length=100)
+    value = models.FloatField()
+    unit = models.CharField(max_length=32, blank=True, default='')
+    status = models.CharField(max_length=16, default='NORMAL')
+    timestamp = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-timestamp']
+
+
+class IoTUniversalAlert(models.Model):
+    device = models.ForeignKey(IoTUniversalDevice, on_delete=models.CASCADE, related_name='alerts')
+    severity = models.CharField(max_length=16, default='INFO')
+    title = models.CharField(max_length=255)
+    message = models.TextField(blank=True, default='')
+    timestamp = models.DateTimeField(auto_now_add=True)
+    is_acknowledged = models.BooleanField(default=False)
+    acknowledged_by = models.CharField(max_length=255, blank=True, null=True)
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-timestamp']
+
+
+class IoTAutomationRule(models.Model):
+    name = models.CharField(max_length=200)
+    condition_device = models.ForeignKey(
+        IoTUniversalDevice, on_delete=models.CASCADE, related_name='condition_rules')
+    condition_metric = models.CharField(max_length=100)
+    condition_operator = models.CharField(max_length=4, default='>')
+    condition_value = models.FloatField()
+    action_type = models.CharField(max_length=32, default='CREATE_ALERT')
+    action_target_device = models.ForeignKey(
+        IoTUniversalDevice, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='action_rules')
+    action_payload = models.JSONField(default=dict, blank=True)
+    cooldown_seconds = models.IntegerField(default=300)
+    is_active = models.BooleanField(default=True)
+    last_triggered = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return self.name
+
+
+class IoTCommandLog(models.Model):
+    device = models.ForeignKey(IoTUniversalDevice, on_delete=models.CASCADE, related_name='command_logs')
+    command = models.CharField(max_length=100)
+    payload_sent = models.JSONField(default=dict, blank=True)
+    initiated_by = models.CharField(max_length=255, blank=True, default='')
+    status = models.CharField(max_length=16, default='PENDING')
+    response_details = models.TextField(blank=True, default='')
+    timestamp = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-timestamp']
