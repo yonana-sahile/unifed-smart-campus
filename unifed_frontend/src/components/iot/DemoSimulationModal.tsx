@@ -76,7 +76,10 @@ const SCENARIOS: Record<ScenarioId, ScenarioConfig> = {
   },
 };
 
-const API_BASE = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+// Strip trailing slashes, then a trailing "/api", so paths never become /api/api/...
+const API_BASE = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000")
+  .replace(/\/+$/, "")
+  .replace(/\/api$/, "");
 
 function getAuthHeaders(): Record<string, string> {
   const token =
@@ -142,6 +145,7 @@ export default function DemoSimulationModal({
     axios
       .get(`${API_BASE}/api/iot/universal/demo/devices/`, {
         headers: getAuthHeaders(),
+        timeout: 12000,
       })
       .then((res) => {
         if (!active) return;
@@ -151,8 +155,13 @@ export default function DemoSimulationModal({
           setDeviceCode(list[0].device_code);
         }
       })
-      .catch(() => {
-        // Manual device_code input remains available if list endpoint is empty/unreachable
+      .catch((err: any) => {
+        if (!active) return;
+        // Manual device_code input stays available; log why the list failed
+        const status = err?.response?.status ?? "no response";
+        pushLog(
+          `[ERR] Device list (${status}): ${API_BASE}/api/iot/universal/demo/devices/ -> ${err?.message}`
+        );
       })
       .finally(() => {
         if (active) setLoadingDevices(false);
@@ -165,6 +174,7 @@ export default function DemoSimulationModal({
 
   useEffect(() => {
     return () => {
+      runningRef.current = false;
       clearTimer();
     };
   }, []);
@@ -232,12 +242,13 @@ export default function DemoSimulationModal({
       );
       onTelemetrySent?.();
     } catch (err: any) {
+      const status = err?.response?.status ?? "no response";
       const detail =
         err?.response?.data?.detail ||
         err?.response?.data?.error ||
         err?.message ||
         "Telemetry request failed";
-      pushLog(`[ERR] ${deviceCode} -> ${detail}`);
+      pushLog(`[ERR ${status}] ${deviceCode} -> ${detail}`);
     }
   };
 
@@ -259,7 +270,11 @@ export default function DemoSimulationModal({
 
     pushLog(`Started ${scenario.label} simulation for ${deviceCode}...`);
     await sendTelemetry(scenario.sequence[0], 0);
+
+    // Stop or Close may have been clicked while the first request was in flight
+    if (!runningRef.current) return;
     stepIndexRef.current = 1;
+    clearTimer();
 
     timerRef.current = window.setInterval(async () => {
       if (!runningRef.current || pausedRef.current) return;
