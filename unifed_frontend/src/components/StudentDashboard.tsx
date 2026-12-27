@@ -118,6 +118,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   const [catalogDept, setCatalogDept] = useState("ALL");
   const [readIds, setReadIds] = useState<Set<string>>(getReadIds());
   const [loading, setLoading] = useState(true);
+    const [clinicSsoToken, setClinicSsoToken] = useState<string | null>(null);
   const readingList = useReadingList(user.id);
   const [libraryView, setLibraryView] = useState<"CATALOG" | "MY_LIST">("CATALOG");  // Clearance iframe layout
     const [openReaderResource, setOpenReaderResource] = useState<LibraryResource | null>(null);
@@ -154,6 +155,24 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   useEffect(() => {
     loadData();
   }, []);
+
+  useEffect(() => {
+    if (activeTab !== "clinic" || clinicSsoToken) return;
+    const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
+    const token = localStorage.getItem("access_token");
+    if (!token) return;
+    fetch(`${API}/clinic-sso/`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    })
+      .then((r) => (r.ok ? r.json() : Promise.reject(r)))
+      .then((data) => setClinicSsoToken(data.token))
+      .catch(() => setClinicSsoToken(null));
+  }, [activeTab, clinicSsoToken]);
 
   // Fit the Clearance iframe exactly to the visible screen (no overlap, no double scroll)
   useEffect(() => {
@@ -3269,7 +3288,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                       </p>
                     </div>
                     <a
-                      href={`${CARESYNC_PORTAL_URL}/?studentId=${encodeURIComponent(user.studentId || "")}`}
+                      href={`${CARESYNC_PORTAL_URL}/?studentId=${encodeURIComponent(user.studentId || "")}${clinicSsoToken ? `&token=${encodeURIComponent(clinicSsoToken)}` : ""}`}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="px-3 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg"
@@ -3279,7 +3298,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                   </div>
 
                   <iframe
-                    src={`${CARESYNC_PORTAL_URL}/?studentId=${encodeURIComponent(user.studentId || "")}`}
+                    src={`${CARESYNC_PORTAL_URL}/?studentId=${encodeURIComponent(user.studentId || "")}${clinicSsoToken ? `&token=${encodeURIComponent(clinicSsoToken)}` : ""}`}
                     title="MAU CareSync Student Portal"
                     className="w-full rounded-xl border border-slate-200 bg-white"
                     style={{ height: "calc(100vh - 220px)", minHeight: 600, border: "none" }}

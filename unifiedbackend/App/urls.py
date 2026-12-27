@@ -2,6 +2,7 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from . import views
+from .clinic_sso import clinic_sso_token
 from iot.demo_views import DemoDeviceListView, DemoTelemetryView
 
 router = DefaultRouter()
@@ -72,6 +73,7 @@ router.register(r'iot/biometrics', views.BiometricAttendanceEventViewSet, basena
 router.register(r'iot/alerts', views.IoTHardwareAlertViewSet, basename='iot-alerts')
 
 urlpatterns = [
+      path('clinic-sso/', clinic_sso_token, name='clinic-sso'),
     path('ai/chat/', views.ai_chat, name='ai-chat'),
     path('ai/transcribe/', views.ai_transcribe, name='ai-transcribe'),
     path('ai/speak/', views.ai_speak, name='ai-speak'),
