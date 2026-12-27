@@ -76,10 +76,19 @@ const SCENARIOS: Record<ScenarioId, ScenarioConfig> = {
   },
 };
 
+const isLocalHost =
+  typeof window !== "undefined" &&
+  (window.location.hostname === "localhost" ||
+    window.location.hostname === "127.0.0.1");
+
+const RAW_DEMO_BASE =
+  import.meta.env.VITE_DEMO_API_URL ||
+  (isLocalHost
+    ? "http://127.0.0.1:8000"
+    : import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com");
+
 // Strip trailing slashes, then a trailing "/api", so paths never become /api/api/...
-const API_BASE = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000")
-  .replace(/\/+$/, "")
-  .replace(/\/api$/, "");
+const API_BASE = RAW_DEMO_BASE.replace(/\/+$/, "").replace(/\/api\/?$/, "");
 
 function getAuthHeaders(): Record<string, string> {
   const token =
@@ -151,8 +160,10 @@ export default function DemoSimulationModal({
         if (!active) return;
         const list: DemoDevice[] = Array.isArray(res.data?.devices) ? res.data.devices : [];
         setDevices(list);
-        if (list.length > 0 && !list.some((d) => d.device_code === deviceCode)) {
-          setDeviceCode(list[0].device_code);
+        if (list.length > 0) {
+          setDeviceCode((prev) =>
+            list.some((d) => d.device_code === prev) ? prev : list[0].device_code
+          );
         }
       })
       .catch((err: any) => {
