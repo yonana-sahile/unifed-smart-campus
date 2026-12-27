@@ -14,7 +14,13 @@ except ImportError:  # Fallback if services live under a different path
 
 def _get_device_model():
     """Resolves the IoT device model from App without hardcoding a single name."""
-    for model_name in ("IoTDevice", "Device", "HardwareDevice"):
+    for model_name in (
+        "IoTUniversalDevice",
+        "SmartIoTDevice",
+        "IoTDevice",
+        "Device",
+        "HardwareDevice",
+    ):
         try:
             return apps.get_model("App", model_name)
         except LookupError:
@@ -89,9 +95,12 @@ class DemoTelemetryView(APIView):
                 token=token_to_use,
                 source="demo_ui",
             )
-        except TypeError:
-            # Fallback if your process_telemetry signature differs
-            result = process_telemetry(device, telemetry)
+        except TypeError as exc:
+            # Only fall back if the call signature itself did not accept those kwargs
+            if "unexpected keyword argument" in str(exc) or "got multiple values" in str(exc):
+                result = process_telemetry(device, telemetry)
+            else:
+                raise
 
         command_info = None
         if request.data.get("trigger_siren"):
