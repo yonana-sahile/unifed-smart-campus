@@ -105,11 +105,16 @@ class DemoTelemetryView(APIView):
                 }
             else:
                 try:
+                    actor_label = (
+                        getattr(request.user, "username", None)
+                        or getattr(request.user, "email", None)
+                        or str(request.user)
+                    )
                     cmd_log = dispatch_command(
                         device=device,
                         command="SOUND_SIREN",
                         payload={"action": "siren_on", "source": "demo_ui"},
-                        initiated_by=request.user,
+                        initiated_by=actor_label,
                     )
                     command_info = {
                         "id": getattr(cmd_log, "id", None),
