@@ -87,20 +87,14 @@ class DemoTelemetryView(APIView):
             )
 
         token_to_use = provided_token or _extract_token(device)
+        resolved_code = getattr(device, lookup_field, device_code)
 
-        try:
-            result = process_telemetry(
-                device=device,
-                payload=telemetry,
-                token=token_to_use,
-                source="demo_ui",
-            )
-        except TypeError as exc:
-            # Only fall back if the call signature itself did not accept those kwargs
-            if "unexpected keyword argument" in str(exc) or "got multiple values" in str(exc):
-                result = process_telemetry(device, telemetry)
-            else:
-                raise
+        result = process_telemetry(
+            device_code=resolved_code,
+            token=token_to_use,
+            raw_payload=telemetry,
+            simulated=True,
+        )
 
         command_info = None
         if request.data.get("trigger_siren"):
@@ -113,9 +107,9 @@ class DemoTelemetryView(APIView):
                 try:
                     cmd_log = dispatch_command(
                         device=device,
-                        command_name="SOUND_SIREN",
+                        command="SOUND_SIREN",
                         payload={"action": "siren_on", "source": "demo_ui"},
-                        actor=request.user,
+                        initiated_by=request.user,
                     )
                     command_info = {
                         "id": getattr(cmd_log, "id", None),
@@ -127,7 +121,7 @@ class DemoTelemetryView(APIView):
         return Response(
             {
                 "ok": True,
-                "device_code": getattr(device, lookup_field, device_code),
+                "device_code": resolved_code,
                 "telemetry_result": result,
                 "command": command_info,
             },
@@ -156,7 +150,7 @@ class DemoDeviceListView(APIView):
                     "name": getattr(dev, "name", str(dev)),
                     "device_code": getattr(dev, "device_code", getattr(dev, "code", str(dev.pk))),
                     "protocol": getattr(dev, "protocol", None),
-                    "status": getattr(dev, "status", None),
+                    "is_active": getattr(dev, "is_active", None),
                 }
             )
 
