@@ -42,6 +42,9 @@ interface StudentDashboardProps {
 // The full University Clearance System frontend (embedded in the Clearance tab)
 const CLEARANCE_PORTAL_URL = "https://university-clearance-system-lake.vercel.app";
 
+// CareSync Student Clinic Portal (deployed)
+const CARESYNC_PORTAL_URL = "https://frontend-kappa-lime-39.vercel.app";
+
 // Compare ids regardless of format ("U_5", "5", 5)
 const digits = (v: unknown) => String(v ?? "").replace(/\D/g, "");
 
@@ -3254,7 +3257,34 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -15 }}
               >
-                <StudentClinicDashboard user={user} />
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between bg-white border border-slate-200 rounded-xl p-4">
+                    <div>
+                      <h3 className="font-bold text-slate-800 flex items-center gap-2">
+                        <HeartPulse className="w-5 h-5 text-teal-700" />
+                        MAU CareSync — Student Clinic Portal
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Digital health pass, queue status, exam excuses, and self-service.
+                      </p>
+                    </div>
+                    <a
+                      href={`${CARESYNC_PORTAL_URL}/?studentId=${encodeURIComponent(user.studentId || "")}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg"
+                    >
+                      Open in new tab
+                    </a>
+                  </div>
+
+                  <iframe
+                    src={`${CARESYNC_PORTAL_URL}/?studentId=${encodeURIComponent(user.studentId || "")}`}
+                    title="MAU CareSync Student Portal"
+                    className="w-full rounded-xl border border-slate-200 bg-white"
+                    style={{ height: "calc(100vh - 220px)", minHeight: 600, border: "none" }}
+                  />
+                </div>
               </motion.div>
             )}
           </AnimatePresence>
