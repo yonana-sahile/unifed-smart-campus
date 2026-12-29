@@ -30,6 +30,26 @@ PATH_TO_DEVICE = {}
 WORKERS_STARTED = set()
 
 
+def _stop_audio_async():
+    def _runner():
+        for cmd in ("pkill", "killall"):
+            if shutil.which(cmd):
+                args = [cmd, "-f", "espeak"] if cmd == "pkill" else ["-q", "espeak"]
+                try:
+                    subprocess.run(
+                        args,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                        check=False,
+                    )
+                    break
+                except Exception:
+                    pass
+
+    threading.Thread(target=_runner, daemon=True).start()
+
+
 def _play_audio_async(message: str, alarm_tone: bool = False):
     if not SOUND_ENABLED:
         return
@@ -156,11 +176,12 @@ def sync_devices_from_backend():
     print(f"[SYNC] Active devices ({len(DEVICES)}): {list(DEVICES.keys())} | routes={list(PATH_TO_DEVICE.keys())}")
 
 
-def apply_command(device_code: str, data: dict) -> tuple[dict, str | None, bool]:
+def apply_command(device_code: str, data: dict) -> tuple[dict, str | None, bool, bool]:
     state = DEVICES[device_code]["state"]
     cmd = str(data.get("command", "")).strip().lower()
     audio_msg = None
     alarm_tone = False
+    stop_audio = False
 
     if cmd in ("1", "on", "sound_siren", "siren_on"):
         state["siren_on"] = 1
@@ -168,7 +189,7 @@ def apply_command(device_code: str, data: dict) -> tuple[dict, str | None, bool]
         alarm_tone = True
     elif cmd in ("0", "off", "stop_siren", "siren_off"):
         state["siren_on"] = 0
-        audio_msg = f"Siren deactivated on {device_code}"
+        stop_audio = True
     elif cmd in ("lock", "lock_door"):
         state["door_locked"] = 1
         audio_msg = f"Door locked on {device_code}"
@@ -186,11 +207,13 @@ def apply_command(device_code: str, data: dict) -> tuple[dict, str | None, bool]
         if k != "command":
             state[k] = v
 
-    if audio_msg is None and state.get("siren_on") == 1 and "siren_on" in data:
+    if audio_msg is None and not stop_audio and state.get("siren_on") == 1 and "siren_on" in data:
         audio_msg = f"Warning! Fire siren activated on {device_code}"
         alarm_tone = True
+    elif "siren_on" in data and data.get("siren_on") in (0, False, "0", "false"):
+        stop_audio = True
 
-    return dict(state), audio_msg, alarm_tone
+    return dict(state), audio_msg, alarm_tone, stop_audio
 
 
 class GatewayControlHandler(BaseHTTPRequestHandler):
@@ -213,9 +236,11 @@ class GatewayControlHandler(BaseHTTPRequestHandler):
             data = {}
 
         with LOCK:
-            updated, audio_msg, alarm_tone = apply_command(device_code, data)
+            updated, audio_msg, alarm_tone, stop_audio = apply_command(device_code, data)
 
-        if audio_msg:
+        if stop_audio:
+            _stop_audio_async()
+        elif audio_msg:
             _play_audio_async(audio_msg, alarm_tone=alarm_tone)
 
         print(f"[CONTROL] {device_code} ({self.path}) <- {data} => {updated}")
