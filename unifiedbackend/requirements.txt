@@ -36,3 +36,4 @@ pypdf
 cloudinary
 python-decouple
 google-genai
+reportlab>=4.0

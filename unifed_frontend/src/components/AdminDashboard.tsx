@@ -216,7 +216,6 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
     { id: "health", label: "Telemetry & Health", shortLabel: "Telemetry", Icon: Activity },
     { id: "clearance", label: "Clearance Overseer", shortLabel: "Clearance", Icon: ShieldCheck },
     { id: "facilities", label: "Campus Facilities", shortLabel: "Facilities", Icon: Cpu },
-    { id: "dormitory", label: "Dormitory Management", shortLabel: "Dormitory", Icon: Home },
     { id: "inventory", label: "Store & Inventory", shortLabel: "Inventory", Icon: Boxes }, // 👈 NEW
     { id: "hardware", label: "IoT & Hardware Hub", shortLabel: "Hardware", Icon: Cctv }, // 👈 NEW
     { id: "alerts", label: "Broadcast Alerts", shortLabel: "Alerts", Icon: Radio },

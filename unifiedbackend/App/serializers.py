@@ -211,11 +211,23 @@ class GradeSerializer(serializers.ModelSerializer):
 
 # ---------- TRANSCRIPT ----------
 class TranscriptSerializer(serializers.ModelSerializer):
-    grades = GradeSerializer(many=True, read_only=True)
+    grades = serializers.SerializerMethodField()
+    student_name = serializers.CharField(source='student.full_name', read_only=True)
+    student_id_display = serializers.CharField(source='student.student_id', read_only=True)
+    student_department = serializers.CharField(source='student.department', read_only=True)
+    student_program = serializers.CharField(source='student.program', read_only=True)
 
     class Meta:
         model = Transcript
         fields = '__all__'
+
+    def get_grades(self, obj):
+        grades = (
+            Grade.objects
+            .filter(student=obj.student, status='APPROVED')
+            .order_by('course_code')
+        )
+        return GradeSerializer(grades, many=True).data
 
 
 # ---------- ATTENDANCE RECORD ----------
@@ -310,6 +322,7 @@ class PaymentTransactionSerializer(serializers.ModelSerializer):
     class Meta:
         model = PaymentTransaction
         fields = '__all__'
+        read_only_fields = ['status', 'verified_by']
 
 
 # ---------- SCHOLARSHIP ----------

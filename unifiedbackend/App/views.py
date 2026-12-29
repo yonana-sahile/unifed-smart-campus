@@ -132,8 +132,27 @@ class UserViewSet(BaseViewSet):
 
     @action(detail=True, methods=['put'], permission_classes=[permissions.IsAuthenticated])
     def update_user(self, request, pk=None):
-        user = self.get_object()
-        serializer = UserSerializer(user, data=request.data, partial=True)
+        target = self.get_object()
+
+        # Only the user themselves, or staff, may edit the record
+        if request.user.id != target.id and request.user.role not in (
+            "ADMIN", "REGISTRAR", "DEPARTMENT_HEAD", "DEAN",
+        ):
+            return Response(
+                {"error": "You can only edit your own profile."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        # Sensitive fields — staff only
+        staff_only = {"role", "outstanding_fees", "cgpa", "student_id", "department", "program"}
+        for key in staff_only:
+            if key in request.data and request.user.role not in ("ADMIN", "REGISTRAR"):
+                return Response(
+                    {"error": f"Only an admin or registrar can change '{key}'."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        serializer = UserSerializer(target, data=request.data, partial=True)
         if serializer.is_valid():
             serializer.save()
             return Response(serializer.data)
@@ -545,12 +564,59 @@ class GradeViewSet(BaseViewSet):
 
         grade.status = 'APPROVED'
         grade.save()
+        # Ensure the student has a transcript record
+        sync_student_transcript(
+            grade.student,
+            issued_by=user.full_name or user.username,
+        )
         return Response({'message': 'Grade approved'})
 
+def sync_student_transcript(student, issued_by=None, approve=False):
+    import hashlib
 
+    approved_grades = list(
+        Grade.objects.filter(student=student, status='APPROVED').order_by('semester', 'course_code')
+    )
+    total_credits = sum(int(g.credit_hours or 0) for g in approved_grades)
+    weighted_points = sum(
+        float(g.grade_point or 0) * int(g.credit_hours or 0) for g in approved_grades
+    )
+    cgpa = round(weighted_points / total_credits, 2) if total_credits > 0 else 0.0
+
+    transcript, _ = Transcript.objects.get_or_create(
+        student=student,
+        defaults={
+            'student_name': student.full_name or student.username,
+            'cgpa': cgpa,
+            'total_credits': total_credits,
+        },
+    )
+
+    payload = '|'.join(
+        f"{g.course_code}:{g.credit_hours}:{g.letter_grade}:{g.grade_point}:{g.semester}"
+        for g in approved_grades
+    )
+    digest_input = f"{student.id}|{student.student_id or ''}|{transcript.verification_code}|{total_credits}|{cgpa:.2f}|{payload}"
+    doc_hash = hashlib.sha256(digest_input.encode('utf-8')).hexdigest()
+
+    transcript.student_name = student.full_name or student.username
+    transcript.total_credits = total_credits
+    transcript.cgpa = cgpa
+    transcript.document_hash = doc_hash
+    if approve:
+        transcript.is_approved = True
+    if issued_by:
+        transcript.issued_by = issued_by
+    transcript.save()
+    transcript.grades.set(approved_grades)
+
+    if User.objects.filter(pk=student.pk).exists():
+        student.cgpa = cgpa
+        student.save(update_fields=['cgpa'])
+
+    return transcript, approved_grades
 # ---------- TRANSCRIPT ----------
 class TranscriptViewSet(BaseViewSet):
-    queryset = Transcript.objects.all()
     serializer_class = TranscriptSerializer
 
     def get_queryset(self):
@@ -558,9 +624,142 @@ class TranscriptViewSet(BaseViewSet):
         if not user.is_authenticated:
             return Transcript.objects.none()
         if user.role == 'STUDENT':
+            Transcript.objects.get_or_create(
+                student=user,
+                defaults={
+                    'student_name': user.full_name or user.username,
+                    'cgpa': user.cgpa or 0.0,
+                    'total_credits': 0,
+                },
+            )
             return Transcript.objects.filter(student=user)
         return Transcript.objects.all()
 
+    @action(detail=False, methods=['get'], url_path='download',
+            permission_classes=[permissions.IsAuthenticated])
+    def download_pdf(self, request):
+        user = request.user
+
+        # BR-05 fee lock — server-side
+        if (user.outstanding_fees or 0) > 0:
+            return Response(
+                {'error': 'Transcript locked: outstanding fees. Clear balance first (BR-05).'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        transcript, _ = Transcript.objects.get_or_create(
+            student=user,
+            defaults={
+                'student_name': user.full_name or user.username,
+                'cgpa': user.cgpa or 0.0,
+                'total_credits': 0,
+            },
+        )
+        grades = list(
+            Grade.objects
+            .filter(student=user, status='APPROVED')
+            .order_by('course_code')
+        )
+        if not grades:
+            return Response(
+                {'error': 'No approved grades on record. Contact your registrar.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        from reportlab.pdfgen import canvas
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.units import cm
+        import io
+
+        buf = io.BytesIO()
+        c = canvas.Canvas(buf, pagesize=A4)
+        w, h = A4
+
+        # Header
+        c.setFont('Helvetica-Bold', 15)
+        c.drawCentredString(w / 2, h - 2 * cm, 'MEKDELA AMBA UNIVERSITY')
+        c.setFont('Helvetica', 10)
+        c.drawCentredString(w / 2, h - 2.6 * cm, 'OFFICIAL ACADEMIC TRANSCRIPT')
+
+        # Student block
+        c.setFont('Helvetica-Bold', 10)
+        c.drawString(2 * cm, h - 4 * cm, 'Student Information')
+        c.setFont('Helvetica', 10)
+        c.drawString(2 * cm, h - 4.6 * cm, f'Name:        {user.full_name or user.username}')
+        c.drawString(2 * cm, h - 5.1 * cm, f'Student ID:  {user.student_id or "-"}')
+        c.drawString(2 * cm, h - 5.6 * cm, f'Department:  {user.department or "-"}')
+        c.drawString(2 * cm, h - 6.1 * cm, f'Program:     {user.program or "-"}')
+        c.drawString(2 * cm, h - 6.6 * cm, f'CGPA:        {user.cgpa or 0:.2f} / 4.00')
+
+        # Table header
+        c.setFont('Helvetica-Bold', 9)
+        c.drawString(2 * cm, h - 8 * cm, 'Code')
+        c.drawString(4 * cm, h - 8 * cm, 'Course Title')
+        c.drawRightString(11 * cm, h - 8 * cm, 'Cr')
+        c.drawRightString(13 * cm, h - 8 * cm, 'Grade')
+        c.drawRightString(15 * cm, h - 8 * cm, 'GP')
+        c.line(2 * cm, h - 8.2 * cm, 18 * cm, h - 8.2 * cm)
+
+        y = h - 9 * cm
+        c.setFont('Helvetica', 9)
+        total_credits = 0
+        for g in grades:
+            if y < 3 * cm:
+                c.showPage()
+                y = h - 3 * cm
+                c.setFont('Helvetica', 9)
+            c.drawString(2 * cm, y, g.course_code or '-')
+            c.drawString(4 * cm, y, (g.course_title or '-')[:42])
+            c.drawRightString(11 * cm, y, str(g.credit_hours or 0))
+            c.drawRightString(13 * cm, y, g.letter_grade or '-')
+            c.drawRightString(15 * cm, y, f'{g.grade_point or 0:.2f}')
+            total_credits += g.credit_hours or 0
+            y -= 0.5 * cm
+
+        transcript.total_credits = total_credits
+        transcript.save(update_fields=['total_credits'])
+
+        if y < 4.5 * cm:
+            c.showPage()
+            y = h - 3 * cm
+
+        # Totals + footer
+        y -= 0.5 * cm
+        c.setFont('Helvetica-Bold', 10)
+        c.drawString(2 * cm, y, f'Total Credits: {total_credits}')
+        y -= 1 * cm
+        c.setFont('Helvetica', 8)
+        c.drawString(2 * cm, y, f'Verification Code: {transcript.verification_code}')
+        c.drawString(2 * cm, y - 0.5 * cm,
+                     f'Verify at: {request.build_absolute_uri("/api/transcripts/verify/")}'
+                     f'{transcript.verification_code}/')
+        c.drawString(2 * cm, y - 1 * cm,
+                     f'Issued: {transcript.generated_date.date() if transcript.generated_date else timezone.localdate()}')
+
+        c.showPage()
+        c.save()
+        buf.seek(0)
+
+        response = HttpResponse(buf.getvalue(), content_type='application/pdf')
+        response['Content-Disposition'] = (
+            f'attachment; filename="transcript-{user.student_id or user.id}.pdf"'
+        )
+        return response
+
+    @action(detail=False, methods=['get'], url_path=r'verify/(?P<code>[^/.]+)',
+            permission_classes=[permissions.AllowAny])
+    def verify_by_code(self, request, code=None):
+        t = Transcript.objects.select_related('student').filter(verification_code=code).first()
+        if not t:
+            return Response({'valid': False, 'reason': 'Unknown verification code.'}, status=404)
+        return Response({
+            'valid': True,
+            'student_name': t.student.full_name,
+            'student_id': t.student.student_id,
+            'cgpa': float(t.student.cgpa or 0),
+            'total_credits': t.total_credits,
+            'issued_date': str(t.generated_date.date() if t.generated_date else ''),
+        })
 
 # ---------- ATTENDANCE RECORD ----------
 class AttendanceRecordViewSet(BaseViewSet):
@@ -912,16 +1111,58 @@ class LibraryResourceViewSet(BaseViewSet):
 
 # ---------- PAYMENT TRANSACTION ----------
 class PaymentTransactionViewSet(BaseViewSet):
-    queryset = PaymentTransaction.objects.all()
     serializer_class = PaymentTransactionSerializer
+
+    def get_queryset(self):
+        ...
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = PaymentTransaction.objects.all().order_by('-id')
+        if not user.is_authenticated:
+            return qs.none()
+        if user.role == 'STUDENT':
+            return qs.filter(student=user)
+        return qs
+
+    def perform_create(self, serializer):
+        if self.request.user.role == 'STUDENT':
+            serializer.save(student=self.request.user, status='PENDING')
+        else:
+            serializer.save()
+
+    @action(detail=False, methods=['get'])
+    def my_payments(self, request):
+        qs = PaymentTransaction.objects.filter(student=request.user).order_by('-id')
+        return Response(self.get_serializer(qs, many=True).data)
 
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def verify(self, request, pk=None):
         payment = self.get_object()
-        payment.status = 'VERIFIED'
-        payment.verified_by = request.user.full_name
-        payment.save()
-        return Response({'message': 'Payment verified'})
+
+        if request.user.role not in ('ADMIN', 'REGISTRAR', 'FINANCE'):
+            return Response(
+                {'error': 'Only a registrar, admin, or finance officer can verify payments.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if payment.status == 'VERIFIED':
+            return Response({'error': 'Payment already verified.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        from django.db import transaction as db_tx
+
+        with db_tx.atomic():
+            payment.status = 'VERIFIED'
+            payment.verified_by = request.user.full_name
+            payment.save(update_fields=['status', 'verified_by'])
+
+            student = getattr(payment, 'student', None)
+            if student is not None:
+                student.outstanding_fees = max(
+                    0, (student.outstanding_fees or 0) - (payment.amount or 0)
+                )
+                student.save(update_fields=['outstanding_fees'])
+
+        return Response({'message': 'Payment verified', 'payment_id': payment.id})
 
 
 # ---------- SCHOLARSHIP ----------
@@ -2607,3 +2848,32 @@ class IoTHardwareAlertViewSet(BaseViewSet):
         alert.acknowledgedBy = request.user.full_name
         alert.save()
         return Response({'status': 'Alert acknowledged'})
+    # ---------- CLINIC SSO ----------
+import base64 as _b64
+import hashlib as _hash
+import hmac as _hmac
+import os as _os
+import time as _time
+
+from rest_framework.decorators import api_view as _api_view, permission_classes as _perm
+from rest_framework.permissions import IsAuthenticated as _IsAuth
+
+CARESYNC_SSO_SECRET = _os.environ.get("CARESYNC_SSO_SECRET", "")
+
+
+@_api_view(["POST"])
+@_perm([_IsAuth])
+def clinic_sso_token(request):
+    if not CARESYNC_SSO_SECRET:
+        return Response({"detail": "SSO not configured"}, status=500)
+
+    user = request.user
+    sid = getattr(user, "studentId", None) or getattr(user, "student_id", None)
+    if not sid:
+        return Response({"detail": "Not a student account"}, status=400)
+
+    exp = int(_time.time()) + 300
+    payload = f"{sid}|{exp}"
+    sig = _hmac.new(CARESYNC_SSO_SECRET.encode(), payload.encode(), _hash.sha256).hexdigest()
+    token = _b64.urlsafe_b64encode(f"{payload}|{sig}".encode()).decode()
+    return Response({"token": token, "studentId": sid})

@@ -1,3 +1,4 @@
+import uuid
 from django.db import models
 from django.contrib.auth.models import AbstractUser
 from django.utils import timezone
@@ -295,13 +296,22 @@ class Grade(models.Model):
 class Transcript(models.Model):
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name='transcripts',
                                 limit_choices_to={'role': 'STUDENT'})
-    student_name = models.CharField(max_length=100)
+    student_name = models.CharField(max_length=100, blank=True)
     generated_date = models.DateTimeField(auto_now_add=True)
-    cgpa = models.FloatField()
-    total_credits = models.IntegerField()
-    verification_code = models.CharField(max_length=50, unique=True)
-    grades = models.ManyToManyField(Grade, related_name='transcripts')
+    cgpa = models.FloatField(default=0.0)
+    total_credits = models.IntegerField(default=0)
+    verification_code = models.CharField(max_length=50, unique=True, blank=True)
+    document_hash = models.CharField(max_length=64, blank=True, default='')
+    issued_by = models.CharField(max_length=120, blank=True, default='')
+    grades = models.ManyToManyField(Grade, related_name='transcripts', blank=True)
     is_approved = models.BooleanField(default=False)
+
+    def save(self, *args, **kwargs):
+        if not self.verification_code:
+            self.verification_code = f"MAU-{uuid.uuid4().hex[:10].upper()}"
+        if not self.student_name and self.student_id:
+            self.student_name = self.student.full_name or self.student.username
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.student_name} - {self.verification_code}"

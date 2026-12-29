@@ -119,21 +119,35 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
 
     setIsSaving(true);
     try {
+      // Validate times before hitting the API
+      if (!bookingDate || !startTime || !endTime) {
+        alert("Please fill in date, start time, and end time.");
+        setIsSaving(false);
+        return;
+      }
+      if (endTime <= startTime) {
+        alert("End time must be after start time.");
+        setIsSaving(false);
+        return;
+      }
+
       const payload = {
-        facilityName,
-        facilityCode,
+        facility_name: facilityName,
+        facility_code: facilityCode,
         campus,
-        roomType,
-        bookedBy: user.fullName,
-        bookedByRole: user.role,
-        department: user.department || user.program || "Software Engineering",
+        room_type: roomType,
+        booked_by: user.fullName,
+        booked_by_role: user.role,
         date: bookingDate,
-        startTime,
-        endTime,
+        start_time: startTime,   // "HH:MM" — matches DRF TimeField
+        end_time: endTime,       // "HH:MM" — matches DRF TimeField
         purpose,
-        status: "CONFIRMED" as const,
         capacity,
-        resourcesEquipped: ["Standard Network Backbone", "Smart Board", "Power Backup UPS"],
+        resources_equipped: [
+          "Standard Network Backbone",
+          "Smart Board",
+          "Power Backup UPS",
+        ],
       };
 
       const created: any = await CampusDatabase.addFacilityBooking(payload);
@@ -196,7 +210,7 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
             </h2>
           </div>
           <p className="text-xs sm:text-sm text-cyan-100 max-w-2xl">
-            Real-time conflict-free reservation system for High-Performance GPU Labs, Hardware Test Benches, and Engineering Auditoriums across Tulu Awulia and Masha campuses.
+            Real-time conflict-free reservation system for High-Performance GPU Labs, Hardware Test Benches, and Engineering Auditoriums across Tulu Awulia and Mekane Selam campuses.
           </p>
         </div>
 
@@ -245,7 +259,7 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
                 : "text-slate-600 dark:text-slate-400"
             }`}
           >
-            Masha Campus
+            Mekane Selam Campus
           </button>
         </div>
       </div>

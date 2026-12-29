@@ -64,6 +64,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   const [exams, setExams] = useState<Exam[]>([]);
   const [examAttempts, setExamAttempts] = useState<ExamAttempt[]>([]);
   const [grades, setGrades] = useState<Grade[]>([]);
+  const [transcripts, setTranscripts] = useState<any[]>([]);
   const [settings, setSettings] = useState<any>(null);
 
   // Library resources
@@ -152,6 +153,46 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   // True when an id from the API ("5") refers to the logged-in user ("U_5")
   const isMe = (id: unknown) => digits(id) !== "" && digits(id) === digits(user.id);
 
+  const handleDownloadTranscriptPdf = async () => {
+    const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
+    const token = localStorage.getItem("access_token");
+    if (!token) {
+      toast.error("Sign in required", {
+        description: "Please log in again to download your transcript.",
+      });
+      return;
+    }
+
+    try {
+      const res = await fetch(`${API}/transcripts/download/`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        toast.error("Cannot download transcript", {
+          description: data?.error || `Request failed (${res.status}).`,
+        });
+        return;
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+    a.download = `transcript-${(user as any).student_id || user.studentId || user.id}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success("Transcript downloaded");
+    } catch (err: any) {
+      toast.error("Download failed", {
+        description: err?.message || "Network error.",
+      });
+    }
+  };
+
   useEffect(() => {
     loadData();
   }, []);
@@ -237,6 +278,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
         CampusDatabase.getSettings(),
         CampusDatabase.getUsers(),
         (CampusDatabase as any).getLibraryResources?.(),
+        (CampusDatabase as any).getTranscripts?.(),
       ]);
 
       const getSafe = (index: number, defaultVal: any) => {
@@ -256,6 +298,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
       setGrades(Array.isArray(getSafe(7, [])) ? getSafe(7, []) : []);
       setSettings(getSafe(8, null));
       setLibraryResources(Array.isArray(getSafe(10, [])) ? getSafe(10, []) : []);
+      setTranscripts(Array.isArray(getSafe(11, [])) ? getSafe(11, []) : []);
 
       const allUsers: User[] = Array.isArray(getSafe(9, [])) ? getSafe(9, []) : [];
       setInstructors(
@@ -895,36 +938,60 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
       toast.error("Evaluation failed", { description: detail });
     }
   };
-  const handlePayment = async () => {
-    if (!cardNumber || payAmount <= 0) {
-      toast.warning("Invalid payment details", {
-        description: "Please enter a valid amount and card number.",
-      });
-      return;
-    }
-
+  const handleDownloadTranscript = async () => {
     try {
-      await CampusDatabase.updateUser({
-        ...user,
-        outstandingFees: Math.max(0, (user.outstandingFees || 0) - payAmount),
-      } as any);
+      const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
+      const token = localStorage.getItem("access_token");
+      if (!token) {
+        toast.error("Not signed in", { description: "Please log in again." });
+        return;
+      }
+
+      const res = await fetch(`${API}/transcripts/download/`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (res.status === 403) {
+        toast.error("Transcript locked", {
+          description: "Clear your outstanding fees first (BR-05).",
+        });
+        return;
+      }
+      if (res.status === 404) {
+        toast.warning("No transcript yet", {
+          description: "No approved grades on record. Contact your registrar.",
+        });
+        return;
+      }
+      if (!res.ok) {
+        const text = await res.text();
+        toast.error("Download failed", { description: text || "Unknown error" });
+        return;
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+    a.download = `transcript-${(user as any).student_id || user.studentId || user.id}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
 
       await CampusDatabase.addAuditLog(
-        user.id, user.fullName, "STUDENT", "Pay Fees", "User", user.id,
-        `Paid ${payAmount} ETB online. Card digits: ****${cardNumber.slice(-4)}`
+        user.id, user.fullName, "STUDENT", "Download Transcript",
+        "Transcript", transcripts[0]?.id || "", "Downloaded official transcript PDF."
       );
 
-      toast.success("Payment successful", {
-        description: `${payAmount.toLocaleString()} ETB has been credited to your account.`,
+      toast.success("Transcript downloaded", {
+        description: "Your official academic transcript PDF is ready.",
       });
-      setPayAmount(0);
-      setCardNumber("");
-      setShowPayModal(false);
-      await loadData();
     } catch (err: any) {
-      console.error(err);
-      toast.error("Payment failed", {
-        description: err?.message || "Unknown error. Please try again.",
+      console.error("[transcript] download failed:", err);
+      toast.error("Download failed", {
+        description: err?.message || "Unknown error.",
       });
     }
   };
@@ -1213,7 +1280,6 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
     { id: "attendance", label: "Live Attendance", shortLabel: "Attendance", Icon: CheckCircle2 },
     { id: "grades", label: "Grades & Assessments", shortLabel: "Grades", Icon: CheckCircle2 },
     { id: "transcript", label: "Official Transcript", shortLabel: "Transcript", Icon: Award },
-    { id: "dormitory", label: "Dormitory Management", shortLabel: "Dormitory", Icon: Home },
     { id: "fees", label: "Finance & Tuition", shortLabel: "Tuition", Icon: CreditCard, isFees: true },
   ] as const;
 
@@ -2794,208 +2860,183 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
               </motion.div>
             )}
 
-            {activeTab === "transcript" && (
-              <motion.div
-                key="student-transcript-tab"
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -15 }}
-                className="space-y-6"
-              >
-                <div>
-                  <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900">
-                    Official Academic Transcript
-                  </h2>
-                  <p className="text-slate-500 text-xs sm:text-sm">
-                    Download your generated digital transcript verified with a QR-verification signature.
-                  </p>
-                </div>
+{activeTab === "transcript" && (
+  <motion.div
+    key="student-transcript-tab"
+    initial={{ opacity: 0, y: 15 }}
+    animate={{ opacity: 1, y: 0 }}
+    exit={{ opacity: 0, y: -15 }}
+    className="space-y-6"
+  >
+    <div>
+      <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900">
+        Official Academic Transcript
+      </h2>
+      <p className="text-slate-500 text-xs sm:text-sm">
+        Download your official transcript as a signed PDF. Locked if you have an
+        outstanding balance (BR-05).
+      </p>
+    </div>
 
-                {user.outstandingFees && user.outstandingFees > 0 ? (
-                  <div className="bg-red-50 border border-red-200 text-red-950 p-6 rounded-xl flex items-start space-x-4 max-w-2xl">
-                    <AlertCircle className="w-6 h-6 text-danger mt-1 flex-shrink-0" />
-                    <div className="space-y-2">
-                      <h4 className="font-display font-bold text-danger text-base">
-                        Transcript Locked (UC-S-13 / BR-05)
-                      </h4>
-                      <p className="text-xs md:text-sm">
-                        Academic regulations state that transcripts cannot be generated or released for students with outstanding financial balances. Your current outstanding fee balance is{" "}
-                        <strong>{user.outstandingFees} ETB</strong>.
-                      </p>
-                      <button
-                        onClick={() => setActiveTab("fees")}
-                        className="bg-danger hover:bg-red-700 text-white px-5 py-2.5 rounded-lg text-xs font-semibold transition mt-2"
-                      >
-                        Clear Fees to Unlock
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-6">
-                    <div
-                      className="bg-white border-2 border-slate-200 rounded-2xl p-4 sm:p-8 max-w-3xl shadow-xl border-t-8 border-t-amber-500 relative overflow-hidden print:shadow-none print:border-0"
-                      id="printable-transcript-view"
+    {(() => {
+      const t = transcripts[0];
+      const approvedGrades = grades.filter(
+        (g) => isMe(g.studentId) && g.status === "APPROVED"
+      );
+      const blocked = (user.outstandingFees ?? 0) > 0;
+
+      return (
+<div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-sm space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${
+                        t?.is_approved
+                          ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                          : "bg-amber-50 text-amber-800 border border-amber-200"
+                      }`}
                     >
-                      <div className="absolute inset-0 flex items-center justify-center opacity-[0.03] pointer-events-none">
-                        <UniversitySeal className="w-96 h-96 text-primary" />
-                      </div>
-                      <div className="relative z-10">
-                        <div className="text-center border-b-2 border-slate-200/80 pb-6 space-y-2">
-                          <div className="flex justify-center mb-2">
-                            <UniversitySeal className="w-16 h-16 sm:w-18 sm:h-18 drop-shadow-md" />
-                          </div>
-                          <h3 className="font-serif font-bold text-xl sm:text-2xl tracking-tight text-slate-950 uppercase">
-                            Mekdela Amba University
-                          </h3>
-                          <p className="text-[10px] sm:text-xs uppercase tracking-widest text-slate-600 font-mono font-bold">
-                          Office of the University Registrar · የሪጅስትራር ጽሕፈት ቤት
-                          </p>
-                          <p className="text-[11px] text-slate-500 italic font-serif">
-                           "Veritas, Scientia et Virtus" · South Wollo, Amhara Region, Ethiopia
-                          </p>
-                          <div className="pt-1 flex items-center justify-center gap-2">
-                            <span className="inline-block text-[10px] bg-emerald-50 text-emerald-800 px-3 py-0.5 rounded-full font-mono font-bold border border-emerald-200 shadow-2xs">
-                             OFFICIAL DIGITAL RECORD · CRYPTOGRAPHICALLY VERIFIED
-                            </span>
-                          </div>
-                        </div>
+                      {t?.is_approved ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Official / Issued
+                        </>
+                      ) : (
+                        <>
+                          <Clock className="w-3.5 h-3.5" />
+                          Pending Registrar Sign-Off
+                        </>
+                      )}
+                    </span>
+                    <span className="text-xs text-slate-500 font-mono">
+                      {t?.issued_by ? `Issued by: ${t.issued_by}` : "Auto-synced with approved grades"}
+                    </span>
+                  </div>
 
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 py-5 text-xs border-b border-slate-100 font-sans">
-                          <div className="space-y-1.5 bg-slate-50/70 p-4 rounded-xl border border-slate-200/60">
-                            <p>
-                              <span className="text-slate-500">Student Name:</span>{" "}
-                              <strong className="text-slate-900 font-serif text-sm">{user.fullName}</strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Student ID / Matr.:</span>{" "}
-                              <strong className="text-slate-900 font-mono font-bold">{user.studentId}</strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Academic College:</span>{" "}
-                              <strong className="text-slate-800">{user.department}</strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Major Program:</span>{" "}
-                              <strong className="text-slate-800">{user.program}</strong>
-                            </p>
-                          </div>
-                          <div className="space-y-1.5 bg-slate-50/70 p-4 rounded-xl border border-slate-200/60 md:text-right">
-                            <p>
-                              <span className="text-slate-500">Issue Date:</span>{" "}
-                              <strong className="text-slate-800">
-                                {new Date().toLocaleDateString("en-US", {
-                                  year: "numeric",
-                                  month: "long",
-                                  day: "numeric",
-                                })}
-                              </strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Academic Standing:</span>{" "}
-                              <strong className="text-emerald-700 font-bold">Good Standing (Dean's Honor)</strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Cumulative GPA:</span>{" "}
-                              <strong className="text-primary-700 font-serif text-base font-bold">
-                                {user.cgpa?.toFixed(2)} / 4.00
-                              </strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Graduation Status:</span>{" "}
-                              <strong className="text-slate-800">In Progress (Year 4, Term II)</strong>
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="py-6 space-y-4">
-                          <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-1">
-                            <h4 className="font-serif font-bold text-slate-900 text-sm tracking-wide uppercase">
-                              Course Credits & Verified Grade Ledger
-                            </h4>
-                            <span className="text-[10px] font-mono text-slate-500">
-                              Curriculum Code: B.Sc.-SE-2023
-                            </span>
-                          </div>
-                          <div className="overflow-x-auto">
-                            <table className="w-full text-left border-collapse text-xs min-w-[600px]">
-                              <thead>
-                                <tr className="border-b-2 border-slate-200 bg-slate-100/70 text-slate-600 font-mono text-[11px]">
-                                  <th className="py-2.5 px-3">Course Code</th>
-                                  <th className="py-2.5 px-3">Course Title</th>
-                                  <th className="py-2.5 px-3 text-center">Credit Hours (ECTS)</th>
-                                  <th className="py-2.5 px-3 text-center">Letter Grade</th>
-                                  <th className="py-2.5 px-3 text-center">Grade Point</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-slate-100 text-slate-800 font-sans">
-                                {getMyGrades().map((g) => (
-                                  <tr key={g.id} className="hover:bg-slate-50/50">
-                                    <td className="py-3 px-3 font-mono font-bold text-primary-900">{g.courseCode}</td>
-                                    <td className="py-3 px-3 font-medium">{g.courseTitle}</td>
-                                    <td className="py-3 px-3 text-center font-mono">
-                                      {g.creditHours} ({Math.round(g.creditHours * 1.6)} ECTS)
-                                    </td>
-                                    <td className="py-3 px-3 text-center">
-                                      <span className="inline-block font-mono font-bold px-2 py-0.5 rounded bg-blue-50 text-primary-800 border border-blue-100">
-                                        {g.letterGrade}
-                                      </span>
-                                    </td>
-                                    <td className="py-3 px-3 text-center font-mono font-bold">
-                                      {(g.gradePoint ?? 0).toFixed(2)}
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        </div>
-
-                        <div className="border-t-2 border-slate-200 pt-6 mt-4 grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
-                          <div className="text-center space-y-1">
-                            <div className="h-10 border-b border-slate-300 flex items-end justify-center pb-1">
-                              <span className="font-serif italic text-xs text-slate-600">Dr. Befekadu Mengistu</span>
-                            </div>
-                            <p className="text-[10px] font-mono text-slate-500 uppercase">Head, Dept. of Software Eng.</p>
-                          </div>
-                          <div className="text-center flex flex-col items-center justify-center">
-                            <div className="w-16 h-16 rounded-full border-2 border-dashed border-amber-500/80 bg-amber-50/40 flex flex-col items-center justify-center p-1 shadow-inner">
-                              <span className="text-[8px] font-mono font-bold text-amber-800 leading-tight text-center">
-                                MAU OFFICIAL REGISTRAR SEAL
-                              </span>
-                            </div>
-                            <span className="text-[9px] font-mono text-slate-400 mt-1">
-                              Doc Ref: MAU-TR-{Date.now().toString().slice(-6)}
-                            </span>
-                          </div>
-                          <div className="text-center space-y-1">
-                            <div className="h-10 border-b border-slate-300 flex items-end justify-center pb-1">
-                              <span className="font-serif italic text-xs text-slate-600">Abebech Tadesse, M.Sc.</span>
-                            </div>
-                            <p className="text-[10px] font-mono text-slate-500 uppercase">University Registrar Director</p>
-                          </div>
-                        </div>
-
-                        <div className="border-t border-slate-100 mt-6 pt-4 flex flex-col sm:flex-row sm:justify-between items-center gap-2 text-[10px] font-mono text-slate-400">
-                         <p>© Mekdela Amba University Registrar's Directorate · All Rights Reserved</p>
-<p>Verification Code: VERIFY-MAU-771 · Tulu Awlia, Ethiopia</p>
-                        </div>
-                      </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 block">
+                        Student
+                      </span>
+                      <p className="text-sm font-bold text-slate-800">{user.fullName}</p>
+                      <p className="text-xs text-slate-500 font-mono">{user.studentId || "—"}</p>
                     </div>
-
-                    <div className="flex gap-3">
-                      <button
-                        onClick={() => window.print()}
-                        className="university-gradient hover:opacity-95 text-white px-6 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition flex items-center space-x-2 shadow-md border border-amber-400/20"
-                      >
-                        <Download className="w-4 h-4" />
-                        <span>Print Official Certificate PDF</span>
-                      </button>
+                    <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 block">
+                        CGPA
+                      </span>
+                      <p className="text-2xl font-display font-black text-slate-900">
+                        {Number(t?.cgpa ?? user.cgpa ?? 0).toFixed(2)}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        Earned credits: {t?.total_credits ?? 0} · Attempted:{" "}
+                        {approvedGrades.reduce((s, g) => s + (g.creditHours || 0), 0)}
+                      </p>
                     </div>
                   </div>
-                )}
-              </motion.div>
-            )}
 
+{t?.verification_code && (
+                    <div className="p-3 rounded-xl bg-cyan-50 border border-cyan-200 flex items-start space-x-3 text-xs">
+                      <ShieldCheck className="w-4 h-4 text-cyan-600 mt-0.5 shrink-0" />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <span className="font-bold text-cyan-900">Verification Code</span>
+                        <p className="font-mono text-cyan-800 break-all">
+                          {t.verification_code}
+                        </p>
+                        {t?.document_hash && (
+                          <p className="font-mono text-[11px] text-cyan-700 break-all">
+                            SHA-256: {t.document_hash}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {t?.is_approved && (
+                    <div className="p-5 rounded-xl bg-gradient-to-br from-amber-50 via-white to-emerald-50 border-2 border-amber-300/80 shadow-sm space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider font-bold text-amber-800">
+                          <Award className="w-4 h-4 text-amber-600" />
+                          Certificate of Academic Record
+                        </span>
+                        <span className="text-[11px] font-mono text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded-full">
+                          Verified
+                        </span>
+                      </div>
+                      <p className="text-sm text-slate-700">
+                        This certifies that <strong className="text-slate-900">{user.fullName}</strong>{" "}
+                        ({user.studentId || "—"}) holds an official transcript record with CGPA{" "}
+                        <strong className="text-slate-900">
+                          {Number(t?.cgpa ?? user.cgpa ?? 0).toFixed(2)}
+                        </strong>{" "}
+                        and <strong className="text-slate-900">{t?.total_credits ?? 0}</strong> earned
+                        credits, issued by{" "}
+                        <strong className="text-slate-900">{t?.issued_by || "Registrar"}</strong>.
+                      </p>
+                      <div className="text-[11px] font-mono text-slate-500 flex flex-wrap gap-x-6 gap-y-1 pt-1 border-t border-amber-200/60">
+                        <span>Code: {t.verification_code || "—"}</span>
+                        {t?.document_hash && (
+                          <span className="break-all">SHA-256: {t.document_hash}</span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+          {blocked ? (
+            <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-start space-x-3">
+              <Lock className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold block mb-1">Transcript locked (BR-05)</span>
+                Outstanding balance:{" "}
+                <strong>{(user.outstandingFees ?? 0).toLocaleString()} ETB</strong>.
+                Clear your fees via the Finance tab first.
+              </div>
+            </div>
+          ) : approvedGrades.length === 0 ? (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              No approved grades yet. Your transcript will be available once your
+              registrar approves the course grades.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-100 text-slate-600 font-mono uppercase text-[10px] tracking-wider">
+                  <tr>
+                    <th className="text-left p-2">Code</th>
+                    <th className="text-left p-2">Course</th>
+                    <th className="text-right p-2">Cr</th>
+                    <th className="text-right p-2">Grade</th>
+                    <th className="text-right p-2">GP</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {approvedGrades.map((g) => (
+                    <tr key={g.id} className="border-t border-slate-100">
+                      <td className="p-2 font-mono font-bold text-primary">
+                        {g.courseCode}
+                      </td>
+                      <td className="p-2">{g.courseTitle}</td>
+                      <td className="p-2 text-right">{g.creditHours}</td>
+                      <td className="p-2 text-right font-bold">{g.letterGrade}</td>
+                      <td className="p-2 text-right">{g.gradePoint?.toFixed(2)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+<button
+                    onClick={handleDownloadTranscriptPdf}
+                    disabled={blocked || approvedGrades.length === 0}
+                    className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-primary hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-sm flex items-center justify-center space-x-2 transition"
+                  >
+            <Download className="w-4 h-4" />
+            <span>Download Official Transcript (PDF)</span>
+          </button>
+        </div>
+      );
+    })()}
+  </motion.div>
+)}
             {activeTab === "fees" && (
               <motion.div
                 key="student-fees-tab"
