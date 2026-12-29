@@ -19,7 +19,15 @@ class GatewayConfigView(APIView):
             return Response({"error": "Invalid gateway key"}, status=403)
         result = []
         for d in IoTUniversalDevice.objects.filter(is_active=True):
-            conn = (d.control_config or {}).get("connection")
+            cfg = d.control_config or {}
+            conn = cfg.get("connection")
+            if not isinstance(conn, dict) or not conn.get("type"):
+                if cfg.get("protocol") or cfg.get("url"):
+                    conn = {
+                        "type": str(cfg.get("protocol", "http")).lower(),
+                        "url": cfg.get("url", ""),
+                        "method": cfg.get("method", "POST"),
+                    }
             if isinstance(conn, dict) and conn.get("type"):
                 result.append({
                     **conn,
