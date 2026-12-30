@@ -413,7 +413,7 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
                     <span>ALL SYSTEMS NOMINAL • UPTIME 99.98%</span>
                   </div>
                   <h1 className="text-3xl sm:text-4xl lg:text-5xl font-display font-black text-white tracking-tight leading-tight">
-                    ICT Command Center
+                    Admin Command Center
                   </h1>
                   <p className="text-slate-300/90 text-sm max-w-2xl leading-relaxed">
                     Full control over user provisioning, audit trails, infrastructure telemetry,
