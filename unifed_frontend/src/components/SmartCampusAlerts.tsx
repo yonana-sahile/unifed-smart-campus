@@ -59,7 +59,7 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
     };
   }, []);
 
-  // ✅ FIXED: async save + refresh + audit log
+// ✅ FIXED: async save + refresh + audit log
   const handleCreateAlert = async (e: FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !message.trim()) {
@@ -67,18 +67,25 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
       return;
     }
 
+    const sender = `${user.fullName} (${user.role})`;
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
     setIsSaving(true);
     try {
       const created: any = await CampusDatabase.addCampusAlert({
-        title,
-        message,
+        title: title.trim(),
+        message: message.trim(),
         category,
         severity,
         targetAudience,
-        senderName: `${user.fullName} (${user.role})`,
-        activeUntil: "2026-09-30",
+        target_audience: targetAudience,
+        senderName: sender,
+        sender_name: sender,
+        activeUntil: expiresAt,
+        active_until: expiresAt,
         channelsSent: channels,
-      });
+        channels_sent: channels,
+      } as any);
 
       // Fire-and-forget audit log
       CampusDatabase.addAuditLog(
@@ -108,7 +115,6 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
       setIsSaving(false);
     }
   };
-
   // ✅ Safe filter (alerts is always an array now, but belt-and-suspenders)
   const safeAlerts = Array.isArray(alerts) ? alerts : [];
   const filteredAlerts = safeAlerts.filter((a) => {

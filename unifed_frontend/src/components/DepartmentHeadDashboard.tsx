@@ -169,6 +169,25 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
       setLoading(false);
     }
   };
+  const gradingHandoff = useMemo(() => {
+    return grades.reduce(
+      (acc, g) => {
+        const rec = g as Record<string, unknown>;
+        const status = String(rec.status ?? "").toUpperCase();
+        const isLocked = Boolean(rec.is_locked ?? rec.locked_at);
+        if (isLocked || status === "APPROVED" || status === "LOCKED") {
+          acc.approvedOrLocked += 1;
+        } else if (status === "SUBMITTED" || status === "PENDING_REGISTRAR") {
+          acc.submitted += 1;
+        } else {
+          acc.draft += 1;
+        }
+        return acc;
+      },
+      { submitted: 0, approvedOrLocked: 0, draft: 0 }
+    );
+  }, [grades]);
+
   const stats = useMemo(() => {
     const total = grades.length;
     const passed = grades.filter((g) => (g.totalGrade ?? 0) >= 50).length;
@@ -735,7 +754,7 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                   metrics={[
                     { value: pulseMetrics.passRate.value, label: pulseMetrics.passRate.label, suffix: pulseMetrics.passRate.suffix, accent: "emerald" },
                     { value: pulseMetrics.loadHealth.value, label: pulseMetrics.loadHealth.label, suffix: pulseMetrics.loadHealth.suffix, accent: "blue" },
-                                     { value: pulseMetrics.satisfaction.value, label: pulseMetrics.satisfaction.label, suffix: pulseMetrics.satisfaction.suffix, accent: "amber", noData: (pulseMetrics.satisfaction as any).noData },
+                                     { value: pulseMetrics.satisfaction.value, label: pulseMetrics.satisfaction.label, suffix: pulseMetrics.satisfaction.suffix, accent: "amber", noData: pulseMetrics.satisfaction.noData },
                     { value: pulseMetrics.coverage.value, label: pulseMetrics.coverage.label, suffix: pulseMetrics.coverage.suffix, accent: "violet" },
                   ]}
                 />
@@ -789,6 +808,20 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                           <MiniStat icon={Award} label="Avg Grade" value={`${stats.avgGrade.toFixed(1)}%`} />
                           <MiniStat icon={GraduationCap} label="Distinctions" value={String(grades.filter((g) => (g.totalGrade ?? 0) >= 85).length)} />
                           <MiniStat icon={Activity} label="Evaluations" value={String(evaluations.length)} />
+                        </div>
+                        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                          <span className="text-slate-500">Registrar handoff (read-only):</span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
+                              Submitted: {gradingHandoff.submitted}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200">
+                              Approved/Locked: {gradingHandoff.approvedOrLocked}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200">
+                              Draft: {gradingHandoff.draft}
+                            </span>
+                          </div>
                         </div>
                       </div>
 

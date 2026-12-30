@@ -2139,7 +2139,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                         }`}
                     >
                       <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                      <span>Gemini AI Modeler</span>
+                      <span>Groq AI Modeler</span>
                     </button>
                   </div>
                 </div>
