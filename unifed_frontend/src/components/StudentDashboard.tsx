@@ -155,7 +155,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
 
   const handleDownloadTranscriptPdf = async () => {
     const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
-    const token = localStorage.getItem("access_token");
+    let token = localStorage.getItem("access_token");
     if (!token) {
       toast.error("Sign in required", {
         description: "Please log in again to download your transcript.",
@@ -163,15 +163,41 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
       return;
     }
 
-    try {
-      const res = await fetch(`${API}/transcripts/download/`, {
-        headers: { Authorization: `Bearer ${token}` },
+    const requestPdf = (accessToken: string) =>
+      fetch(`${API}/transcripts/download/`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
       });
+
+    try {
+      let res = await requestPdf(token);
+
+      if (res.status === 401) {
+        const refresh = localStorage.getItem("refresh_token");
+        if (refresh) {
+          const refreshRes = await fetch(`${API}/auth/token/refresh/`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ refresh }),
+          });
+          if (refreshRes.ok) {
+            const refreshed = await refreshRes.json().catch(() => ({}));
+            if (refreshed?.access) {
+              token = refreshed.access;
+              localStorage.setItem("access_token", token);
+              res = await requestPdf(token);
+            }
+          }
+        }
+      }
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
+        const msg =
+          res.status === 401
+            ? data?.detail || "Session expired (401). Please log out and sign in again."
+            : data?.error || data?.detail || `Request failed (${res.status}).`;
         toast.error("Cannot download transcript", {
-          description: data?.error || `Request failed (${res.status}).`,
+          description: msg,
         });
         return;
       }
@@ -180,7 +206,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-    a.download = `transcript-${(user as any).student_id || user.studentId || user.id}.pdf`;
+      a.download = `transcript-${(user as any).student_id || user.studentId || user.id}.pdf`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -192,29 +218,37 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
       });
     }
   };
-
-  useEffect(() => {
+useEffect(() => {
     loadData();
   }, []);
 
-  useEffect(() => {
+useEffect(() => {
     if (activeTab !== "clinic" || clinicSsoToken) return;
     const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
     const token = localStorage.getItem("access_token");
     if (!token) return;
-    fetch(`${API}/clinic-sso/`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({}),
-    })
-      .then((r) => (r.ok ? r.json() : Promise.reject(r)))
-      .then((data) => setClinicSsoToken(data.token))
-      .catch(() => setClinicSsoToken(null));
-  }, [activeTab, clinicSsoToken]);
 
+void (async () => {
+      try {
+        const r = await fetch(`${API}/clinic-sso/`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({}),
+        });
+        if (!r.ok) {
+          setClinicSsoToken(null);
+          return;
+        }
+        const data = await r.json();
+        setClinicSsoToken(data?.token ?? null);
+      } catch {
+        setClinicSsoToken(null);
+      }
+    })();
+  }, [activeTab, clinicSsoToken]);
   // Fit the Clearance iframe exactly to the visible screen (no overlap, no double scroll)
   useEffect(() => {
     if (activeTab !== "clearance" || clearanceFullscreen) return;
@@ -3094,19 +3128,27 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                     <div className="border-t border-slate-100 pt-3 space-y-2">
                       <div className="flex justify-between py-1">
                         <span className="text-slate-400 font-mono">Account Bank</span>
-                        <strong className="text-slate-800">Commercial Bank of Ethiopia</strong>
+                        <strong className="text-slate-800">
+                          {settings?.bank_name || settings?.bankName || import.meta.env.VITE_BANK_NAME || "Not configured"}
+                        </strong>
                       </div>
                       <div className="flex justify-between py-1">
                         <span className="text-slate-400 font-mono">Account Name</span>
-                        <strong className="text-slate-800">Mekdela Amba University</strong>
+                        <strong className="text-slate-800">
+                          {settings?.bank_account_name || settings?.bankAccountName || import.meta.env.VITE_BANK_ACCOUNT_NAME || "Not configured"}
+                        </strong>
                       </div>
                       <div className="flex justify-between py-1">
-                        <span className="text-slate-400 font-mono">Routing Number (ABA)</span>
-                        <strong className="text-slate-800 font-mono">CBETETAA</strong>
+                        <span className="text-slate-400 font-mono">SWIFT / Routing Code</span>
+                        <strong className="text-slate-800 font-mono">
+                          {settings?.bank_swift_code || settings?.bankSwiftCode || import.meta.env.VITE_BANK_SWIFT_CODE || "—"}
+                        </strong>
                       </div>
                       <div className="flex justify-between py-1">
                         <span className="text-slate-400 font-mono">Account Number</span>
-                        <strong className="text-slate-800 font-mono">1000-2345-6789-01</strong>
+                        <strong className="text-slate-800 font-mono">
+                          {settings?.bank_account_number || settings?.bankAccountNumber || import.meta.env.VITE_BANK_ACCOUNT_NUMBER || "—"}
+                        </strong>
                       </div>
                     </div>
                   </div>

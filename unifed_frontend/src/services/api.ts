@@ -609,7 +609,7 @@ export const updateSettings = (id: string, patch: any): Promise<SystemSettings> 
 
 // ---------- AI ----------
 export const predictStudentRisk = async (studentId: string): Promise<AIRiskPrediction> => {
-  const raw: any = await api.post('/ai/predict-risk/', { studentId }).then(r => r.data);
+  const raw: any = await api.post('/ai/predict_risk/', { studentId }).then(r => r.data);
   return {
     classification: raw.classification,
     dropoutProbability: raw.dropout_probability ?? raw.dropoutProbability ?? 0,
@@ -620,7 +620,7 @@ export const predictStudentRisk = async (studentId: string): Promise<AIRiskPredi
     recommendedAction: raw.recommended_action ?? raw.recommendedAction ?? '',
   } as any;
 };
-export const generateExamQuestions = (params: { courseId: string; topic: string; numberOfQuestions: number; difficulty: string; }): Promise<{ success: boolean; questions: any[]; error?: string; }> => api.post('/ai/generate-exam/', params).then(r => r.data);
+export const generateExamQuestions = (params: { courseId: string; topic: string; numberOfQuestions: number; difficulty: string; }): Promise<{ success: boolean; questions: any[]; error?: string; }> => api.post('/ai/generate_exam/', params).then(r => r.data);
 export const getCourseAdvisor = (data: { studentId?: string; interests: string; program: string; currentSemester?: string; completedCourses?: string[]; }): Promise<{ summary: string; recommendations: any[]; }> => api.post('/ai/course-advisor/', data).then(r => r.data);
 export const sendChatMessage = (payload: { message: string; history?: { role: 'user' | 'assistant'; content: string; }[]; }): Promise<{ reply: string; }> => api.post('/ai/chat/', payload).then(r => r.data);
 
