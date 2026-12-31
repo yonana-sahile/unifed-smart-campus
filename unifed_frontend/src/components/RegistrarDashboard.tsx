@@ -39,6 +39,8 @@ import {
   markAllRead,
 } from "../utils/notifications";
 
+const STUDENT_PROGRAM_OPTIONS = ["Regular", "Extension", "Distance", "Remedial"] as const;
+
 /**
  * Small animated count-up used by the hero + stat cards.
  * Runs once on mount, then stays at the target value.
@@ -327,6 +329,13 @@ const loadData = async () => {
       toast.error("Student ID is required");
       return;
     }
+    const selectedProgram = STUDENT_PROGRAM_OPTIONS.find(
+      (program) => program === newStudentDraft.program
+    );
+    if (!selectedProgram) {
+      toast.error("Select a program");
+      return;
+    }
 
     setSaving(true);
     const tId = toast.loading("Creating student record…");
@@ -349,7 +358,7 @@ const loadData = async () => {
         password: tempPassword,
         role: "STUDENT",
         student_id: newStudentDraft.studentId.trim(),
-        program: newStudentDraft.program || null,
+        program: selectedProgram,
         academic_year: newStudentDraft.academicYear ?? null,
         semester: newStudentDraft.semester ?? null,
         outstanding_fees: newStudentDraft.outstandingFees ?? 0,
@@ -1831,13 +1840,29 @@ const navItems = [
                               <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                                 Program
                               </label>
-                              <input
-                                type="text"
-                                className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
-                                value={current.program || ""}
-                                onChange={(e) => setCurrent({ program: e.target.value })}
-                                placeholder="Software Engineering"
-                              />
+                              {isCreating ? (
+                                <select
+                                  required
+                                  className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
+                                  value={current.program || ""}
+                                  onChange={(e) => setCurrent({ program: e.target.value })}
+                                >
+                                  <option value="">Select a program</option>
+                                  {STUDENT_PROGRAM_OPTIONS.map((program) => (
+                                    <option key={program} value={program}>
+                                      {program}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <input
+                                  type="text"
+                                  className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
+                                  value={current.program || ""}
+                                  onChange={(e) => setCurrent({ program: e.target.value })}
+                                  placeholder="Software Engineering"
+                                />
+                              )}
                             </div>
                             <div>
                               <label className="block text-[11px] font-semibold text-slate-600 mb-1">
@@ -1871,23 +1896,25 @@ const navItems = [
                                 placeholder="2"
                               />
                             </div>
-                            <div className="sm:col-span-2">
-                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                                CGPA (0.00 – 4.00)
-                              </label>
-                              <input
-                                type="number"
-                                step="0.01"
-                                min={0}
-                                max={4}
-                                className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-900 font-mono placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
-                                value={current.cgpa ?? ""}
-                                onChange={(e) =>
-                                  setCurrent({ cgpa: parseFloat(e.target.value) || undefined })
-                                }
-                                placeholder="3.50"
-                              />
-                            </div>
+                            {!isCreating && (
+                              <div className="sm:col-span-2">
+                                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                                  CGPA (0.00 – 4.00)
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min={0}
+                                  max={4}
+                                  className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-900 font-mono placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
+                                  value={current.cgpa ?? ""}
+                                  onChange={(e) =>
+                                    setCurrent({ cgpa: parseFloat(e.target.value) || undefined })
+                                  }
+                                  placeholder="3.50"
+                                />
+                              </div>
+                            )}
                           </div>
                         </section>
 

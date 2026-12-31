@@ -40,13 +40,21 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
 
   const canDispatch = ["ADMIN", "DEAN", "DEPARTMENT_HEAD", "REGISTRAR", "FINANCE_OFFICER"].includes(user.role);
 
+  const instructorAlertsOnly = (data: unknown): CampusAlert[] =>
+    Array.isArray(data)
+      ? data.filter((alert: any) => {
+          const sender = String(alert?.senderName ?? alert?.sender_name ?? "").trim();
+          return /\(INSTRUCTOR\)$/i.test(sender);
+        })
+      : [];
+
   // ✅ FIXED: real load on mount
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
         const data = await CampusDatabase.getCampusAlerts();
-        if (mounted) setAlerts(Array.isArray(data) ? data : []);
+        if (mounted) setAlerts(instructorAlertsOnly(data));
       } catch (err) {
         console.warn("[alerts] failed to load:", err);
         if (mounted) setAlerts([]);
@@ -100,7 +108,7 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
 
       // Refresh from server
       const refreshed = await CampusDatabase.getCampusAlerts();
-      setAlerts(Array.isArray(refreshed) ? refreshed : []);
+      setAlerts(instructorAlertsOnly(refreshed));
 
       setShowCreateModal(false);
       setTitle("");

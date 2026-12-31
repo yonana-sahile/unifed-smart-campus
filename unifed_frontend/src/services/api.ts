@@ -102,9 +102,12 @@ api.interceptors.response.use(
       const refresh = getRefreshToken();
       if (!refresh) {
         const hasUser = !!localStorage.getItem('uscms_current_user');
-        if (hasUser) {
-          console.warn('[auth] No refresh token but user was logged in — forcing logout');
+        const hadAuthorization = !!originalRequest.headers?.Authorization;
+        if (hasUser && hadAuthorization) {
+          console.warn('[auth] No refresh token for an authenticated request — forcing logout');
           forceLogout();
+        } else if (hasUser) {
+          console.warn('[auth] Unauthenticated request returned 401 — keeping local demo session');
         } else {
           console.warn('[auth] No refresh token and no user — ignoring (probably login page)');
         }
@@ -416,6 +419,19 @@ export const deleteAssignment = (id: string): Promise<void> => api.delete(`/assi
 export const getSubmissions = (): Promise<Submission[]> => api.get('/submissions/').then(r => unwrapList<any>(r.data).map(mapSubmission));
 export const saveSubmissions = (submissions: Submission[]): Promise<Submission[]> => api.put('/submissions/', submissions).then(r => r.data);
 export const addSubmission = (submission: any): Promise<Submission> => api.post('/submissions/', submission).then(r => mapSubmission(r.data));
+export const uploadSubmission = (
+  formData: FormData,
+  onUploadProgress?: (progress: number) => void,
+  signal?: AbortSignal,
+): Promise<Submission> =>
+  api.post('/submissions/', formData, {
+    signal,
+    onUploadProgress: (event) => {
+      if (event.total && onUploadProgress) {
+        onUploadProgress(Math.round((event.loaded / event.total) * 100));
+      }
+    },
+  }).then(r => mapSubmission(r.data));
 export const updateSubmission = (id: string, submission: any): Promise<Submission> => api.patch(`/submissions/${numericId(id)}/`, submission).then(r => mapSubmission(r.data));
 export const deleteSubmission = (id: string): Promise<void> => api.delete(`/submissions/${numericId(id)}/`).then(() => undefined);
 
@@ -513,6 +529,34 @@ export const saveLibraryResources = (resources: LibraryResource[]): Promise<Libr
 export const addLibraryResource = (payload: any): Promise<LibraryResource> => api.post('/library-resources/', payload).then(r => r.data);
 export const updateLibraryResource = (id: string, patch: any): Promise<LibraryResource> => api.patch(`/library-resources/${numericId(id, 'LIB_')}/`, patch).then(r => r.data);
 export const deleteLibraryResource = (id: string): Promise<void> => api.delete(`/library-resources/${numericId(id, 'LIB_')}/`).then(() => undefined);
+export const downloadLibraryResource = async (id: string): Promise<string> => {
+  const response = await api.get(`/library-resources/${numericId(id, 'LIB_')}/download/`, {
+    responseType: 'blob',
+  });
+  const disposition = String(response.headers['content-disposition'] ?? '');
+  const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  const quotedName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
+  let filename = `library-resource-${numericId(id, 'LIB_')}`;
+  if (encodedName) {
+    try {
+      filename = decodeURIComponent(encodedName);
+    } catch {
+      filename = encodedName;
+    }
+  } else if (quotedName) {
+    filename = quotedName;
+  }
+
+  const objectUrl = URL.createObjectURL(response.data);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  return filename;
+};
 
 // ---------- PAYMENTS ----------
 export const getPayments = (): Promise<PaymentTransaction[]> => api.get('/payments/').then(r => unwrapList<PaymentTransaction>(r.data));
@@ -520,6 +564,120 @@ export const savePayments = (payments: PaymentTransaction[]): Promise<PaymentTra
 export const addPayment = (payload: any): Promise<PaymentTransaction> => api.post('/payments/', payload).then(r => r.data);
 export const updatePayment = (id: string, patch: any): Promise<PaymentTransaction> => api.patch(`/payments/${numericId(id, 'PAY_')}/`, patch).then(r => r.data);
 export const deletePayment = (id: string): Promise<void> => api.delete(`/payments/${numericId(id, 'PAY_')}/`).then(() => undefined);
+
+export type ManualPaymentFeeType = 'Course Fee' | 'Due Date Fee' | 'Lost ID Card' | 'Other';
+export type ManualPaymentStatus = 'Pending' | 'Approved' | 'Rejected';
+
+export interface ManualPayment {
+  id: string;
+  feeType: ManualPaymentFeeType;
+  amount: string;
+  transactionReference: string;
+  receiptUrl: string;
+  receiptName: string;
+  studentName: string;
+  studentId: string;
+  studentPk: string;
+  status: ManualPaymentStatus;
+  rejectionReason: string | null;
+  reviewedByName: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+}
+
+const mapManualPayment = (payment: any): ManualPayment => ({
+  id: String(payment.id),
+  feeType: payment.fee_type,
+  amount: String(payment.amount),
+  transactionReference: payment.transaction_reference,
+  receiptUrl: payment.receipt_url,
+  receiptName: payment.receipt_name,
+  studentName: payment.student_name,
+  studentId: payment.student_id ?? '',
+  studentPk: String(payment.student),
+  status: payment.status,
+  rejectionReason: payment.rejection_reason,
+  reviewedByName: payment.reviewed_by_name ?? null,
+  reviewedAt: payment.reviewed_at ?? null,
+  createdAt: payment.created_at,
+});
+
+export const getManualPayments = (): Promise<ManualPayment[]> =>
+  api.get('/manual-payments/').then((response) =>
+    unwrapList<any>(response.data).map(mapManualPayment)
+  );
+
+export const submitManualPayment = (payload: {
+  feeType: ManualPaymentFeeType;
+  amount: number | string;
+  transactionReference: string;
+  receipt: File;
+}): Promise<ManualPayment> => {
+  const formData = new FormData();
+  formData.append('fee_type', payload.feeType);
+  formData.append('amount', String(payload.amount));
+  formData.append('transaction_reference', payload.transactionReference);
+  formData.append('receipt', payload.receipt);
+  return api.post('/manual-payments/', formData).then((response) => mapManualPayment(response.data));
+};
+
+export const getManualPaymentReviewQueue = (filters?: {
+  status?: string;
+  search?: string;
+}): Promise<ManualPayment[]> =>
+  api.get('/manual-payments/review-queue/', { params: filters }).then((response) =>
+    unwrapList<any>(response.data).map(mapManualPayment)
+  );
+
+export const approveManualPayment = (id: string): Promise<ManualPayment> =>
+  api.post(`/manual-payments/${numericId(id)}/approve/`).then((response) => mapManualPayment(response.data));
+
+export const rejectManualPayment = (
+  id: string,
+  rejectionReason: string
+): Promise<ManualPayment> =>
+  api.post(`/manual-payments/${numericId(id)}/reject/`, {
+    rejection_reason: rejectionReason,
+  }).then((response) => mapManualPayment(response.data));
+
+const requestManualPaymentReceipt = async (
+  id: string,
+  download: boolean
+): Promise<{ blob: Blob; filename: string }> => {
+  const response = await api.get(`/manual-payments/${numericId(id)}/receipt/`, {
+    params: download ? { download: '1' } : undefined,
+    responseType: 'blob',
+  });
+  const disposition = String(response.headers['content-disposition'] ?? '');
+  const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  const quotedName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
+  let filename = `manual-payment-${numericId(id)}-receipt`;
+  if (encodedName) {
+    try {
+      filename = decodeURIComponent(encodedName);
+    } catch {
+      filename = encodedName;
+    }
+  } else if (quotedName) {
+    filename = quotedName;
+  }
+  return { blob: response.data as Blob, filename };
+};
+
+export const fetchManualPaymentReceipt = (id: string) =>
+  requestManualPaymentReceipt(id, false);
+
+export const downloadManualPaymentReceipt = async (id: string): Promise<void> => {
+  const { blob, filename } = await requestManualPaymentReceipt(id, true);
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+};
 
 // ---------- SCHOLARSHIPS ----------
 export const getScholarships = (): Promise<Scholarship[]> => api.get('/scholarships/').then(r => unwrapList<Scholarship>(r.data));
@@ -1031,7 +1189,7 @@ export const CampusDatabase = {
   getAssignments, saveAssignments, addAssignment, updateAssignment, deleteAssignment,
 
   // Submissions
-  getSubmissions, saveSubmissions, addSubmission, updateSubmission, deleteSubmission,
+  getSubmissions, saveSubmissions, addSubmission, uploadSubmission, updateSubmission, deleteSubmission,
 
   // Exams
   getExams, addQuestion, createExam, updateExam, pushExam, deleteExam, saveExams,
@@ -1055,10 +1213,13 @@ export const CampusDatabase = {
   getAttendanceSessions, getAttendanceSession, getActiveAttendanceSessions, openAttendanceSession, closeAttendanceSession, checkInAttendance,
 
   // Library Resources
-  getLibraryResources, saveLibraryResources, addLibraryResource, updateLibraryResource, deleteLibraryResource,
+  getLibraryResources, saveLibraryResources, addLibraryResource, updateLibraryResource, deleteLibraryResource, downloadLibraryResource,
 
   // Payments
   getPayments, savePayments, addPayment, updatePayment, deletePayment,
+  getManualPayments, submitManualPayment, getManualPaymentReviewQueue,
+  approveManualPayment, rejectManualPayment, fetchManualPaymentReceipt,
+  downloadManualPaymentReceipt,
 
   // Scholarships
   getScholarships, saveScholarships, addScholarship, updateScholarship, deleteScholarship,

@@ -1,6 +1,6 @@
-import { useState, useEffect, useRef, DragEvent, ChangeEvent } from "react";
+import { useState, useEffect, useRef, useCallback, DragEvent, ChangeEvent, FormEvent } from "react";
 import type { User, Course, CourseMaterial, Announcement, Assignment, Submission, Exam, ExamAttempt, Grade, LibraryResource } from "../types";
-import { CampusDatabase } from "../services/api";
+import { CampusDatabase, type ManualPayment, type ManualPaymentFeeType } from "../services/api";
 import { UniversityTopBar, AcademicFooter, UniversitySeal } from "./UniversityHeader";
 import { SmartAICopilot } from "./SmartAICopilot";
 import { SmartCampusFacilities } from "./SmartCampusFacilities";
@@ -71,6 +71,9 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   const [libraryResources, setLibraryResources] = useState<LibraryResource[]>([]);
   const [librarySearch, setLibrarySearch] = useState("");
   const [libraryType, setLibraryType] = useState<string>("ALL");
+  const [downloadingLibraryResourceId, setDownloadingLibraryResourceId] = useState<string | null>(null);
+  const [confirmDeleteLibraryResourceId, setConfirmDeleteLibraryResourceId] = useState<string | null>(null);
+  const [deletingLibraryResourceId, setDeletingLibraryResourceId] = useState<string | null>(null);
 
   const [instructors, setInstructors] = useState<User[]>([]);
   const [evaluationCourseId, setEvaluationCourseId] = useState<string>("");
@@ -102,6 +105,14 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   const [payAmount, setPayAmount] = useState<number>(0);
   const [cardNumber, setCardNumber] = useState("");
   const [showPayModal, setShowPayModal] = useState(false);
+  const [manualFeeType, setManualFeeType] = useState<ManualPaymentFeeType | "">("");
+  const [manualPaymentAmount, setManualPaymentAmount] = useState("");
+  const [manualTransactionReference, setManualTransactionReference] = useState("");
+  const [manualPaymentReceipt, setManualPaymentReceipt] = useState<File | null>(null);
+  const [manualPayments, setManualPayments] = useState<ManualPayment[]>([]);
+  const [loadingManualPayments, setLoadingManualPayments] = useState(false);
+  const [submittingManualPayment, setSubmittingManualPayment] = useState(false);
+  const manualPaymentReceiptInputRef = useRef<HTMLInputElement>(null);
 
   const [draggingAssignmentId, setDraggingAssignmentId] = useState<string | null>(null);
   const [uploadedFiles, setUploadedFiles] = useState<{ [assignmentId: string]: string }>({});
@@ -331,7 +342,28 @@ void (async () => {
       setExamAttempts(Array.isArray(getSafe(6, [])) ? getSafe(6, []) : []);
       setGrades(Array.isArray(getSafe(7, [])) ? getSafe(7, []) : []);
       setSettings(getSafe(8, null));
-      setLibraryResources(Array.isArray(getSafe(10, [])) ? getSafe(10, []) : []);
+      const libraryData = (Array.isArray(getSafe(10, [])) ? getSafe(10, []) : []) as Array<LibraryResource & {
+        resource_type?: string;
+        file_url?: string;
+        extension?: string;
+        file_size?: string;
+        downloads_count?: number;
+        access_level?: LibraryResource["accessLevel"];
+        uploaded_by?: string;
+        uploaded_at?: string;
+      }>;
+      setLibraryResources(libraryData.map((resource) => ({
+        ...resource,
+        id: String(resource.id),
+        resourceType: resource.resource_type ?? resource.resourceType,
+        fileUrl: resource.file_url ?? resource.fileUrl ?? "",
+        extension: resource.extension ?? "",
+        fileSize: resource.file_size ?? resource.fileSize ?? "",
+        downloadsCount: resource.downloads_count ?? resource.downloadsCount ?? 0,
+        accessLevel: resource.access_level ?? resource.accessLevel,
+        uploadedBy: resource.uploaded_by ?? resource.uploadedBy ?? "",
+        uploadedAt: resource.uploaded_at ?? resource.uploadedAt ?? "",
+      })) as LibraryResource[]);
       setTranscripts(Array.isArray(getSafe(11, [])) ? getSafe(11, []) : []);
 
       const allUsers: User[] = Array.isArray(getSafe(9, [])) ? getSafe(9, []) : [];
@@ -347,6 +379,61 @@ void (async () => {
       console.error("Critical failure loading student data:", error);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const refreshManualPayments = useCallback(async () => {
+    setLoadingManualPayments(true);
+    try {
+      setManualPayments(await CampusDatabase.getManualPayments());
+    } catch (error: any) {
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      toast.error("Couldn't load payment submissions", { description: detail });
+    } finally {
+      setLoadingManualPayments(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "fees") void refreshManualPayments();
+  }, [activeTab, refreshManualPayments, user.id]);
+
+  const handleManualPaymentSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const amount = Number(manualPaymentAmount);
+    if (!manualFeeType || !Number.isFinite(amount) || amount <= 0 || !manualPaymentReceipt) {
+      toast.error("Enter a fee type and positive amount, and attach a receipt.");
+      return;
+    }
+
+    setSubmittingManualPayment(true);
+    try {
+      const created = await CampusDatabase.submitManualPayment({
+        feeType: manualFeeType,
+        amount: manualPaymentAmount,
+        transactionReference: manualTransactionReference.trim(),
+        receipt: manualPaymentReceipt,
+      });
+      setManualPayments((previous) => [created, ...previous]);
+      setManualFeeType("");
+      setManualPaymentAmount("");
+      setManualTransactionReference("");
+      setManualPaymentReceipt(null);
+      if (manualPaymentReceiptInputRef.current) {
+        manualPaymentReceiptInputRef.current.value = "";
+      }
+      toast.success("Payment submitted", {
+        description: "Your receipt and payment details were submitted for review.",
+      });
+    } catch (error: any) {
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      toast.error("Payment submission failed", { description: detail });
+    } finally {
+      setSubmittingManualPayment(false);
     }
   };
 
@@ -618,37 +705,13 @@ void (async () => {
       const formData = new FormData();
       formData.append("assignment", String(parseInt(String(assignmentId).replace(/\D/g, "")) || assignmentId));
       formData.append("assignment_title", matchedAssignment?.title || "Assignment");
-      formData.append("course", String(matchedAssignment?.courseId || 1));
-      formData.append("student", String(parseInt(String(user.id).replace(/\D/g, "")) || user.id));
-      formData.append("student_name", user.fullName);
+      formData.append("course", String(matchedAssignment?.courseId || "").trim());
       formData.append("status", "PENDING");
       formData.append("file", file);
 
-      const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
-      const token = localStorage.getItem("access_token");
-
-      const created: any = await new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open("POST", `${API}/submissions/`);
-        if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable) {
-            const pct = Math.round((e.loaded / e.total) * 100);
-            setUploadProgress((prev) => ({ ...prev, [assignmentId]: pct }));
-          }
-        };
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            try { resolve(JSON.parse(xhr.responseText)); } catch { resolve({}); }
-          } else {
-            reject(new Error(`Upload failed (${xhr.status}): ${xhr.responseText || "Unknown"}`));
-          }
-        };
-        xhr.onerror = () => reject(new Error("Network error during upload."));
-        xhr.onabort = () => reject(new Error("Upload cancelled."));
-        controller.signal.addEventListener("abort", () => xhr.abort());
-        xhr.send(formData);
-      });
+      const created = await CampusDatabase.uploadSubmission(formData, (pct) => {
+        setUploadProgress((prev) => ({ ...prev, [assignmentId]: pct }));
+      }, controller.signal);
 
       const normalized: Submission = {
         id: String(created?.id ?? "SUB_" + Date.now()),
@@ -1274,13 +1337,41 @@ void (async () => {
         (r.isbn && r.isbn.includes(librarySearch))
     );
 
+  const getLibraryFileExtension = (resource: LibraryResource) =>
+    String((resource as LibraryResource & { extension?: string }).extension ?? resource.fileUrl ?? "")
+      .split("?")[0].split(".").pop()?.toUpperCase() ?? "";
+
+  const canDeleteLibraryResource = (resource: LibraryResource) =>
+    user.role === "ADMIN" ||
+    user.role === "LIBRARY_STAFF" ||
+    String(resource.uploadedBy ?? "").trim().toLowerCase() === user.fullName.trim().toLowerCase();
+
+  const getLibraryPrimaryAction = (resource: LibraryResource) => {
+    if (resource.resourceType === "VIDEO") return "Watch";
+    if (String(resource.resourceType) === "AUDIO") return "Listen";
+    if (getLibraryFileExtension(resource) === "PDF") return "Study";
+    return "Open";
+  };
+
+  const stopLibraryMedia = () => {
+    document.querySelectorAll<HTMLMediaElement>("[data-library-media]").forEach((media) => media.pause());
+  };
+
+  const openLibraryReader = (resource: LibraryResource) => {
+    stopLibraryMedia();
+    setOpenReaderResource(resource);
+  };
+
+  const closeLibraryReader = () => {
+    stopLibraryMedia();
+    setOpenReaderResource(null);
+  };
+
   const handleLibraryDownload = async (res: LibraryResource) => {
+    setDownloadingLibraryResourceId(res.id);
     try {
       const nextCount = (res.downloadsCount ?? 0) + 1;
-      const numericId = String(res.id).replace(/^LIB_/, "");
-      await (CampusDatabase as any).updateLibraryResource?.(numericId, {
-        downloads_count: nextCount,
-      });
+      await CampusDatabase.downloadLibraryResource(res.id);
       setLibraryResources((prev) =>
         prev.map((r) => (r.id === res.id ? { ...r, downloadsCount: nextCount } : r))
       );
@@ -1301,6 +1392,26 @@ void (async () => {
         ? JSON.stringify(err.response.data)
         : err?.message || "Unknown error";
       toast.error("Download failed", { description: detail });
+    } finally {
+      setDownloadingLibraryResourceId(null);
+    }
+  };
+
+  const handleLibraryDelete = async (resource: LibraryResource) => {
+    if (!canDeleteLibraryResource(resource)) return;
+    setDeletingLibraryResourceId(resource.id);
+    try {
+      await CampusDatabase.deleteLibraryResource(resource.id);
+      setLibraryResources((previous) => previous.filter((item) => item.id !== resource.id));
+      setConfirmDeleteLibraryResourceId(null);
+      toast.success("Resource deleted", { description: `"${resource.title}" was removed from the library.` });
+    } catch (error: any) {
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      toast.error("Delete failed", { description: detail });
+    } finally {
+      setDeletingLibraryResourceId(null);
     }
   };
 
@@ -2479,16 +2590,25 @@ void (async () => {
                         <option value="ALL">All Media Types</option>
                         <option value="BOOK">Digital Books (PDF / ePub)</option>
                         <option value="VIDEO">Video Lectures (MP4)</option>
+                        <option value="AUDIO">Audio Files</option>
                         <option value="ARTICLE">Articles & Papers</option>
                         <option value="LECTURE_NOTE">Lecture Slides</option>
                       </select>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                      {visibleLibraryResources.map((res) => (
+                      {loading ? Array.from({ length: 6 }, (_, index) => (
+                        <div key={`library-skeleton-${index}`} className="rounded-2xl border border-slate-200 bg-white p-5 animate-pulse">
+                          <div className="h-5 w-28 rounded bg-slate-200 mb-5" />
+                          <div className="h-4 w-3/4 rounded bg-slate-200 mb-2" />
+                          <div className="h-3 w-1/2 rounded bg-slate-100 mb-5" />
+                          <div className="h-20 rounded-xl bg-slate-100 mb-5" />
+                          <div className="h-9 rounded-lg bg-slate-100" />
+                        </div>
+                      )) : visibleLibraryResources.map((res) => (
                         <div
                           key={res.id}
-                          className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm hover:shadow-md hover:border-primary/40 transition flex flex-col justify-between"
+                          className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-md hover:border-primary/40 transition flex flex-col justify-between focus-within:ring-2 focus-within:ring-primary/30"
                         >
                           <div className="space-y-3">
                             <div className="flex justify-between items-start gap-2">
@@ -2498,10 +2618,12 @@ void (async () => {
                                     ? "bg-blue-50 text-blue-700 border border-blue-200"
                                     : res.resourceType === "VIDEO"
                                     ? "bg-purple-50 text-purple-700 border border-purple-200"
+                                    : String(res.resourceType) === "AUDIO"
+                                    ? "bg-amber-50 text-amber-700 border border-amber-200"
                                     : "bg-emerald-50 text-emerald-700 border border-emerald-200"
                                 }`}
                               >
-                                {res.resourceType} • {res.fileSize ?? "—"}
+                                {res.resourceType} • {getLibraryFileExtension(res) || "FILE"} • {res.fileSize ?? "—"}
                               </span>
 
                               <div className="flex items-center gap-1.5 shrink-0">
@@ -2533,6 +2655,35 @@ void (async () => {
                               {res.description}
                             </p>
 
+                            {res.fileUrl && res.resourceType === "VIDEO" && (
+                              <video
+                                className="w-full max-h-56 rounded-lg bg-black"
+                                src={res.fileUrl}
+                                controls
+                                preload="metadata"
+                                playsInline
+                                data-library-media
+                              >
+                                Your browser does not support video playback.
+                              </video>
+                            )}
+                            {res.fileUrl && String(res.resourceType) === "AUDIO" && (
+                              <div className="rounded-xl border border-amber-100 bg-amber-50/60 p-3 space-y-2">
+                                <div className="flex items-center justify-between text-[10px] font-semibold text-amber-800">
+                                  <span>Audio preview</span>
+                                  <span>{getLibraryFileExtension(res)}</span>
+                                </div>
+                                <div className="flex items-center justify-center gap-1 h-5" aria-hidden="true">
+                                  {Array.from({ length: 24 }, (_, index) => (
+                                    <span key={index} className="w-1 rounded-full bg-amber-400/80" style={{ height: `${6 + ((index * 7) % 15)}px` }} />
+                                  ))}
+                                </div>
+                                <audio className="w-full" src={res.fileUrl} controls preload="metadata" data-library-media>
+                                  Your browser does not support audio playback.
+                                </audio>
+                              </div>
+                            )}
+
                             <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
                               <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600">
                                 {res.category}
@@ -2545,22 +2696,81 @@ void (async () => {
                             </div>
                           </div>
 
-                          <div className="pt-4 mt-4 border-t border-slate-100 flex items-center justify-between">
-                            <span className="text-[10px] font-mono text-slate-400">
-                              {res.accessLevel === "PUBLIC" ? "🌐 Public" : "🎓 Students Only"}
+                          <div className="pt-4 mt-4 border-t border-slate-100 space-y-3">
+                            <span className="block text-[10px] font-mono text-slate-400">
+                              {res.accessLevel === "PUBLIC" ? "Public" : "Students Only"} · {res.category}
                             </span>
-                            <button
-                              onClick={() => handleLibraryDownload(res)}
-                              className="bg-primary hover:bg-primary-600 text-white px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1 transition"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>Download</span>
-                            </button>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openLibraryReader(res)}
+                                disabled={!res.fileUrl}
+                                className="flex-1 min-w-[100px] bg-primary hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-2 rounded-lg text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2"
+                              >
+                                {getLibraryPrimaryAction(res)}
+                              </button>
+                              {getLibraryFileExtension(res) === "PDF" && res.fileUrl && (
+                                <a
+                                  href={res.fileUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-3 py-2 rounded-lg border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                                >
+                                  New tab
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleLibraryDownload(res)}
+                                disabled={!res.fileUrl || downloadingLibraryResourceId === res.id}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50 disabled:cursor-wait focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                              >
+                                {downloadingLibraryResourceId === res.id ? "Downloading…" : <><Download className="w-3.5 h-3.5" />Download</>}
+                              </button>
+                              {canDeleteLibraryResource(res) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteLibraryResourceId(res.id)}
+                                  disabled={deletingLibraryResourceId === res.id}
+                                  className="px-3 py-2 rounded-lg border border-rose-200 text-rose-700 text-xs font-semibold hover:bg-rose-50 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                                >
+                                  Delete
+                                </button>
+                              )}
+                            </div>
+                            {confirmDeleteLibraryResourceId === res.id && canDeleteLibraryResource(res) && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3" role="group" aria-label={`Confirm deletion of ${res.title}`}>
+                                <span className="text-xs text-rose-800">Remove this resource?</span>
+                                {deletingLibraryResourceId === res.id ? (
+                                  <div className="flex items-center gap-2 animate-pulse" role="status" aria-label="Deleting resource">
+                                    <span className="h-2 w-14 rounded bg-rose-200" />
+                                    <span className="text-xs text-rose-700">Deleting…</span>
+                                  </div>
+                                ) : (
+                                  <div className="flex gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteLibraryResourceId(null)}
+                                      className="rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleLibraryDelete(res)}
+                                      className="rounded-md bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                                    >
+                                      Confirm delete
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
                         </div>
                       ))}
 
-                      {visibleLibraryResources.length === 0 && (
+                      {!loading && visibleLibraryResources.length === 0 && (
                         <div className="col-span-full text-center py-16 bg-white border border-slate-200 rounded-xl">
                           <div className="w-16 h-16 mx-auto rounded-full bg-slate-100 flex items-center justify-center mb-4">
                             <BookOpen className="w-8 h-8 text-slate-400" />
@@ -2584,7 +2794,7 @@ void (async () => {
                     readingList={readingList}
                     resources={libraryResources}
                     onOpen={(res) => {
-                      setOpenReaderResource(res);
+                      openLibraryReader(res);
                     }}
                     onGoToCatalog={() => setLibraryView("CATALOG")}
                   />
@@ -3152,6 +3362,148 @@ void (async () => {
                       </div>
                     </div>
                   </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  <form
+                    onSubmit={handleManualPaymentSubmit}
+                    className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-sm space-y-4"
+                  >
+                    <div>
+                      <h3 className="font-display font-bold text-slate-900">Submit a Manual Payment</h3>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Enter your payment details and attach the receipt for review.
+                      </p>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label htmlFor="manual-payment-fee-type" className="block text-xs font-semibold text-slate-600">
+                        Fee type
+                      </label>
+                      <select
+                        id="manual-payment-fee-type"
+                        required
+                        value={manualFeeType}
+                        onChange={(event) => setManualFeeType(event.target.value as ManualPaymentFeeType | "")}
+                        className="w-full border border-slate-200 rounded-lg px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-primary/30"
+                      >
+                        <option value="">Select fee type</option>
+                        <option value="Course Fee">Course Fee</option>
+                        <option value="Due Date Fee">Due Date Fee</option>
+                        <option value="Lost ID Card">Lost ID Card</option>
+                        <option value="Other">Other</option>
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label htmlFor="manual-payment-amount" className="block text-xs font-semibold text-slate-600">
+                          Amount (ETB)
+                        </label>
+                        <input
+                          id="manual-payment-amount"
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          required
+                          value={manualPaymentAmount}
+                          onChange={(event) => setManualPaymentAmount(event.target.value)}
+                          className="w-full border border-slate-200 rounded-lg px-3 py-2.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/30"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label htmlFor="manual-payment-reference" className="block text-xs font-semibold text-slate-600">
+                          Transaction reference
+                        </label>
+                        <input
+                          id="manual-payment-reference"
+                          type="text"
+                          maxLength={100}
+                          required
+                          value={manualTransactionReference}
+                          onChange={(event) => setManualTransactionReference(event.target.value)}
+                          className="w-full border border-slate-200 rounded-lg px-3 py-2.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/30"
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label htmlFor="manual-payment-receipt" className="block text-xs font-semibold text-slate-600">
+                        Receipt (PDF, JPG, PNG, or WEBP; max 10 MB)
+                      </label>
+                      <input
+                        ref={manualPaymentReceiptInputRef}
+                        id="manual-payment-receipt"
+                        type="file"
+                        accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp"
+                        required
+                        onChange={(event) => setManualPaymentReceipt(event.target.files?.[0] ?? null)}
+                        className="w-full text-xs text-slate-600 file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-200"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={submittingManualPayment}
+                      className="w-full rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-primary-600 disabled:cursor-wait disabled:opacity-60"
+                    >
+                      {submittingManualPayment ? "Submitting…" : "Submit Payment"}
+                    </button>
+                  </form>
+
+                  <section className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-sm space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h3 className="font-display font-bold text-slate-900">My Payment Submissions</h3>
+                        <p className="text-xs text-slate-500 mt-1">Track the status of receipts you have submitted.</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void refreshManualPayments()}
+                        disabled={loadingManualPayments}
+                        className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-wait disabled:opacity-50"
+                      >
+                        Refresh
+                      </button>
+                    </div>
+                    {loadingManualPayments ? (
+                      <p className="text-xs text-slate-500 py-3" role="status">Loading submissions…</p>
+                    ) : manualPayments.length === 0 ? (
+                      <p className="text-xs text-slate-500 py-3">No manual payments submitted yet.</p>
+                    ) : (
+                      <ul className="divide-y divide-slate-100">
+                        {manualPayments.map((payment) => (
+                          <li key={payment.id} className="flex items-start justify-between gap-3 py-3 first:pt-1">
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-slate-800">
+                                {payment.feeType} · {Number(payment.amount).toLocaleString()} ETB
+                              </p>
+                              <p className="mt-1 text-[11px] text-slate-500">
+                                Ref: {payment.transactionReference} · {new Date(payment.createdAt).toLocaleDateString()}
+                              </p>
+                              {payment.status === "Rejected" && payment.rejectionReason && (
+                                <p className="mt-1 text-[11px] text-rose-700">
+                                  Reason: {payment.rejectionReason}
+                                </p>
+                              )}
+                              {payment.reviewedAt && (
+                                <p className="mt-1 text-[11px] text-slate-500">
+                                  Reviewed by {payment.reviewedByName || "Finance Officer"} · {new Date(payment.reviewedAt).toLocaleDateString()}
+                                </p>
+                              )}
+                            </div>
+                            <span
+                              className={`shrink-0 rounded-full border px-2 py-1 text-[10px] font-semibold ${
+                                payment.status === "Approved"
+                                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                  : payment.status === "Rejected"
+                                  ? "border-rose-200 bg-rose-50 text-rose-700"
+                                  : "border-amber-200 bg-amber-50 text-amber-700"
+                              }`}
+                            >
+                              {payment.status}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
                 </div>
 
                 {showPayModal && (
@@ -3739,7 +4091,7 @@ void (async () => {
           initialLocation={
             readingList.findItem(openReaderResource.id)?.lastLocation
           }
-          onClose={() => setOpenReaderResource(null)}
+          onClose={closeLibraryReader}
           onProgress={(percent, location) => {
             readingList.updateProgress(
               openReaderResource.id,

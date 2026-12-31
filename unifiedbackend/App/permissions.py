@@ -21,6 +21,25 @@ class IsRegistrar(permissions.BasePermission):
         return request.user.is_authenticated and request.user.role == 'REGISTRAR'
 
 
+class IsFinanceOfficer(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'FINANCE_OFFICER'
+
+
+class IsManualPaymentOwnerOrFinanceOfficer(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return (
+            request.user.is_authenticated
+            and request.user.role in ('STUDENT', 'FINANCE_OFFICER')
+        )
+
+    def has_object_permission(self, request, view, obj):
+        return (
+            request.user.role == 'FINANCE_OFFICER'
+            or (request.user.role == 'STUDENT' and obj.student_id == request.user.id)
+        )
+
+
 class IsAuditor(permissions.BasePermission):
     def has_permission(self, request, view):
         return request.user.is_authenticated and request.user.role == 'AUDITOR'

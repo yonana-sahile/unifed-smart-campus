@@ -22,6 +22,7 @@ router.register(r'attendance', views.AttendanceRecordViewSet, basename='attendan
 router.register(r'attendance-sessions', views.AttendanceSessionViewSet, basename='attendance-session')
 router.register(r'library-resources', views.LibraryResourceViewSet)
 router.register(r'payments', views.PaymentTransactionViewSet, basename='payment')
+router.register(r'manual-payments', views.ManualPaymentViewSet, basename='manual-payment')
 router.register(r'scholarships', views.ScholarshipViewSet)
 router.register(r'course-outlines', views.CourseOutlineFormViewSet)
 router.register(r'evaluations', views.InstructorEvaluationViewSet)

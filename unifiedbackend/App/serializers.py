@@ -1,8 +1,12 @@
+import os
 from rest_framework import serializers
 from django.contrib.auth.password_validation import validate_password
 from django.db import transaction
 from django.utils import timezone
+from rest_framework.reverse import reverse
 from .models import *
+
+STUDENT_PROGRAM_OPTIONS = ('Regular', 'Extension', 'Distance', 'Remedial')
 
 
 # ---------- USER ----------
@@ -28,6 +32,19 @@ class UserSerializer(serializers.ModelSerializer):
         extra_kwargs = {
             'avatar_url': {'required': False, 'allow_blank': True, 'allow_null': True},
         }
+
+    def validate(self, attrs):
+        request = self.context.get('request')
+        is_registrar_student_creation = (
+            self.instance is None
+            and attrs.get('role', 'STUDENT') == 'STUDENT'
+            and getattr(getattr(request, 'user', None), 'role', None) == 'REGISTRAR'
+        )
+        if is_registrar_student_creation and attrs.get('program') not in STUDENT_PROGRAM_OPTIONS:
+            raise serializers.ValidationError({
+                'program': f"Choose one of: {', '.join(STUDENT_PROGRAM_OPTIONS)}."
+            })
+        return attrs
 
     def create(self, validated_data):
         password = validated_data.pop('password', None) or 'password'
@@ -116,7 +133,14 @@ class SubmissionSerializer(serializers.ModelSerializer):
     class Meta:
         model = Submission
         fields = '__all__'
-        read_only_fields = ['id', 'submitted_at']
+        read_only_fields = [
+            'id',
+            'submitted_at',
+            'student',
+            'student_name',
+            'course',
+            'assignment_title',
+        ]
 
     def get_file_url(self, obj):
         if obj.file:
@@ -312,9 +336,52 @@ class CourseOutlineFormSerializer(serializers.ModelSerializer):
 
 # ---------- LIBRARY RESOURCE ----------
 class LibraryResourceSerializer(serializers.ModelSerializer):
+    extension = serializers.SerializerMethodField()
+
     class Meta:
         model = LibraryResource
         fields = '__all__'
+        read_only_fields = ['uploaded_by']
+
+    def get_extension(self, instance):
+        source = instance.file.name if instance.file else instance.file_url or ''
+        path = source.split('?', 1)[0]
+        filename = path.rsplit('/', 1)[-1]
+        return filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
+
+    def validate_file(self, uploaded_file):
+        if uploaded_file is None:
+            return uploaded_file
+
+        extension = uploaded_file.name.rsplit('.', 1)[-1].lower() if '.' in uploaded_file.name else ''
+        allowed_extensions = {
+            'pdf', 'doc', 'docx', 'epub', 'ppt', 'pptx',
+            'mp4', 'webm', 'mp3', 'wav',
+        }
+        if extension not in allowed_extensions:
+            raise serializers.ValidationError(
+                'Unsupported file type. Upload PDF, Word, EPUB, PowerPoint, MP4, WebM, MP3, or WAV files.'
+            )
+
+        resource_type = self.initial_data.get(
+            'resource_type',
+            getattr(self.instance, 'resource_type', None),
+        )
+        if extension in {'mp4', 'webm'} and resource_type != 'VIDEO':
+            raise serializers.ValidationError('MP4 and WebM files must be cataloged as Video.')
+        if extension in {'mp3', 'wav'} and resource_type != 'AUDIO':
+            raise serializers.ValidationError('MP3 and WAV files must be cataloged as Audio.')
+        if extension not in {'mp4', 'webm', 'mp3', 'wav'} and resource_type in {'VIDEO', 'AUDIO'}:
+            raise serializers.ValidationError('Video and Audio resources require a matching media file.')
+        return uploaded_file
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.file:
+            request = self.context.get('request')
+            file_url = instance.file.url
+            data['file_url'] = request.build_absolute_uri(file_url) if request else file_url
+        return data
 
 
 # ---------- PAYMENT TRANSACTION ----------
@@ -323,6 +390,53 @@ class PaymentTransactionSerializer(serializers.ModelSerializer):
         model = PaymentTransaction
         fields = '__all__'
         read_only_fields = ['status', 'verified_by']
+
+
+# ---------- MANUAL PAYMENT SUBMISSION ----------
+class ManualPaymentSerializer(serializers.ModelSerializer):
+    receipt = serializers.FileField(write_only=True)
+    receipt_url = serializers.SerializerMethodField()
+    receipt_name = serializers.SerializerMethodField()
+    student_name = serializers.CharField(source='student.full_name', read_only=True)
+    student_id = serializers.CharField(source='student.student_id', read_only=True)
+    reviewed_by_name = serializers.CharField(
+        source='reviewed_by.full_name',
+        read_only=True,
+        allow_null=True,
+    )
+
+    class Meta:
+        model = ManualPayment
+        fields = '__all__'
+        read_only_fields = [
+            'id', 'student', 'status', 'rejection_reason', 'reviewed_by', 'reviewed_at',
+            'created_at', 'updated_at', 'receipt_url', 'receipt_name', 'student_name',
+            'student_id', 'reviewed_by_name',
+        ]
+
+    def validate_amount(self, amount):
+        if amount <= 0:
+            raise serializers.ValidationError('Amount must be greater than zero.')
+        return amount
+
+    def validate_receipt(self, receipt):
+        extension = os.path.splitext(receipt.name)[1].lower()
+        if extension not in {'.pdf', '.jpg', '.jpeg', '.png', '.webp'}:
+            raise serializers.ValidationError('Upload a PDF, JPG, PNG, or WEBP receipt.')
+        max_size = 10 * 1024 * 1024
+        if receipt.size > max_size:
+            raise serializers.ValidationError('Receipt file must be 10 MB or smaller.')
+        return receipt
+
+    def get_receipt_url(self, instance):
+        return reverse(
+            'manual-payment-receipt',
+            kwargs={'pk': instance.pk},
+            request=self.context.get('request'),
+        )
+
+    def get_receipt_name(self, instance):
+        return instance.receipt.name.rsplit('/', 1)[-1] if instance.receipt else ''
 
 
 # ---------- SCHOLARSHIP ----------

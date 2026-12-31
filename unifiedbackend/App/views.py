@@ -5,6 +5,7 @@ from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import authenticate
+from django.db import transaction
 from django.db.models import Avg, Count, Q, F
 from django.utils import timezone
 from django.core.mail import send_mail
@@ -13,7 +14,7 @@ from .models import *
 from .serializers import *
 from .permissions import *
 import requests
-from django.http import HttpResponse, StreamingHttpResponse
+from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from rest_framework.exceptions import NotFound
 from .camera_utils import encrypt, decrypt, is_private_ip, camera_get, camera_stream
 
@@ -391,6 +392,15 @@ class AssignmentViewSet(BaseViewSet):
 class SubmissionViewSet(BaseViewSet):
     serializer_class = SubmissionSerializer
     parser_classes = [MultiPartParser, FormParser, JSONParser]
+    permission_classes = [permissions.IsAuthenticated]
+
+    def create(self, request, *args, **kwargs):
+        if getattr(request.user, 'role', None) != 'STUDENT':
+            return Response(
+                {'error': 'Only students can submit assignments.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().create(request, *args, **kwargs)
 
     def get_queryset(self):
         user = self.request.user
@@ -404,10 +414,22 @@ class SubmissionViewSet(BaseViewSet):
         return qs
 
     def perform_create(self, serializer):
+        if getattr(self.request.user, 'role', None) != 'STUDENT':
+            raise DRFValidationError({'error': 'Only students can submit assignments.'})
+
+        assignment = serializer.validated_data.get('assignment')
+        if assignment is None:
+            raise DRFValidationError({'assignment': 'This field is required.'})
+
         file = self.request.FILES.get('file')
         if file and not serializer.validated_data.get('file_name'):
             serializer.validated_data['file_name'] = file.name
-        serializer.save()
+        serializer.save(
+            student=self.request.user,
+            student_name=self.request.user.full_name,
+            course=assignment.course,
+            assignment_title=assignment.title,
+        )
 
 
 # ---------- QUESTION ----------
@@ -1100,13 +1122,40 @@ class CourseOutlineFormViewSet(BaseViewSet):
 class LibraryResourceViewSet(BaseViewSet):
     queryset = LibraryResource.objects.all()
     serializer_class = LibraryResourceSerializer
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
-    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    def destroy(self, request, *args, **kwargs):
+        resource = self.get_object()
+        is_manager = request.user.is_superuser or getattr(request.user, 'role', None) in ('ADMIN', 'LIBRARY_STAFF')
+        is_owner = (resource.uploaded_by or '').strip().casefold() == (request.user.full_name or '').strip().casefold()
+        if not is_manager and not is_owner:
+            return Response(
+                {'error': 'Only the resource owner, library staff, or administrators can delete library resources.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        self.check_object_permissions(request, resource)
+        self.perform_destroy(resource)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def perform_create(self, serializer):
+        serializer.save(uploaded_by=self.request.user.full_name)
+
+    @action(detail=True, methods=['get'], permission_classes=[permissions.IsAuthenticated])
     def download(self, request, pk=None):
         resource = self.get_object()
+        if not resource.file:
+            return Response(
+                {'error': 'This library resource has no uploaded file.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
         resource.downloads_count += 1
-        resource.save()
-        return Response({'downloads_count': resource.downloads_count})
+        resource.save(update_fields=['downloads_count'])
+        return FileResponse(
+            resource.file.open('rb'),
+            as_attachment=True,
+            filename=resource.file.name.rsplit('/', 1)[-1],
+        )
 
 
 # ---------- PAYMENT TRANSACTION ----------
@@ -1163,6 +1212,169 @@ class PaymentTransactionViewSet(BaseViewSet):
                 student.save(update_fields=['outstanding_fees'])
 
         return Response({'message': 'Payment verified', 'payment_id': payment.id})
+
+
+class ManualPaymentViewSet(viewsets.ModelViewSet):
+    queryset = ManualPayment.objects.all()
+    serializer_class = ManualPaymentSerializer
+    permission_classes = [permissions.IsAuthenticated, IsStudent]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+    http_method_names = ['get', 'post', 'head', 'options']
+
+    def get_queryset(self):
+        queryset = ManualPayment.objects.select_related(
+            'student', 'reviewed_by'
+        ).order_by('-created_at')
+        if self.request.user.role == 'STUDENT':
+            return queryset.filter(student=self.request.user)
+        if self.request.user.role == 'FINANCE_OFFICER':
+            return queryset
+        return queryset.none()
+
+    def perform_create(self, serializer):
+        serializer.save(student=self.request.user)
+
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='review-queue',
+        permission_classes=[permissions.IsAuthenticated, IsFinanceOfficer],
+    )
+    def review_queue(self, request):
+        queryset = ManualPayment.objects.select_related(
+            'student', 'reviewed_by'
+        ).order_by('-created_at')
+        status_filter = request.query_params.get('status', '').strip()
+        valid_statuses = {value for value, _ in ManualPayment.STATUS_CHOICES}
+        if status_filter and status_filter != 'ALL':
+            if status_filter not in valid_statuses:
+                return Response(
+                    {'status': f'Choose one of: {", ".join(sorted(valid_statuses))}.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            queryset = queryset.filter(status=status_filter)
+
+        search = request.query_params.get('search', '').strip()
+        if search:
+            queryset = queryset.filter(
+                Q(transaction_reference__icontains=search)
+                | Q(fee_type__icontains=search)
+                | Q(student__student_id__icontains=search)
+                | Q(student__username__icontains=search)
+                | Q(student__first_name__icontains=search)
+                | Q(student__last_name__icontains=search)
+                | Q(student__email__icontains=search)
+            )
+        return Response(self.get_serializer(queryset, many=True).data)
+
+    @action(
+        detail=True,
+        methods=['get'],
+        url_path='receipt',
+        permission_classes=[permissions.IsAuthenticated, IsManualPaymentOwnerOrFinanceOfficer],
+    )
+    def receipt(self, request, pk=None):
+        payment = self.get_object()
+        if not payment.receipt:
+            return Response(
+                {'error': 'No receipt is attached to this payment.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        download = request.query_params.get('download', '').lower() in ('1', 'true', 'yes')
+        return FileResponse(
+            payment.receipt.open('rb'),
+            as_attachment=download,
+            filename=payment.receipt.name.rsplit('/', 1)[-1],
+        )
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated, IsFinanceOfficer],
+    )
+    def approve(self, request, pk=None):
+        payment = self.get_object()
+        with transaction.atomic():
+            payment = ManualPayment.objects.select_for_update().get(pk=payment.pk)
+            if payment.status != 'Pending':
+                return Response(
+                    {'error': 'Only pending payments can be approved.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            payment.status = 'Approved'
+            payment.reviewed_by = request.user
+            payment.reviewed_at = timezone.now()
+            payment.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'updated_at'])
+
+            if payment.fee_type in ('Course Fee', 'Due Date Fee'):
+                student = User.objects.select_for_update().get(pk=payment.student_id)
+                student.outstanding_fees = max(
+                    0,
+                    (student.outstanding_fees or 0) - payment.amount,
+                )
+                student.save(update_fields=['outstanding_fees'])
+
+            AuditLog.objects.create(
+                user=request.user,
+                user_name=request.user.full_name,
+                user_role=request.user.role,
+                action='Approve Manual Payment',
+                entity_type='ManualPayment',
+                entity_id=str(payment.pk),
+                description=(
+                    f"Approved {payment.fee_type} payment of {payment.amount} ETB "
+                    f"for {payment.student.full_name} (Ref: {payment.transaction_reference})."
+                ),
+            )
+        return Response(self.get_serializer(payment).data)
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated, IsFinanceOfficer],
+    )
+    def reject(self, request, pk=None):
+        reason = str(request.data.get('rejection_reason') or '').strip()
+        if not reason:
+            return Response(
+                {'rejection_reason': 'A rejection reason is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payment = self.get_object()
+        with transaction.atomic():
+            payment = ManualPayment.objects.select_for_update().get(pk=payment.pk)
+            if payment.status != 'Pending':
+                return Response(
+                    {'error': 'Only pending payments can be rejected.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            payment.status = 'Rejected'
+            payment.rejection_reason = reason
+            payment.reviewed_by = request.user
+            payment.reviewed_at = timezone.now()
+            payment.save(
+                update_fields=[
+                    'status', 'rejection_reason', 'reviewed_by', 'reviewed_at', 'updated_at',
+                ]
+            )
+
+            AuditLog.objects.create(
+                user=request.user,
+                user_name=request.user.full_name,
+                user_role=request.user.role,
+                action='Reject Manual Payment',
+                entity_type='ManualPayment',
+                entity_id=str(payment.pk),
+                description=(
+                    f"Rejected {payment.fee_type} payment of {payment.amount} ETB "
+                    f"for {payment.student.full_name} (Ref: {payment.transaction_reference}). "
+                    f"Reason: {reason}"
+                ),
+            )
+        return Response(self.get_serializer(payment).data)
 
 
 # ---------- SCHOLARSHIP ----------
@@ -1322,6 +1534,12 @@ class FacilityBookingViewSet(BaseViewSet):
 class CampusAlertViewSet(BaseViewSet):
     queryset = CampusAlert.objects.all()
     serializer_class = CampusAlertSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if getattr(self.request.user, 'role', None) == 'STUDENT':
+            return queryset.filter(sender_name__iendswith='(INSTRUCTOR)')
+        return queryset
 
 
 # ---------- CAMPUS MEDIA POST ----------

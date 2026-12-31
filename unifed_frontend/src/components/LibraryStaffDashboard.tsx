@@ -11,8 +11,6 @@ import {
   Download,
   BarChart2,
   Plus,
-  Trash2,
-  Eye,
   Sparkles,
   HardDrive,
   Users,
@@ -27,6 +25,16 @@ import {
 import { motion, AnimatePresence } from "motion/react";
 
 type Tab = "catalog" | "upload" | "analytics" | "reports";
+type LibraryResourceApi = Partial<LibraryResource> & {
+  id: string | number;
+  resource_type?: string;
+  file_url?: string | null;
+  file_size?: string | null;
+  downloads_count?: number;
+  access_level?: LibraryResource["accessLevel"];
+  uploaded_by?: string;
+  uploaded_at?: string;
+};
 
 export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [activeTab, setActiveTab] = useState<Tab>("catalog");
@@ -46,20 +54,51 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
   const [newAccessLevel, setNewAccessLevel] = useState<any>("PUBLIC");
   const [newDescription, setNewDescription] = useState("");
   const [uploadFileName, setUploadFileName] = useState("");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
 
   const [previewResource, setPreviewResource] = useState<LibraryResource | null>(null);
+  const [confirmDeleteResourceId, setConfirmDeleteResourceId] = useState<string | null>(null);
+  const [deletingResourceId, setDeletingResourceId] = useState<string | null>(null);
+  const [downloadingResourceId, setDownloadingResourceId] = useState<string | null>(null);
   const [generatingReport, setGeneratingReport] = useState(false);
+  const canDeleteResources = user.role === "LIBRARY_STAFF" || user.role === "ADMIN";
 
   useEffect(() => {
     loadData();
   }, []);
 
+  const normalizeResource = (resource: LibraryResourceApi): LibraryResource => ({
+    id: String(resource.id),
+    title: resource.title ?? "",
+    author: resource.author ?? "",
+    isbn: resource.isbn ?? "",
+    category: resource.category ?? "General Engineering",
+    resourceType: (resource.resource_type ?? resource.resourceType) as LibraryResource["resourceType"],
+    fileUrl: resource.file_url ?? resource.fileUrl ?? "",
+    fileSize: resource.file_size ?? resource.fileSize ?? "",
+    downloadsCount: resource.downloads_count ?? resource.downloadsCount ?? 0,
+    accessLevel: resource.access_level ?? resource.accessLevel ?? "PUBLIC",
+    uploadedBy: resource.uploaded_by ?? resource.uploadedBy ?? "",
+    uploadedAt: resource.uploaded_at ?? resource.uploadedAt ?? "",
+    description: resource.description ?? "",
+  });
+
+  const getFileExtension = (resource: LibraryResource) =>
+    String(resource.fileUrl ?? "").split("?")[0].split(".").pop()?.toUpperCase() ?? "";
+
+  const getPrimaryAction = (resource: LibraryResource) => {
+    if (resource.resourceType === "VIDEO") return "Watch";
+    if (String(resource.resourceType) === "AUDIO") return "Listen";
+    if (getFileExtension(resource) === "PDF") return "Study";
+    return "Open";
+  };
+
   const loadData = async () => {
     setLoading(true);
     try {
       const data = await CampusDatabase.getLibraryResources();
-      setResources(Array.isArray(data) ? data : []);
+      setResources(Array.isArray(data) ? data.map(normalizeResource) : []);
     } catch (error) {
       console.error("Failed to load library resources:", error);
     } finally {
@@ -84,6 +123,28 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
       alert("Please specify the title and author of the resource.");
       return;
     }
+    if (!uploadFile) {
+      alert("Please select a resource file to upload.");
+      return;
+    }
+
+    const extension = uploadFile.name.split(".").pop()?.toLowerCase() || "";
+    const mediaTypeByExtension: Record<string, string> = {
+      mp4: "VIDEO",
+      webm: "VIDEO",
+      mp3: "AUDIO",
+      wav: "AUDIO",
+    };
+    const inferredMediaType = mediaTypeByExtension[extension];
+    if (inferredMediaType && inferredMediaType !== newResourceType) {
+      alert(`Select ${inferredMediaType.toLowerCase()} as the media type for this file.`);
+      return;
+    }
+    if (!inferredMediaType && ["VIDEO", "AUDIO"].includes(newResourceType)) {
+      alert("Video and Audio resources must use a supported matching media file.");
+      return;
+    }
+
     setUploading(true);
     try {
       const payload: any = {
@@ -92,7 +153,7 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
         isbn: newIsbn || "",
         category: newCategory,
         resource_type: newResourceType,
-        file_size: newResourceType === "VIDEO" ? "380 MB" : "12.4 MB",
+        file_size: `${(uploadFile.size / (1024 * 1024)).toFixed(1)} MB`,
         downloads_count: 0,
         access_level: newAccessLevel,
         uploaded_by: user.fullName,
@@ -101,7 +162,10 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
           "Official curriculum learning material uploaded for student and faculty access.",
       };
 
-      const created: any = await (CampusDatabase as any).addLibraryResource(payload);
+      const formData = new FormData();
+      Object.entries(payload).forEach(([key, value]) => formData.append(key, String(value)));
+      formData.append("file", uploadFile);
+      const created: any = await (CampusDatabase as any).addLibraryResource(formData);
 
       const newRes: LibraryResource = {
         id: String(created?.id ?? "LIB_" + Date.now()),
@@ -121,6 +185,7 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
         uploadedAt:
           created?.uploaded_at ?? created?.uploadedAt ?? new Date().toISOString(),
         description: created?.description ?? payload.description,
+        fileUrl: created?.file_url ?? created?.fileUrl ?? "",
       };
 
       setResources((prev) => [newRes, ...prev]);
@@ -141,6 +206,7 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
       setNewIsbn("");
       setNewDescription("");
       setUploadFileName("");
+      setUploadFile(null);
       setActiveTab("catalog");
     } catch (error: any) {
       console.error("Failed to upload resource:", error);
@@ -153,64 +219,65 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
     }
   };
 
-  // ✅ FIXED: uses DELETE /library-resources/{id}/ instead of PUT
   const handleDeleteResource = async (resourceId: string, title: string) => {
-    if (
-      window.confirm(`Are you sure you want to remove "${title}" from the digital library catalog?`)
-    ) {
-      try {
-        const numericId = String(resourceId).replace(/^LIB_/, "");
-        await (CampusDatabase as any).deleteLibraryResource(numericId);
-
-        setResources((prev) => prev.filter((r) => r.id !== resourceId));
-
-        await CampusDatabase.addAuditLog(
-          user.id,
-          user.fullName,
-          "LIBRARY_STAFF",
-          "Delete E-Resource",
-          "LibraryResource",
-          resourceId,
-          `Removed resource "${title}" from the digital library catalog.`
-        );
-      } catch (error: any) {
-        console.error("Failed to delete resource:", error);
-        const detail = error?.response?.data
-          ? JSON.stringify(error.response.data)
-          : error?.message || "Unknown error";
-        alert("Failed to delete resource: " + detail);
-      }
+    if (!canDeleteResources) return;
+    setDeletingResourceId(resourceId);
+    try {
+      await CampusDatabase.deleteLibraryResource(resourceId);
+      setResources((prev) => prev.filter((r) => r.id !== resourceId));
+      setConfirmDeleteResourceId(null);
+      await CampusDatabase.addAuditLog(
+        user.id,
+        user.fullName,
+        "LIBRARY_STAFF",
+        "Delete E-Resource",
+        "LibraryResource",
+        resourceId,
+        `Removed resource "${title}" from the digital library catalog.`
+      );
+    } catch (error: any) {
+      console.error("Failed to delete resource:", error);
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      alert("Failed to delete resource: " + detail);
+    } finally {
+      setDeletingResourceId(null);
     }
   };
 
-  // ✅ FIXED: uses PATCH /library-resources/{id}/ instead of PUT
   const handleDownloadResource = async (
     resourceId: string,
     title: string,
     fileSize: string
   ) => {
+    setDownloadingResourceId(resourceId);
     try {
       const current = resources.find((r) => r.id === resourceId);
       const nextCount = (current?.downloadsCount ?? 0) + 1;
-      const numericId = String(resourceId).replace(/^LIB_/, "");
-
-      await (CampusDatabase as any).updateLibraryResource(numericId, {
-        downloads_count: nextCount,
-      });
-
+      await CampusDatabase.downloadLibraryResource(resourceId);
       setResources((prev) =>
         prev.map((r) =>
           r.id === resourceId ? { ...r, downloadsCount: nextCount } : r
         )
       );
-
-      alert(`Simulating secure download for "${title}" (${fileSize})`);
+      await CampusDatabase.addAuditLog(
+        user.id,
+        user.fullName,
+        "LIBRARY_STAFF",
+        "Download Library Resource",
+        "LibraryResource",
+        resourceId,
+        `Downloaded "${title}" (${fileSize}).`
+      );
     } catch (error: any) {
-      console.error("Failed to update download count:", error);
+      console.error("Failed to download resource:", error);
       const detail = error?.response?.data
         ? JSON.stringify(error.response.data)
         : error?.message || "Unknown error";
       alert("Download failed: " + detail);
+    } finally {
+      setDownloadingResourceId(null);
     }
   };
 
@@ -612,20 +679,29 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
                       <option value="ALL">All Media Types</option>
                       <option value="BOOK">Digital Books</option>
                       <option value="VIDEO">Video Lectures</option>
+                      <option value="AUDIO">Audio</option>
                       <option value="ARTICLE">Articles</option>
                       <option value="LECTURE_NOTE">Lecture Slides</option>
                     </select>
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                    {filteredResources.map((res, i) => (
+                    {loading ? Array.from({ length: 6 }, (_, index) => (
+                      <div key={`resource-skeleton-${index}`} className="rounded-2xl border border-slate-200 bg-white p-5 animate-pulse">
+                        <div className="h-5 w-28 rounded bg-slate-200 mb-5" />
+                        <div className="h-4 w-3/4 rounded bg-slate-200 mb-2" />
+                        <div className="h-3 w-1/2 rounded bg-slate-100 mb-5" />
+                        <div className="h-20 rounded-xl bg-slate-100 mb-5" />
+                        <div className="h-9 rounded-lg bg-slate-100" />
+                      </div>
+                    )) : filteredResources.map((res, i) => (
                       <motion.div
                         key={res.id}
                         layout
                         initial={{ opacity: 0, y: 10 }}
                         animate={{ opacity: 1, y: 0 }}
                         transition={{ delay: i * 0.03 }}
-                        className="group relative bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-lg hover:border-primary/40 transition-all flex flex-col justify-between overflow-hidden"
+                        className="group relative bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-lg hover:border-primary/40 transition-all flex flex-col justify-between overflow-hidden focus-within:ring-2 focus-within:ring-primary/30"
                       >
                         <div className="absolute top-0 left-0 w-1 h-full bg-gradient-to-b from-primary to-indigo-600 opacity-0 group-hover:opacity-100 transition" />
 
@@ -637,10 +713,12 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
                                   ? "bg-blue-50 text-blue-700 border border-blue-200"
                                   : res.resourceType === "VIDEO"
                                   ? "bg-purple-50 text-purple-700 border border-purple-200"
+                                  : String(res.resourceType) === "AUDIO"
+                                  ? "bg-amber-50 text-amber-700 border border-amber-200"
                                   : "bg-emerald-50 text-emerald-700 border border-emerald-200"
                               }`}
                             >
-                              {res.resourceType} • {res.fileSize}
+                              {res.resourceType} • {getFileExtension(res) || "FILE"} • {res.fileSize}
                             </span>
                             <span className="text-[10px] font-mono text-slate-400 shrink-0 flex items-center space-x-1">
                               <Download className="w-3 h-3" />
@@ -662,44 +740,116 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
                             {res.description}
                           </p>
 
+                          {res.fileUrl && res.resourceType === "VIDEO" && (
+                            <video
+                              className="w-full max-h-48 rounded-xl bg-black"
+                              src={res.fileUrl}
+                              controls
+                              preload="metadata"
+                              playsInline
+                            >
+                              Your browser does not support video playback.
+                            </video>
+                          )}
+                          {res.fileUrl && String(res.resourceType) === "AUDIO" && (
+                            <div className="rounded-xl border border-amber-100 bg-amber-50/60 p-3 space-y-2">
+                              <div className="flex items-center justify-between text-[10px] font-semibold text-amber-800">
+                                <span>Audio preview</span>
+                                <span>{getFileExtension(res)}</span>
+                              </div>
+                              <div className="flex items-center justify-center gap-1 h-5" aria-hidden="true">
+                                {Array.from({ length: 24 }, (_, index) => (
+                                  <span key={index} className="w-1 rounded-full bg-amber-400/80" style={{ height: `${6 + ((index * 7) % 15)}px` }} />
+                                ))}
+                              </div>
+                              <audio className="w-full" src={res.fileUrl} controls preload="metadata">
+                                Your browser does not support audio playback.
+                              </audio>
+                            </div>
+                          )}
+
                           {res.isbn && (
                             <p className="text-[10px] font-mono text-slate-400">
                               ISBN: {res.isbn}
                             </p>
                           )}
+                          <p className="text-[10px] font-mono text-slate-400">
+                            {res.category} · {res.fileSize || "Size unavailable"}
+                          </p>
                         </div>
 
-                        <div className="pt-4 mt-4 border-t border-slate-100 flex flex-wrap justify-between items-center gap-2 text-xs">
-                          <button
-                            onClick={() => setPreviewResource(res)}
-                            className="text-primary hover:underline font-semibold flex items-center space-x-1"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>Details</span>
-                          </button>
-                          <div className="flex items-center space-x-1">
+                        <div className="pt-4 mt-4 border-t border-slate-100 space-y-2">
+                          <div className="flex flex-wrap gap-2">
                             <button
-                              onClick={() =>
-                                handleDownloadResource(res.id, res.title, res.fileSize)
-                              }
-                              className="p-1.5 text-slate-600 hover:text-primary hover:bg-slate-100 rounded-lg transition"
-                              title="Download"
+                              type="button"
+                              onClick={() => setPreviewResource(res)}
+                              disabled={!res.fileUrl}
+                              className="flex-1 min-w-[100px] bg-primary hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-2 rounded-lg text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2"
                             >
-                              <Download className="w-4 h-4" />
+                              {getPrimaryAction(res)}
                             </button>
+                            {getFileExtension(res) === "PDF" && res.fileUrl && (
+                              <a
+                                href={res.fileUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-3 py-2 rounded-lg border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                              >
+                                New tab
+                              </a>
+                            )}
                             <button
-                              onClick={() => handleDeleteResource(res.id, res.title)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition"
-                              title="Remove"
+                              type="button"
+                              onClick={() => handleDownloadResource(res.id, res.title, res.fileSize)}
+                              disabled={!res.fileUrl || downloadingResourceId === res.id}
+                              className="px-3 py-2 rounded-lg border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50 disabled:cursor-wait focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                             >
-                              <Trash2 className="w-4 h-4" />
+                              {downloadingResourceId === res.id ? "Downloading…" : "Download"}
                             </button>
+                            {canDeleteResources && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteResourceId(res.id)}
+                                disabled={deletingResourceId === res.id}
+                                className="px-3 py-2 rounded-lg border border-rose-200 text-rose-700 text-xs font-semibold hover:bg-rose-50 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                              >
+                                Delete
+                              </button>
+                            )}
                           </div>
+                          {confirmDeleteResourceId === res.id && canDeleteResources && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3" role="group" aria-label={`Confirm deletion of ${res.title}`}>
+                              <span className="text-xs text-rose-800">Remove this resource?</span>
+                              {deletingResourceId === res.id ? (
+                                <div className="flex items-center gap-2 animate-pulse" role="status" aria-label="Deleting resource">
+                                  <span className="h-2 w-14 rounded bg-rose-200" />
+                                  <span className="text-xs text-rose-700">Deleting…</span>
+                                </div>
+                              ) : (
+                                <div className="flex gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteResourceId(null)}
+                                    className="rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteResource(res.id, res.title)}
+                                    className="rounded-md bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                                  >
+                                    Confirm delete
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </motion.div>
                     ))}
 
-                    {filteredResources.length === 0 && (
+                    {!loading && filteredResources.length === 0 && (
                       <div className="col-span-full text-center py-16 text-slate-400 text-sm">
                         No resources match your search.
                       </div>
@@ -842,15 +992,24 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
                       </p>
                       <input
                         type="file"
+                        required
+                        accept=".pdf,.doc,.docx,.epub,.ppt,.pptx,.mp4,.webm,.mp3,.wav"
                         onChange={(e) => {
-                          if (e.target.files && e.target.files.length > 0) {
-                            setUploadFileName(e.target.files[0].name);
+                          const file = e.target.files?.[0] ?? null;
+                          setUploadFile(file);
+                          setUploadFileName(file?.name ?? "");
+                          const extension = file?.name.split(".").pop()?.toLowerCase();
+                          if (extension === "mp4" || extension === "webm") setNewResourceType("VIDEO");
+                          if (extension === "mp3" || extension === "wav") setNewResourceType("AUDIO");
+                          if (file && !["mp4", "webm", "mp3", "wav"].includes(extension || "") &&
+                              ["VIDEO", "AUDIO"].includes(newResourceType)) {
+                            setNewResourceType("BOOK");
                           }
                         }}
                         className="text-xs text-slate-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-primary file:text-white hover:file:bg-primary/90 cursor-pointer w-full"
                       />
                       <p className="text-[10px] text-slate-400">
-                        PDF, EPUB, MP4, PPTX up to 500MB
+                        PDF, Word, EPUB, PowerPoint, MP4, WebM, MP3, or WAV
                       </p>
                     </div>
 
@@ -1087,7 +1246,7 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.94, y: 20 }}
               transition={{ type: "spring", damping: 26, stiffness: 320 }}
-              className="relative bg-white w-full max-w-lg rounded-3xl shadow-2xl overflow-hidden"
+              className="relative bg-white w-full max-w-3xl max-h-[90vh] rounded-3xl shadow-2xl overflow-y-auto"
             >
               <div className="relative bg-gradient-to-br from-[#071526] via-[#0b2136] to-[#0d2942] p-6 text-white overflow-hidden">
                 <div className="absolute -top-20 right-0 w-64 h-64 bg-amber-500/20 rounded-full blur-3xl pointer-events-none" />
@@ -1110,6 +1269,28 @@ export function LibraryStaffDashboard({ user, onLogout }: { user: User; onLogout
               </div>
 
               <div className="p-6 space-y-3 text-xs">
+                {previewResource.fileUrl && getFileExtension(previewResource) === "PDF" && (
+                  <iframe
+                    src={previewResource.fileUrl}
+                    title={`${previewResource.title} PDF preview`}
+                    className="w-full h-[65vh] rounded-xl border border-slate-200 bg-slate-50"
+                  />
+                )}
+                {previewResource.fileUrl && previewResource.resourceType === "VIDEO" && (
+                  <video
+                    className="w-full max-h-[55vh] rounded-xl bg-black"
+                    src={previewResource.fileUrl}
+                    controls
+                    preload="metadata"
+                  >
+                    Your browser does not support video playback.
+                  </video>
+                )}
+                {previewResource.fileUrl && String(previewResource.resourceType) === "AUDIO" && (
+                  <audio className="w-full" src={previewResource.fileUrl} controls preload="metadata">
+                    Your browser does not support audio playback.
+                  </audio>
+                )}
                 <Detail label="Author" value={previewResource.author} />
                 <Detail label="Category" value={previewResource.category} />
                 <Detail

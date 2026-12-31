@@ -1,5 +1,7 @@
+from decimal import Decimal
 import uuid
 from django.db import models
+from django.core.validators import MinValueValidator
 from django.contrib.auth.models import AbstractUser
 from django.utils import timezone
 
@@ -471,6 +473,7 @@ class LibraryResource(models.Model):
     RESOURCE_TYPE_CHOICES = (
         ('BOOK', 'Book'),
         ('VIDEO', 'Video'),
+        ('AUDIO', 'Audio'),
         ('ARTICLE', 'Article'),
         ('LECTURE_NOTE', 'Lecture Note'),
     )
@@ -486,6 +489,7 @@ class LibraryResource(models.Model):
     category = models.CharField(max_length=50, choices=CATEGORY_CHOICES)
     resource_type = models.CharField(max_length=20, choices=RESOURCE_TYPE_CHOICES)
     file_url = models.URLField(max_length=500, blank=True, null=True)
+    file = models.FileField(upload_to='library_resources/%Y/%m/%d/', blank=True, null=True)
     file_size = models.CharField(max_length=50)
     downloads_count = models.IntegerField(default=0)
     access_level = models.CharField(max_length=20, choices=ACCESS_LEVEL_CHOICES, default='PUBLIC')
@@ -532,6 +536,52 @@ class PaymentTransaction(models.Model):
 
     def __str__(self):
         return f"{self.student_name} - {self.amount} ETB"
+
+
+# ---------- MANUAL PAYMENT SUBMISSION ----------
+class ManualPayment(models.Model):
+    FEE_TYPE_CHOICES = (
+        ('Course Fee', 'Course Fee'),
+        ('Due Date Fee', 'Due Date Fee'),
+        ('Lost ID Card', 'Lost ID Card'),
+        ('Other', 'Other'),
+    )
+    STATUS_CHOICES = (
+        ('Pending', 'Pending'),
+        ('Approved', 'Approved'),
+        ('Rejected', 'Rejected'),
+    )
+
+    student = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='manual_payments',
+        limit_choices_to={'role': 'STUDENT'},
+    )
+    fee_type = models.CharField(max_length=30, choices=FEE_TYPE_CHOICES)
+    amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal('0.01'))],
+    )
+    transaction_reference = models.CharField(max_length=100)
+    receipt = models.FileField(upload_to='manual_payment_receipts/%Y/%m/%d/')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='Pending')
+    rejection_reason = models.TextField(blank=True, null=True)
+    reviewed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        related_name='manual_payments_reviewed',
+        limit_choices_to={'role': 'FINANCE_OFFICER'},
+        null=True,
+        blank=True,
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.student.full_name} - {self.amount} ETB ({self.status})"
 
 
 # ---------- SCHOLARSHIP ----------

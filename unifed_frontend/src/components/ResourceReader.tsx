@@ -11,6 +11,8 @@ import {
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import type { LibraryResource } from "../types";
+import { CampusDatabase } from "../services/api";
+import { toast } from "sonner";
 
 interface ResourceReaderProps {
   resource: LibraryResource;
@@ -31,9 +33,11 @@ export function ResourceReader({
 }: ResourceReaderProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
   const lastReported = useRef(-1);
   const [manualPercent, setManualPercent] = useState(initialProgress);
   const [finishedNotice, setFinishedNotice] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
 
   // Resolve file source
   const src =
@@ -43,13 +47,19 @@ export function ResourceReader({
     (resource as any).url;
 
   const isVideo = resource.resourceType === "VIDEO";
+  const isAudio = String(resource.resourceType) === "AUDIO";
+  const isMedia = isVideo || isAudio;
   const isDataUrl =
     typeof src === "string" && src.startsWith("data:");
+  const extension = typeof src === "string"
+    ? src.split("?")[0].split(".").pop()?.toLowerCase()
+    : "";
+  const isPdf = extension === "pdf";
 
   const filename =
     (resource as any).fileName ??
     (resource as any).file_name ??
-    `${resource.title.replace(/[^\w.-]+/g, "_")}${isVideo ? ".mp4" : ".pdf"}`;
+    `${resource.title.replace(/[^\w.-]+/g, "_")}.${extension || (isVideo ? "mp4" : isAudio ? "mp3" : "pdf")}`;
 
   // ── ESC to close + lock body scroll ─────────────────────
   useEffect(() => {
@@ -67,7 +77,7 @@ export function ResourceReader({
 
   // ── Restore scroll position for non-video ───────────────
   useEffect(() => {
-    if (isVideo) return;
+    if (isMedia) return;
     const el = containerRef.current;
     if (!el) return;
     if (
@@ -79,7 +89,7 @@ export function ResourceReader({
         el.scrollTop = (el.scrollHeight - el.clientHeight) * ratio;
       });
     }
-  }, [isVideo, initialLocation]);
+  }, [isMedia, initialLocation]);
 
   // ── Track scroll progress for PDFs / images ─────────────
   useEffect(() => {
@@ -151,6 +161,37 @@ export function ResourceReader({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isVideo, resource.id]);
 
+  useEffect(() => {
+    if (!isAudio) return;
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    if (initialLocation?.startsWith("time:")) {
+      const time = parseFloat(initialLocation.split(":")[1]);
+      if (Number.isFinite(time) && time > 0) {
+        const restoreTime = () => {
+          audio.currentTime = time;
+        };
+        if (audio.readyState >= 1) restoreTime();
+        else audio.addEventListener("loadedmetadata", restoreTime, { once: true });
+      }
+    }
+
+    const handler = () => {
+      if (!audio.duration || !Number.isFinite(audio.duration)) return;
+      const percent = Math.min(100, Math.max(0, Math.round((audio.currentTime / audio.duration) * 100)));
+      if (Math.abs(percent - lastReported.current) >= 3) {
+        lastReported.current = percent;
+        setManualPercent(percent);
+        onProgress(percent, `time:${audio.currentTime.toFixed(2)}`);
+        if (percent >= 100 && !finishedNotice) setFinishedNotice(true);
+      }
+    };
+    audio.addEventListener("timeupdate", handler);
+    return () => audio.removeEventListener("timeupdate", handler);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAudio, resource.id]);
+
   // ── Manual "Mark as Finished" ───────────────────────────
   const handleMarkFinished = () => {
     lastReported.current = 100;
@@ -161,24 +202,16 @@ export function ResourceReader({
   };
 
   // ── Download from inside the reader ─────────────────────
-  const handleDownload = () => {
+  const handleDownload = async () => {
     if (!src) return;
-    if (isDataUrl) {
-      const a = document.createElement("a");
-      a.href = src;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-    } else {
-      const a = document.createElement("a");
-      a.href = src;
-      a.download = filename;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+    setIsDownloading(true);
+    try {
+      await CampusDatabase.downloadLibraryResource(resource.id);
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : "Unknown error.";
+      toast.error("Download failed", { description: detail });
+    } finally {
+      setIsDownloading(false);
     }
   };
 
@@ -224,12 +257,23 @@ export function ResourceReader({
             {src && (
               <button
                 onClick={handleDownload}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold transition"
+                disabled={isDownloading}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-50 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                 title="Download file"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Download</span>
+                <span className="hidden sm:inline">{isDownloading ? "Downloading…" : "Download"}</span>
               </button>
+            )}
+            {isPdf && src && (
+              <a
+                href={src}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+              >
+                Open PDF
+              </a>
             )}
             <button
               onClick={onClose}
@@ -254,7 +298,7 @@ export function ResourceReader({
       <div
         ref={containerRef}
         className={`flex-1 overflow-auto bg-slate-100 ${
-          isVideo ? "flex items-center justify-center" : ""
+          isMedia ? "flex items-center justify-center" : ""
         }`}
       >
         {!src ? (
@@ -278,10 +322,30 @@ export function ResourceReader({
             ref={videoRef}
             src={src}
             controls
-            autoPlay
             playsInline
+            preload="metadata"
+            data-library-media
             className="w-full h-full max-h-full object-contain bg-black"
           />
+        ) : isAudio ? (
+          <div className="w-full max-w-2xl p-6 sm:p-10">
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-8 shadow-xl">
+              <div className="flex items-center justify-between mb-5">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-amber-700">Audio resource</p>
+                  <p className="text-sm text-slate-500">{filename}</p>
+                </div>
+                <div className="flex items-center gap-1 h-8" aria-hidden="true">
+                  {Array.from({ length: 28 }, (_, index) => (
+                    <span key={index} className="w-1 rounded-full bg-amber-400" style={{ height: `${8 + ((index * 9) % 21)}px` }} />
+                  ))}
+                </div>
+              </div>
+              <audio ref={audioRef} src={src} controls preload="metadata" data-library-media className="w-full">
+                Your browser does not support audio playback.
+              </audio>
+            </div>
+          </div>
         ) : isDataUrl && (src as string).startsWith("data:image") ? (
           <div className="min-h-full p-4 flex items-start justify-center">
             <img
@@ -307,7 +371,7 @@ export function ResourceReader({
         <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400">
           <span className="w-2 h-2 rounded-full bg-amber-400" />
           <span>
-            {manualPercent}% {isVideo ? "watched" : "read"}
+            {manualPercent}% {isVideo ? "watched" : isAudio ? "listened" : "read"}
           </span>
         </div>
 
