@@ -1528,7 +1528,6 @@ void (async () => {
   // ===== CLINIC ENTRY ADDED to smartItems (auto-wires sidebar + drawer + mobile quick-nav) =====
   const smartItems = [
     { id: "copilot", label: "Smart AI Copilot", shortLabel: "AI Copilot", Icon: Sparkles, isCopilot: true },
-    { id: "clinic", label: "Student Clinic", shortLabel: "Clinic", Icon: HeartPulse },
     { id: "registration", label: "Registration Slip", shortLabel: "Registration", Icon: FileText },
     { id: "clearance", label: "Digital Clearance", shortLabel: "Clearance", Icon: ShieldCheck },
     { id: "facilities", label: "Smart Labs & Facilities", shortLabel: "Facilities", Icon: Cpu },
@@ -3515,66 +3514,23 @@ void (async () => {
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                  <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-4">
-                    <span className="text-xs uppercase text-slate-400 font-mono tracking-widest font-bold">
-                      Tuition Fee Due
-                    </span>
-                    <h3 className="text-3xl font-display font-bold text-slate-900">
-                      {user.outstandingFees ? `${user.outstandingFees} ETB` : "0.00 ETB"}
-                    </h3>
-                    {user.outstandingFees && user.outstandingFees > 0 ? (
-                      <div className="bg-red-50 text-danger border border-red-100 p-3.5 rounded-lg text-xs flex items-start space-x-2">
-                        <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
-                        <span>Outstanding tuition balance blocks course enrollment and transcript download.</span>
-                      </div>
-                    ) : (
-                      <div className="bg-emerald-50 text-success border border-emerald-100 p-3.5 rounded-lg text-xs flex items-start space-x-2">
-                        <CheckCircle2 className="w-4 h-4 flex-shrink-0 mt-0.5" />
-                        <span>All fees cleared! You have no outstanding balance.</span>
-                      </div>
-                    )}
-                    {user.outstandingFees && user.outstandingFees > 0 && (
-                      <button
-                        onClick={() => {
-                          setPayAmount(user.outstandingFees || 0);
-                          setShowPayModal(true);
-                        }}
-                        className="w-full bg-primary hover:bg-primary-600 text-white py-2.5 rounded-lg text-xs font-semibold transition"
-                      >
-                        Clear Fees
-                      </button>
-                    )}
-                  </div>
-
                   <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-3 md:col-span-2 text-xs">
                     <h4 className="font-display font-bold text-slate-800 text-sm">Payment Methods & Instructions</h4>
                     <p className="text-slate-500 leading-relaxed">
-                      You can pay your tuition online safely using credit card or Telebirr integrations. Verification of payments is completed instantly.
+                      Pay your tuition via Commercial Bank of Ethiopia (CBE), then submit the transaction reference and receipt below for Finance Officer verification.
                     </p>
                     <div className="border-t border-slate-100 pt-3 space-y-2">
                       <div className="flex justify-between py-1">
                         <span className="text-slate-400 font-mono">Account Bank</span>
-                        <strong className="text-slate-800">
-                          {settings?.bank_name || settings?.bankName || import.meta.env.VITE_BANK_NAME || "Not configured"}
-                        </strong>
+                        <strong className="text-slate-800">Commercial Bank of Ethiopia (CBE)</strong>
                       </div>
                       <div className="flex justify-between py-1">
                         <span className="text-slate-400 font-mono">Account Name</span>
-                        <strong className="text-slate-800">
-                          {settings?.bank_account_name || settings?.bankAccountName || import.meta.env.VITE_BANK_ACCOUNT_NAME || "Not configured"}
-                        </strong>
-                      </div>
-                      <div className="flex justify-between py-1">
-                        <span className="text-slate-400 font-mono">SWIFT / Routing Code</span>
-                        <strong className="text-slate-800 font-mono">
-                          {settings?.bank_swift_code || settings?.bankSwiftCode || import.meta.env.VITE_BANK_SWIFT_CODE || "—"}
-                        </strong>
+                        <strong className="text-slate-800">Mekdela Amba University</strong>
                       </div>
                       <div className="flex justify-between py-1">
                         <span className="text-slate-400 font-mono">Account Number</span>
-                        <strong className="text-slate-800 font-mono">
-                          {settings?.bank_account_number || settings?.bankAccountNumber || import.meta.env.VITE_BANK_ACCOUNT_NUMBER || "—"}
-                        </strong>
+                        <strong className="text-slate-800 font-mono">1000625351132</strong>
                       </div>
                     </div>
                   </div>
