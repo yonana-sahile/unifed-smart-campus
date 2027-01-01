@@ -7,8 +7,10 @@ from iot.demo_views import DemoDeviceListView, DemoTelemetryView
 
 router = DefaultRouter()
 router.register(r'auth', views.AuthViewSet, basename='auth')
+router.register(r'staff-registration', views.StaffRegistrationViewSet, basename='staff-registration')
 router.register(r'users', views.UserViewSet)
 router.register(r'courses', views.CourseViewSet, basename='course')
+router.register(r'course-schedules', views.CourseScheduleViewSet, basename='course-schedule')
 router.register(r'materials', views.CourseMaterialViewSet, basename='coursematerial')
 router.register(r'questions', views.QuestionViewSet)
 router.register(r'announcements', views.AnnouncementViewSet, basename='announcement')

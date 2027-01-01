@@ -13,6 +13,7 @@ class User(AbstractUser):
         ('INSTRUCTOR', 'Instructor'),
         ('REGISTRAR', 'Registrar'),
         ('DEPARTMENT_HEAD', 'Department Head'),
+        ('IT_ADMIN', 'IT System Administrator'),
         ('ADMIN', 'Admin'),
         ('DEAN', 'Dean'),
         ('AUDITOR', 'Auditor'),
@@ -23,6 +24,7 @@ class User(AbstractUser):
 
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='STUDENT')
     is_active = models.BooleanField(default=True)
+    is_active_registrar = models.BooleanField(default=False)
 
     avatar_url = models.TextField(blank=True, null=True)
     avatar_updated_at = models.DateTimeField(blank=True, null=True)
@@ -81,6 +83,38 @@ class Course(models.Model):
 
     def __str__(self):
         return f"{self.course_code} - {self.course_title}"
+
+
+class CourseSchedule(models.Model):
+    DAY_CHOICES = (
+        ('MONDAY', 'Monday'),
+        ('TUESDAY', 'Tuesday'),
+        ('WEDNESDAY', 'Wednesday'),
+        ('THURSDAY', 'Thursday'),
+        ('FRIDAY', 'Friday'),
+        ('SATURDAY', 'Saturday'),
+        ('SUNDAY', 'Sunday'),
+    )
+    SEMESTER_CHOICES = (
+        (1, 'Semester 1'),
+        (2, 'Semester 2'),
+    )
+
+    course = models.ForeignKey(Course, on_delete=models.CASCADE, related_name='schedule_entries')
+    room = models.CharField(max_length=100)
+    day_of_week = models.CharField(max_length=10, choices=DAY_CHOICES)
+    start_time = models.TimeField()
+    end_time = models.TimeField()
+    academic_year = models.PositiveIntegerField()
+    semester = models.PositiveSmallIntegerField(choices=SEMESTER_CHOICES)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ('day_of_week', 'start_time', 'course__course_code')
+
+    def __str__(self):
+        return f"{self.course.course_code} · {self.day_of_week} {self.start_time}-{self.end_time}"
 
 
 # ---------- COURSE MATERIAL ----------

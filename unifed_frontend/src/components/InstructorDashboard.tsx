@@ -1,6 +1,6 @@
 import { useState, useEffect, ChangeEvent, FormEvent } from "react";
 import {
-  User, Course, CourseMaterial, Announcement, AcademicCalendarEvent, Assignment, Submission, Exam, ExamAttempt, Grade, Question,
+  User, Course, CourseMaterial, CourseSchedule, Announcement, AcademicCalendarEvent, Assignment, Submission, Exam, ExamAttempt, Grade, Question,
   MaterialInventoryItem, MaterialRequisition
 } from "../types";
 import { CampusDatabase } from "../services/api";
@@ -44,6 +44,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const [materials, setMaterials] = useState<CourseMaterial[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [calendarEvents, setCalendarEvents] = useState<AcademicCalendarEvent[]>([]);
+  const [courseSchedules, setCourseSchedules] = useState<CourseSchedule[]>([]);
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
@@ -297,7 +298,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       const [
         materialsData, announcementsData, assignmentsData,
         submissionsData, examsData, gradesData, attemptsData, attendanceData,
-        reqData, catalogData, calendarEventsData
+        reqData, catalogData, calendarEventsData, courseSchedulesData
       ] = await Promise.all([
         CampusDatabase.getMaterials().catch(() => []),
         CampusDatabase.getAnnouncements().catch(() => []),
@@ -312,12 +313,17 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         CampusDatabase.getAcademicCalendarEvents().catch((error) => {
           console.error("Failed to load academic calendar events:", error);
           return [];
-        })
+        }),
+        CampusDatabase.getCourseSchedules().catch((error) => {
+          console.error("Failed to load course schedules:", error);
+          return [];
+        }),
       ]);
 
       setMaterials(Array.isArray(materialsData) ? materialsData : []);
       setAnnouncements(Array.isArray(announcementsData) ? announcementsData : []);
       setCalendarEvents(Array.isArray(calendarEventsData) ? calendarEventsData : []);
+      setCourseSchedules(Array.isArray(courseSchedulesData) ? courseSchedulesData : []);
       setAssignments(Array.isArray(assignmentsData) ? assignmentsData : []);
       setSubmissions(Array.isArray(submissionsData) ? submissionsData : []);
       setExams(Array.isArray(examsData) ? examsData : []);
@@ -1526,6 +1532,27 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                           <p className="mt-1 text-xs text-slate-500">
                             {new Date(`${event.startDate}T00:00:00`).toLocaleDateString()} – {new Date(`${event.endDate}T00:00:00`).toLocaleDateString()}
                           </p>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </section>
+                <section className="mt-6 rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-sm">
+                  <h3 className="font-display font-bold text-slate-800 text-base flex items-center gap-2">
+                    <Calendar className="h-5 w-5 text-primary" />
+                    My Teaching Schedule
+                  </h3>
+                  {courseSchedules.length === 0 ? (
+                    <p className="mt-3 text-xs text-slate-500">No course meetings are scheduled for your courses.</p>
+                  ) : (
+                    <div className="mt-3 divide-y divide-slate-100">
+                      {courseSchedules.map((schedule) => (
+                        <article key={schedule.id} className="flex flex-wrap items-center justify-between gap-2 py-3 first:pt-0 last:pb-0">
+                          <div>
+                            <h4 className="text-sm font-semibold text-slate-800">{schedule.courseCode} · {schedule.courseTitle}</h4>
+                            <p className="mt-1 text-xs text-slate-500">{schedule.room} · Year {schedule.academicYear}, Semester {schedule.semester}</p>
+                          </div>
+                          <span className="text-xs font-mono text-primary">{schedule.dayOfWeek} {schedule.startTime.slice(0, 5)}–{schedule.endTime.slice(0, 5)}</span>
                         </article>
                       ))}
                     </div>

@@ -3,6 +3,7 @@ export type UserRole =
   | "INSTRUCTOR"
   | "REGISTRAR"
   | "DEPARTMENT_HEAD"
+  | "IT_ADMIN"
   | "ADMIN"
   | "DEAN"
   | "AUDITOR"
@@ -17,6 +18,7 @@ export interface User {
   email: string;
   role: UserRole;
   isActive: boolean;
+  isActiveRegistrar?: boolean;
   avatarUrl?: string;
   phoneNumber?: string;
   // Role-specific fields
@@ -37,6 +39,25 @@ export interface User {
   officerId?: string;
 }
 
+export type StaffRegistrationRole =
+  | "INSTRUCTOR"
+  | "REGISTRAR"
+  | "DEPARTMENT_HEAD"
+  | "FINANCE_OFFICER"
+  | "AUDITOR"
+  | "LIBRARY_STAFF"
+  | "MATERIAL_MANAGER";
+
+export interface StaffRegistrationInput {
+  fullName: string;
+  username: string;
+  email: string;
+  temporaryPassword: string;
+  role: StaffRegistrationRole;
+  department: string;
+  isActiveRegistrar: boolean;
+}
+
 export interface Course {
   id: string;
   courseCode: string;
@@ -51,6 +72,22 @@ export interface Course {
   capacity: number;
   enrolledStudentsCount: number;
   prerequisites: string[];
+}
+
+export interface CourseSchedule {
+  id: string;
+  courseId: string;
+  courseCode: string;
+  courseTitle: string;
+  instructorId: string;
+  instructorName: string;
+  department: string;
+  room: string;
+  dayOfWeek: string;
+  startTime: string;
+  endTime: string;
+  academicYear: number;
+  semester: number;
 }
 
 export interface CourseMaterial {

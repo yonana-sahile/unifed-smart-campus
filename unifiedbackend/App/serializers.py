@@ -8,6 +8,15 @@ from rest_framework.reverse import reverse
 from .models import *
 
 STUDENT_PROGRAM_OPTIONS = ('Regular', 'Extension', 'Distance', 'Remedial')
+STAFF_REGISTRATION_ROLES = (
+    'INSTRUCTOR',
+    'REGISTRAR',
+    'DEPARTMENT_HEAD',
+    'FINANCE_OFFICER',
+    'AUDITOR',
+    'LIBRARY_STAFF',
+    'MATERIAL_MANAGER',
+)
 
 
 # ---------- USER ----------
@@ -22,6 +31,7 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             'id', 'username', 'full_name', 'email', 'role', 'is_active',
+            'is_active_registrar',
             'avatar_url', 'phone_number', 'student_id', 'academic_year',
             'semester', 'semester_registration_locked', 'locked_academic_year',
             'locked_semester', 'program', 'gpa', 'cgpa', 'outstanding_fees',
@@ -32,7 +42,7 @@ class UserSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             'id', 'semester_registration_locked', 'locked_academic_year',
-            'locked_semester',
+            'locked_semester', 'is_active_registrar',
         ]
         extra_kwargs = {
             'avatar_url': {'required': False, 'allow_blank': True, 'allow_null': True},
@@ -40,6 +50,13 @@ class UserSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         request = self.context.get('request')
+        if (
+            attrs.get('role') == 'IT_ADMIN'
+            and getattr(getattr(request, 'user', None), 'role', None) != 'IT_ADMIN'
+        ):
+            raise serializers.ValidationError({
+                'role': 'Only an IT System Administrator can provision this role.'
+            })
         is_registrar_student_creation = (
             self.instance is None
             and attrs.get('role', 'STUDENT') == 'STUDENT'
@@ -75,6 +92,10 @@ class UserSerializer(serializers.ModelSerializer):
 
 class UserCreateSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, required=True, validators=[validate_password])
+    role = serializers.ChoiceField(
+        choices=[choice for choice in User.ROLE_CHOICES if choice[0] != 'IT_ADMIN'],
+        required=False,
+    )
 
     class Meta:
         model = User
@@ -85,6 +106,43 @@ class UserCreateSerializer(serializers.ModelSerializer):
         return user
 
 
+class StaffRegistrationSerializer(serializers.ModelSerializer):
+    full_name = serializers.CharField(max_length=150)
+    temporary_password = serializers.CharField(write_only=True, validators=[validate_password])
+    role = serializers.ChoiceField(choices=STAFF_REGISTRATION_ROLES)
+    is_active_registrar = serializers.BooleanField(required=False, default=False)
+
+    class Meta:
+        model = User
+        fields = [
+            'id', 'full_name', 'username', 'email', 'temporary_password',
+            'role', 'department', 'is_active', 'is_active_registrar',
+        ]
+        read_only_fields = ['id', 'is_active']
+
+    def validate(self, attrs):
+        name = attrs.get('full_name', '').strip()
+        if not name:
+            raise serializers.ValidationError({'full_name': 'Full name is required.'})
+        attrs['full_name'] = name
+        attrs['department'] = attrs.get('department', '').strip()
+        if not attrs['department']:
+            raise serializers.ValidationError({'department': 'Department is required.'})
+        if attrs.get('role') != 'REGISTRAR' and attrs.get('is_active_registrar'):
+            raise serializers.ValidationError({
+                'is_active_registrar': 'Only a Registrar can be designated as active Registrar.'
+            })
+        return attrs
+
+    def create(self, validated_data):
+        name = validated_data.pop('full_name')
+        password = validated_data.pop('temporary_password')
+        names = name.split()
+        validated_data['first_name'] = names[0]
+        validated_data['last_name'] = ' '.join(names[1:])
+        return User.objects.create_user(password=password, **validated_data)
+
+
 # ---------- COURSE ----------
 class CourseSerializer(serializers.ModelSerializer):
     instructor_name = serializers.CharField(source='instructor.full_name', read_only=True)
@@ -92,6 +150,32 @@ class CourseSerializer(serializers.ModelSerializer):
     class Meta:
         model = Course
         fields = '__all__'
+
+
+class CourseScheduleSerializer(serializers.ModelSerializer):
+    course_code = serializers.CharField(source='course.course_code', read_only=True)
+    course_title = serializers.CharField(source='course.course_title', read_only=True)
+    instructor_id = serializers.IntegerField(source='course.instructor_id', read_only=True)
+    instructor_name = serializers.CharField(source='course.instructor.full_name', read_only=True)
+    department = serializers.CharField(source='course.department', read_only=True)
+
+    class Meta:
+        model = CourseSchedule
+        fields = '__all__'
+        read_only_fields = ['id', 'created_at', 'updated_at']
+
+    def validate(self, attrs):
+        start_time = attrs.get('start_time', getattr(self.instance, 'start_time', None))
+        end_time = attrs.get('end_time', getattr(self.instance, 'end_time', None))
+        if start_time and end_time and end_time <= start_time:
+            raise serializers.ValidationError({
+                'end_time': 'End time must be later than start time.'
+            })
+        if 'room' in attrs:
+            attrs['room'] = attrs['room'].strip()
+            if not attrs['room']:
+                raise serializers.ValidationError({'room': 'Room is required.'})
+        return attrs
 
 
 # ---------- COURSE MATERIAL ----------

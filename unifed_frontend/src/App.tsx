@@ -374,6 +374,8 @@ export default function App() {
           return <DeanDashboard user={currentUser} onLogout={handleLogout} />;
         case "ADMIN":
           return <AdminDashboard user={currentUser} onLogout={handleLogout} />;
+        case "IT_ADMIN":
+          return <AdminDashboard user={currentUser} onLogout={handleLogout} />;
         case "AUDITOR":
           return <AuditorDashboard user={currentUser} onLogout={handleLogout} />;
         case "LIBRARY_STAFF":

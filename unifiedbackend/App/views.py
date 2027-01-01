@@ -1,4 +1,4 @@
-from rest_framework import viewsets, status, permissions
+from rest_framework import mixins, viewsets, status, permissions
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
@@ -251,6 +251,72 @@ class UserViewSet(BaseViewSet):
         return Response({"message": "Password reset successful."})
 
 
+# ---------- STAFF REGISTRATION ----------
+class StaffRegistrationViewSet(
+    mixins.ListModelMixin,
+    mixins.CreateModelMixin,
+    viewsets.GenericViewSet,
+):
+    serializer_class = StaffRegistrationSerializer
+    permission_classes = [IsITAdmin]
+    queryset = User.objects.none()
+
+    def get_queryset(self):
+        return User.objects.filter(role__in=STAFF_REGISTRATION_ROLES).order_by(
+            'last_name', 'first_name', 'username',
+        )
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        staff_user = serializer.save()
+        AuditLog.objects.create(
+            user=self.request.user,
+            user_name=self.request.user.full_name or self.request.user.username,
+            user_role=self.request.user.role,
+            action='CREATE_STAFF_ACCOUNT',
+            entity_type='User',
+            entity_id=str(staff_user.pk),
+            ip_address=self.request.META.get('REMOTE_ADDR'),
+            description=(
+                f"Created staff account {staff_user.full_name} "
+                f"({staff_user.role}) in {staff_user.department}."
+            ),
+        )
+
+    @action(detail=True, methods=['patch'], url_path='registrar-status')
+    @transaction.atomic
+    def set_registrar_status(self, request, pk=None):
+        staff_user = self.get_object()
+        if staff_user.role != 'REGISTRAR':
+            return Response(
+                {'error': 'Only Registrar accounts can be designated as active Registrar.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        is_active_registrar = request.data.get('is_active_registrar')
+        if not isinstance(is_active_registrar, bool):
+            return Response(
+                {'is_active_registrar': 'A boolean value is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        staff_user.is_active_registrar = is_active_registrar
+        staff_user.save(update_fields=['is_active_registrar'])
+        AuditLog.objects.create(
+            user=request.user,
+            user_name=request.user.full_name or request.user.username,
+            user_role=request.user.role,
+            action='SET_ACTIVE_REGISTRAR',
+            entity_type='User',
+            entity_id=str(staff_user.pk),
+            ip_address=request.META.get('REMOTE_ADDR'),
+            description=(
+                f"Set {staff_user.full_name} active Registrar designation "
+                f"to {is_active_registrar}."
+            ),
+        )
+        return Response(self.get_serializer(staff_user).data)
+
+
 # ---------- COURSE ----------
 class CourseViewSet(BaseViewSet):
     serializer_class = CourseSerializer
@@ -348,6 +414,116 @@ class CourseViewSet(BaseViewSet):
         )
 
         return Response({'message': 'Enrolled successfully'})
+
+
+# ---------- COURSE MATERIAL ----------
+class CourseScheduleViewSet(BaseViewSet):
+    serializer_class = CourseScheduleSerializer
+
+    def get_permissions(self):
+        if self.action in ('list', 'retrieve'):
+            return [permissions.IsAuthenticated()]
+        return [IsDeptHead()]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = CourseSchedule.objects.select_related(
+            'course', 'course__instructor',
+        )
+        if user.role == 'DEPARTMENT_HEAD':
+            department = (user.department or '').strip()
+            return queryset.filter(course__department__iexact=department) if department else queryset.none()
+        if user.role == 'INSTRUCTOR':
+            return queryset.filter(course__instructor=user)
+        if user.role == 'STUDENT':
+            department = (user.department or '').strip()
+            return queryset.filter(course__department__iexact=department) if department else queryset
+        return queryset.none()
+
+    @staticmethod
+    def _audit(request, schedule, action):
+        user_name = request.user.full_name or request.user.username
+        AuditLog.objects.create(
+            user=request.user,
+            user_name=user_name,
+            user_role=request.user.role,
+            action=action,
+            entity_type='CourseSchedule',
+            entity_id=str(schedule.pk),
+            ip_address=request.META.get('REMOTE_ADDR'),
+            description=(
+                f"{action} schedule for {schedule.course.course_code} in "
+                f"{schedule.room} on {schedule.day_of_week} "
+                f"{schedule.start_time:%H:%M}-{schedule.end_time:%H:%M}."
+            ),
+        )
+
+    @staticmethod
+    def _validate_no_overlap(course, room, day_of_week, start_time, end_time,
+                             academic_year, semester, exclude_id=None):
+        conflicts = CourseSchedule.objects.filter(
+            academic_year=academic_year,
+            semester=semester,
+            day_of_week=day_of_week,
+            start_time__lt=end_time,
+            end_time__gt=start_time,
+        ).filter(
+            Q(room__iexact=room)
+            | Q(course__instructor_id=course.instructor_id)
+        )
+        if exclude_id is not None:
+            conflicts = conflicts.exclude(pk=exclude_id)
+        conflict = conflicts.select_related('course').first()
+        if conflict:
+            raise DRFValidationError({
+                'schedule': (
+                    f"Time overlaps with {conflict.course.course_code} "
+                    f"in {conflict.room} on {conflict.day_of_week}."
+                )
+            })
+
+    def _validate_department_course(self, course):
+        department = (self.request.user.department or '').strip().casefold()
+        if not department or (course.department or '').strip().casefold() != department:
+            raise DRFValidationError({
+                'course': 'You may only schedule courses in your department.'
+            })
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        values = serializer.validated_data
+        self._validate_department_course(values['course'])
+        self._validate_no_overlap(
+            values['course'], values['room'], values['day_of_week'],
+            values['start_time'], values['end_time'],
+            values['academic_year'], values['semester'],
+        )
+        schedule = serializer.save()
+        self._audit(self.request, schedule, 'CREATE')
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        values = serializer.validated_data
+        instance = serializer.instance
+        course = values.get('course', instance.course)
+        room = values.get('room', instance.room)
+        day_of_week = values.get('day_of_week', instance.day_of_week)
+        start_time = values.get('start_time', instance.start_time)
+        end_time = values.get('end_time', instance.end_time)
+        academic_year = values.get('academic_year', instance.academic_year)
+        semester = values.get('semester', instance.semester)
+        self._validate_department_course(course)
+        self._validate_no_overlap(
+            course, room, day_of_week, start_time, end_time,
+            academic_year, semester, exclude_id=instance.pk,
+        )
+        schedule = serializer.save()
+        self._audit(self.request, schedule, 'UPDATE')
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        self._audit(self.request, instance, 'DELETE')
+        instance.delete()
 
 
 # ---------- COURSE MATERIAL ----------

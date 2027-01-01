@@ -1,10 +1,10 @@
 import { useState, useEffect, useMemo, useRef } from "react";
-import type { User, Course, Grade, InstructorEvaluation, Announcement, AcademicCalendarEvent } from "../types";
+import type { User, Course, CourseSchedule, Grade, InstructorEvaluation, Announcement, AcademicCalendarEvent } from "../types";
 import { CampusDatabase, type RegistrationSlip } from "../services/api";
 import { UniversityTopBar, AcademicFooter } from "./UniversityHeader";
 import { FacilitiesTab } from "./FacilitiesTab";
 import {
-  Users, BookOpen, TrendingUp, AlertTriangle, Layout, X, Check, RefreshCw,
+  Users, BookOpen, Calendar, TrendingUp, AlertTriangle, Layout, X, Check, RefreshCw,
   Sparkles, BarChart3, Award, Activity, ChevronRight, ChevronDown, Search,
   Zap, GraduationCap, Target, Radio, Cpu, Command, ArrowRight, CornerDownLeft,
   Hash, GripVertical, Layers, User as UserIcon, PartyPopper, CheckCircle2,
@@ -14,7 +14,7 @@ import {
 import { motion, AnimatePresence, animate, useMotionValue, useTransform } from "motion/react";
 import confetti from "canvas-confetti";
 
-type Tab = "overview" | "courses" | "faculty" | "evaluations" | "alerts" | "facilities" | "registration";
+type Tab = "overview" | "courses" | "schedule" | "faculty" | "evaluations" | "alerts" | "facilities" | "registration";
 type InsightSeverity = "critical" | "warning" | "info";
 type InsightAction = { kind: "tab"; target: string } | { kind: "board" };
 type Insight = {
@@ -47,6 +47,18 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
   const [selectedInstructor, setSelectedInstructor] = useState<User | null>(null);
   const [courseFilter, setCourseFilter] = useState<"all" | "unassigned" | "assigned">("all");
   const [courseSort, setCourseSort] = useState<"code" | "title" | "instructor">("code");
+  const [courseSchedules, setCourseSchedules] = useState<CourseSchedule[]>([]);
+  const [scheduleForm, setScheduleForm] = useState({
+    courseId: "",
+    room: "",
+    dayOfWeek: "MONDAY",
+    startTime: "",
+    endTime: "",
+    academicYear: String(user.academicYear || new Date().getFullYear()),
+    semester: String(user.semester === 2 ? 2 : 1),
+  });
+  const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
+  const [savingSchedule, setSavingSchedule] = useState(false);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [calendarEvents, setCalendarEvents] = useState<AcademicCalendarEvent[]>([]);
   const [toasts, setToasts] = useState<ToastShape[]>([]);
@@ -115,7 +127,7 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
       }
       const tag = (e.target as HTMLElement)?.tagName;
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-      if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && /^[1-6]$/.test(e.key)) {
+      if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && /^[1-7]$/.test(e.key)) {
         setActiveTab(TAB_ORDER[Number(e.key) - 1]);
       }
     };
@@ -128,7 +140,7 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
   const loadData = async () => {
     setLoading(true);
     try {
-      const [coursesData, gradesData, usersData, evalsData, slipsData, announcementsData, calendarEventsData] = await Promise.all([
+      const [coursesData, gradesData, usersData, evalsData, slipsData, announcementsData, calendarEventsData, schedulesData] = await Promise.all([
         CampusDatabase.getCourses().catch(() => []),
         CampusDatabase.getGrades().catch(() => []),
         CampusDatabase.getUsers().catch(() => []),
@@ -142,6 +154,10 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
           console.error("Could not load academic calendar events:", error);
           return [];
         }),
+        CampusDatabase.getCourseSchedules().catch((error) => {
+          console.error("Could not load course schedules:", error);
+          return [];
+        }),
       ]);
       setCourses(Array.isArray(coursesData) ? coursesData : []);
       setGrades(Array.isArray(gradesData) ? gradesData : []);
@@ -149,6 +165,7 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
       setRegistrationSlips(Array.isArray(slipsData) ? slipsData : []);
       setAnnouncements(Array.isArray(announcementsData) ? announcementsData : []);
       setCalendarEvents(Array.isArray(calendarEventsData) ? calendarEventsData : []);
+      setCourseSchedules(Array.isArray(schedulesData) ? schedulesData : []);
 
       // E-1: department scoping guard
       // Client-side filtering is UX convenience only — the real gate is the
@@ -267,6 +284,93 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
       });
     }
   };
+
+  const resetScheduleForm = () => {
+    setScheduleForm({
+      courseId: "",
+      room: "",
+      dayOfWeek: "MONDAY",
+      startTime: "",
+      endTime: "",
+      academicYear: String(user.academicYear || new Date().getFullYear()),
+      semester: String(user.semester === 2 ? 2 : 1),
+    });
+    setEditingScheduleId(null);
+  };
+
+  const submitCourseSchedule = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setSavingSchedule(true);
+    const wasEditing = Boolean(editingScheduleId);
+    try {
+      const payload = {
+        courseId: scheduleForm.courseId,
+        room: scheduleForm.room.trim(),
+        dayOfWeek: scheduleForm.dayOfWeek,
+        startTime: scheduleForm.startTime,
+        endTime: scheduleForm.endTime,
+        academicYear: Number(scheduleForm.academicYear),
+        semester: Number(scheduleForm.semester),
+      };
+      const saved = editingScheduleId
+        ? await CampusDatabase.updateCourseSchedule(editingScheduleId, payload)
+        : await CampusDatabase.createCourseSchedule(payload);
+      setCourseSchedules((current) => [
+        saved,
+        ...current.filter((item) => item.id !== saved.id),
+      ]);
+      resetScheduleForm();
+      pushToast({
+        type: "success",
+        title: wasEditing ? "Schedule updated" : "Schedule created",
+        message: `${saved.courseCode} · ${saved.dayOfWeek} ${saved.startTime}-${saved.endTime}.`,
+      });
+    } catch (error: any) {
+      console.error("Could not save course schedule:", error);
+      pushToast({
+        type: "error",
+        title: "Schedule save failed",
+        message: error?.response?.data
+          ? JSON.stringify(error.response.data)
+          : error?.message || "Could not save the schedule.",
+      });
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  const editCourseSchedule = (schedule: CourseSchedule) => {
+    setScheduleForm({
+      courseId: schedule.courseId,
+      room: schedule.room,
+      dayOfWeek: schedule.dayOfWeek,
+      startTime: schedule.startTime.slice(0, 5),
+      endTime: schedule.endTime.slice(0, 5),
+      academicYear: String(schedule.academicYear),
+      semester: String(schedule.semester),
+    });
+    setEditingScheduleId(schedule.id);
+  };
+
+  const removeCourseSchedule = async (schedule: CourseSchedule) => {
+    if (!window.confirm(`Delete the ${schedule.courseCode} schedule in ${schedule.room}?`)) return;
+    try {
+      await CampusDatabase.deleteCourseSchedule(schedule.id);
+      setCourseSchedules((current) => current.filter((item) => item.id !== schedule.id));
+      if (editingScheduleId === schedule.id) resetScheduleForm();
+      pushToast({ type: "success", title: "Schedule deleted", message: schedule.courseCode });
+    } catch (error: any) {
+      console.error("Could not delete course schedule:", error);
+      pushToast({
+        type: "error",
+        title: "Schedule deletion failed",
+        message: error?.response?.data
+          ? JSON.stringify(error.response.data)
+          : error?.message || "Could not delete the schedule.",
+      });
+    }
+  };
+
   const gradingHandoff = useMemo(() => {
     return grades.reduce(
       (acc, g) => {
@@ -564,6 +668,7 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
   const navItems: { id: Tab; label: string; shortLabel: string; Icon: typeof Layout }[] = [
     { id: "overview", label: "Department Overview", shortLabel: "Overview", Icon: Layout },
     { id: "courses", label: "Course Offerings", shortLabel: "Courses", Icon: BookOpen },
+    { id: "schedule", label: "Course Schedule", shortLabel: "Schedule", Icon: Calendar },
     { id: "faculty", label: "Faculty & Workload", shortLabel: "Faculty", Icon: Users },
     { id: "evaluations", label: "Instructor Evaluations", shortLabel: "Evaluations", Icon: TrendingUp },
   ];
@@ -1461,6 +1566,133 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                     calendarEvents={calendarEvents}
                     onRefresh={() => void loadData()}
                   />
+                </motion.div>
+              )}
+              {activeTab === "schedule" && (
+                <motion.div
+                  key="schedule"
+                  initial={{ opacity: 0, y: 15 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -15 }}
+                  className="space-y-5"
+                >
+                  <div>
+                    <h2 className="text-2xl font-display font-bold text-slate-900">Semester Course Schedule</h2>
+                    <p className="mt-1 text-sm text-slate-500">Assign course meeting times and rooms. Instructor and room conflicts are checked when saving.</p>
+                  </div>
+                  <form onSubmit={submitCourseSchedule} className="grid grid-cols-1 gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm md:grid-cols-2 xl:grid-cols-4">
+                    <label className="text-xs font-semibold text-slate-600">
+                      Department course
+                      <select
+                        required
+                        value={scheduleForm.courseId}
+                        onChange={(event) => setScheduleForm((form) => ({ ...form, courseId: event.target.value }))}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                      >
+                        <option value="">Select a course</option>
+                        {courses
+                          .filter((course) => String(course.department || "").trim().toLowerCase() === String(user.department || "").trim().toLowerCase())
+                          .map((course) => (
+                            <option key={course.id} value={course.id}>{course.courseCode} · {course.courseTitle}</option>
+                          ))}
+                      </select>
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600">
+                      Room
+                      <input required maxLength={100} value={scheduleForm.room}
+                        onChange={(event) => setScheduleForm((form) => ({ ...form, room: event.target.value }))}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" />
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600">
+                      Day
+                      <select value={scheduleForm.dayOfWeek}
+                        onChange={(event) => setScheduleForm((form) => ({ ...form, dayOfWeek: event.target.value }))}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm">
+                        {["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"].map((day) => (
+                          <option key={day} value={day}>{day.charAt(0) + day.slice(1).toLowerCase()}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600">
+                      Academic year
+                      <input required type="number" min={1} value={scheduleForm.academicYear}
+                        onChange={(event) => setScheduleForm((form) => ({ ...form, academicYear: event.target.value }))}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" />
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600">
+                      Semester
+                      <select value={scheduleForm.semester}
+                        onChange={(event) => setScheduleForm((form) => ({ ...form, semester: event.target.value }))}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm">
+                        <option value="1">Semester 1</option>
+                        <option value="2">Semester 2</option>
+                      </select>
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600">
+                      Start time
+                      <input required type="time" value={scheduleForm.startTime}
+                        onChange={(event) => setScheduleForm((form) => ({ ...form, startTime: event.target.value }))}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" />
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600">
+                      End time
+                      <input required type="time" min={scheduleForm.startTime || undefined} value={scheduleForm.endTime}
+                        onChange={(event) => setScheduleForm((form) => ({ ...form, endTime: event.target.value }))}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" />
+                    </label>
+                    <div className="flex items-end gap-2">
+                      <button type="submit" disabled={savingSchedule || courses.length === 0}
+                        className="rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">
+                        {savingSchedule ? "Saving…" : editingScheduleId ? "Update schedule" : "Add schedule"}
+                      </button>
+                      {editingScheduleId && (
+                        <button type="button" onClick={resetScheduleForm}
+                          className="rounded-lg border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600">
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                  </form>
+
+                  <section className="space-y-3">
+                    <h3 className="text-lg font-display font-bold text-slate-900">Scheduled courses</h3>
+                    {courseSchedules.length === 0 ? (
+                      <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
+                        No course meetings have been scheduled.
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white">
+                        <table className="w-full min-w-[760px] text-left text-sm">
+                          <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                            <tr>
+                              <th className="p-3">Course</th><th className="p-3">Instructor</th>
+                              <th className="p-3">Day & time</th><th className="p-3">Room</th>
+                              <th className="p-3">Year / term</th><th className="p-3">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {courseSchedules.map((schedule) => (
+                              <tr key={schedule.id}>
+                                <td className="p-3"><strong>{schedule.courseCode}</strong><br /><span className="text-xs text-slate-500">{schedule.courseTitle}</span></td>
+                                <td className="p-3">{schedule.instructorName}</td>
+                                <td className="p-3">{schedule.dayOfWeek} · {schedule.startTime.slice(0, 5)}–{schedule.endTime.slice(0, 5)}</td>
+                                <td className="p-3">{schedule.room}</td>
+                                <td className="p-3">{schedule.academicYear} / {schedule.semester}</td>
+                                <td className="p-3">
+                                  <div className="flex gap-2">
+                                    <button type="button" onClick={() => editCourseSchedule(schedule)}
+                                      className="rounded border border-slate-200 px-2 py-1 text-xs font-semibold text-slate-700">Edit</button>
+                                    <button type="button" onClick={() => void removeCourseSchedule(schedule)}
+                                      className="rounded border border-red-100 px-2 py-1 text-xs font-semibold text-red-600">Delete</button>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </section>
                 </motion.div>
               )}
               {activeTab === "facilities" && (
@@ -2404,7 +2636,7 @@ function academicYearLabel(now: Date = new Date()): string {
   return `${startYear}/${startYear + 1}`;
 }
 
-const TAB_ORDER: Tab[] = ["overview", "courses", "faculty", "evaluations", "alerts", "facilities"];
+const TAB_ORDER: Tab[] = ["overview", "courses", "schedule", "faculty", "evaluations", "alerts", "facilities"];
 
 function downloadCSV(filename: string, rows: (string | number | null | undefined)[][]) {
   const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;

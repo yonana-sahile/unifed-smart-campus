@@ -1,7 +1,9 @@
 import axios from 'axios';
 import type {
   User,
+  StaffRegistrationInput,
   Course,
+  CourseSchedule,
   CourseMaterial,
   Announcement,
   AcademicCalendarEvent,
@@ -162,6 +164,7 @@ const mapUser = (u: any): User => ({
   email: u.email || '',
   role: u.role || 'STUDENT',
   isActive: u.is_active ?? true,
+  isActiveRegistrar: u.is_active_registrar ?? false,
   avatarUrl: u.avatar_url ?? undefined,
   phoneNumber: u.phone_number ?? undefined,
   studentId: u.student_id ?? undefined,
@@ -200,6 +203,22 @@ const mapCourse = (c: any): Course => ({
   enrolledStudentsCount: c.enrolled_students_count ?? c.enrolledStudentsCount ?? 0,
   prerequisites: Array.isArray(c.prerequisites) ? c.prerequisites : [],
 } as Course);
+
+const mapCourseSchedule = (schedule: any): CourseSchedule => ({
+  id: String(schedule.id),
+  courseId: String(schedule.course ?? schedule.courseId ?? ''),
+  courseCode: schedule.course_code ?? schedule.courseCode ?? '',
+  courseTitle: schedule.course_title ?? schedule.courseTitle ?? '',
+  instructorId: String(schedule.instructor_id ?? schedule.instructorId ?? ''),
+  instructorName: schedule.instructor_name ?? schedule.instructorName ?? '',
+  department: schedule.department ?? '',
+  room: schedule.room ?? '',
+  dayOfWeek: schedule.day_of_week ?? schedule.dayOfWeek ?? '',
+  startTime: schedule.start_time ?? schedule.startTime ?? '',
+  endTime: schedule.end_time ?? schedule.endTime ?? '',
+  academicYear: schedule.academic_year ?? schedule.academicYear ?? 0,
+  semester: schedule.semester ?? 0,
+});
 
 const mapMaterial = (m: any): CourseMaterial => ({
   id: String(m.id),
@@ -372,6 +391,22 @@ export const updateUser = (user: User): Promise<User> => api.put(`/users/${numer
 export const addUser = (payload: any): Promise<User> => api.post('/users/', payload).then(r => mapUser(r.data));
 export const patchUser = (id: string, patch: any): Promise<User> => api.patch(`/users/${numericId(id, 'U_')}/`, patch).then(r => mapUser(r.data));
 export const deleteUser = (id: string): Promise<void> => api.delete(`/users/${numericId(id, 'U_')}/`).then(() => undefined);
+export const getRegisteredStaff = (): Promise<User[]> =>
+  api.get('/staff-registration/').then(r => unwrapList<any>(r.data).map(mapUser));
+export const registerStaff = (input: StaffRegistrationInput): Promise<User> =>
+  api.post('/staff-registration/', {
+    full_name: input.fullName,
+    username: input.username,
+    email: input.email,
+    temporary_password: input.temporaryPassword,
+    role: input.role,
+    department: input.department,
+    is_active_registrar: input.isActiveRegistrar,
+  }).then(r => mapUser(r.data));
+export const setActiveRegistrar = (id: string, active: boolean): Promise<User> =>
+  api.patch(`/staff-registration/${numericId(id, 'U_')}/registrar-status/`, {
+    is_active_registrar: active,
+  }).then(r => mapUser(r.data));
 export const login = async (username: string, password: string) => {
   const { data } = await api.post('/token/', { username, password });
   const token = data.access ?? data.token;
@@ -390,6 +425,37 @@ export const saveCourses = (courses: Course[]): Promise<Course[]> => api.put('/c
 export const updateCourse = (id: string, course: any): Promise<Course> => api.patch(`/courses/${numericId(id)}/`, course).then(r => r.data);
 export const addCourse = (course: any): Promise<Course> => api.post('/courses/', course).then(r => mapCourse(r.data));
 export const deleteCourse = (id: string): Promise<void> => api.delete(`/courses/${numericId(id)}/`).then(() => undefined);
+
+// ---------- COURSE SCHEDULES ----------
+export const getCourseSchedules = (): Promise<CourseSchedule[]> =>
+  api.get('/course-schedules/').then(r => unwrapList<any>(r.data).map(mapCourseSchedule));
+export const createCourseSchedule = (
+  schedule: Omit<CourseSchedule, 'id' | 'courseCode' | 'courseTitle' | 'instructorId' | 'instructorName' | 'department'>,
+): Promise<CourseSchedule> => api.post('/course-schedules/', {
+  course: numericId(schedule.courseId),
+  room: schedule.room,
+  day_of_week: schedule.dayOfWeek,
+  start_time: schedule.startTime,
+  end_time: schedule.endTime,
+  academic_year: schedule.academicYear,
+  semester: schedule.semester,
+}).then(r => mapCourseSchedule(r.data));
+export const updateCourseSchedule = (
+  id: string,
+  schedule: Partial<Omit<CourseSchedule, 'id' | 'courseCode' | 'courseTitle' | 'instructorId' | 'instructorName' | 'department'>>,
+): Promise<CourseSchedule> => {
+  const payload: Record<string, unknown> = {};
+  if (schedule.courseId !== undefined) payload.course = numericId(schedule.courseId);
+  if (schedule.room !== undefined) payload.room = schedule.room;
+  if (schedule.dayOfWeek !== undefined) payload.day_of_week = schedule.dayOfWeek;
+  if (schedule.startTime !== undefined) payload.start_time = schedule.startTime;
+  if (schedule.endTime !== undefined) payload.end_time = schedule.endTime;
+  if (schedule.academicYear !== undefined) payload.academic_year = schedule.academicYear;
+  if (schedule.semester !== undefined) payload.semester = schedule.semester;
+  return api.patch(`/course-schedules/${numericId(id)}/`, payload).then(r => mapCourseSchedule(r.data));
+};
+export const deleteCourseSchedule = (id: string): Promise<void> =>
+  api.delete(`/course-schedules/${numericId(id)}/`).then(() => undefined);
 
 // ---------- MATERIALS ----------
 export const getMaterials = (): Promise<CourseMaterial[]> => api.get('/materials/').then(r => unwrapList<any>(r.data).map(mapMaterial));
@@ -1337,10 +1403,15 @@ export const dispatchEmergencyAmbulance = (
 // ---------- EXPORT ----------
 export const CampusDatabase = {
   // Users
-  getUsers, saveUsers, updateUser, addUser, patchUser, deleteUser, login, logout, uploadAvatar, requestPasswordReset, confirmPasswordReset,
+  getUsers, saveUsers, updateUser, addUser, patchUser, deleteUser,
+  getRegisteredStaff, registerStaff, setActiveRegistrar,
+  login, logout, uploadAvatar, requestPasswordReset, confirmPasswordReset,
 
   // Courses
   getCourses, saveCourses, updateCourse, addCourse, deleteCourse,
+
+  // Course Schedules
+  getCourseSchedules, createCourseSchedule, updateCourseSchedule, deleteCourseSchedule,
 
   // Materials
   getMaterials, saveMaterials, addMaterial, updateMaterial, deleteMaterial,

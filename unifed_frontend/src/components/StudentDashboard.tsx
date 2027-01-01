@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, DragEvent, ChangeEvent, FormEvent } from "react";
-import type { User, Course, CourseMaterial, Announcement, AcademicCalendarEvent, Assignment, Submission, Exam, ExamAttempt, Grade, LibraryResource } from "../types";
+import type { User, Course, CourseMaterial, CourseSchedule, Announcement, AcademicCalendarEvent, Assignment, Submission, Exam, ExamAttempt, Grade, LibraryResource } from "../types";
 import {
   CampusDatabase,
   type ManualPayment,
@@ -65,6 +65,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   const [materials, setMaterials] = useState<CourseMaterial[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [calendarEvents, setCalendarEvents] = useState<AcademicCalendarEvent[]>([]);
+  const [courseSchedules, setCourseSchedules] = useState<CourseSchedule[]>([]);
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
@@ -334,6 +335,7 @@ void (async () => {
         (CampusDatabase as any).getLibraryResources?.(),
         (CampusDatabase as any).getTranscripts?.(),
         CampusDatabase.getAcademicCalendarEvents(),
+        CampusDatabase.getCourseSchedules(),
       ]);
 
       const getSafe = (index: number, defaultVal: any) => {
@@ -346,10 +348,14 @@ void (async () => {
       if (results[12].status === "rejected") {
         console.error("Failed to load academic calendar events:", results[12].reason);
       }
+      if (results[13].status === "rejected") {
+        console.error("Failed to load course schedules:", results[13].reason);
+      }
       setCourses(Array.isArray(getSafe(0, [])) ? getSafe(0, []) : []);
       setMaterials(Array.isArray(getSafe(1, [])) ? getSafe(1, []) : []);
       setAnnouncements(Array.isArray(getSafe(2, [])) ? getSafe(2, []) : []);
       setCalendarEvents(Array.isArray(getSafe(12, [])) ? getSafe(12, []) : []);
+      setCourseSchedules(Array.isArray(getSafe(13, [])) ? getSafe(13, []) : []);
       setAssignments(Array.isArray(getSafe(3, [])) ? getSafe(3, []) : []);
       setSubmissions(Array.isArray(getSafe(4, [])) ? getSafe(4, []) : []);
       setExams(Array.isArray(getSafe(5, [])) ? getSafe(5, []) : []);
@@ -2195,6 +2201,27 @@ void (async () => {
                           </div>
                         ))}
                       </div>
+                    </div>
+                    <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 shadow-sm">
+                      <h3 className="text-lg font-display font-bold text-slate-800 mb-4 flex items-center space-x-2">
+                        <Calendar className="w-5 h-5 text-primary" />
+                        <span>My Course Schedule</span>
+                      </h3>
+                      {courseSchedules.length === 0 ? (
+                        <p className="text-xs text-slate-500">No course meetings are scheduled for your enrolled courses.</p>
+                      ) : (
+                        <div className="space-y-3">
+                          {courseSchedules.map((schedule) => (
+                            <article key={schedule.id} className="rounded-lg border border-slate-100 bg-slate-50 p-3">
+                              <div className="flex flex-wrap justify-between gap-2">
+                                <h4 className="text-sm font-semibold text-slate-800">{schedule.courseCode} · {schedule.courseTitle}</h4>
+                                <span className="text-xs font-mono text-primary">{schedule.dayOfWeek} {schedule.startTime.slice(0, 5)}–{schedule.endTime.slice(0, 5)}</span>
+                              </div>
+                              <p className="mt-1 text-xs text-slate-500">{schedule.room} · {schedule.instructorName} · Year {schedule.academicYear}, Semester {schedule.semester}</p>
+                            </article>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     {user.outstandingFees && user.outstandingFees > 0 && (
