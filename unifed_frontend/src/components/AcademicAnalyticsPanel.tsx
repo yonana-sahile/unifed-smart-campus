@@ -5,33 +5,144 @@ import type { AcademicAnalyticsFilters, AcademicAnalyticsReport, User } from "..
 
 const programs = ["Regular", "Extension", "Distance", "Remedial"];
 
-function BarChart({ title, labels, values, color }: {
+interface ChartDatum {
+  label: string;
+  value: number;
+  detail?: string;
+  color?: string;
+}
+
+const chartPalette = ["#2563eb", "#7c3aed", "#059669", "#d97706", "#dc2626", "#0891b2", "#db2777"];
+
+function PieChart({ title, data }: {
   title: string;
-  labels: string[];
-  values: number[];
-  color: string;
+  data: ChartDatum[];
 }) {
-  const max = Math.max(1, ...values);
+  const total = data.reduce((sum, item) => sum + Math.max(0, item.value), 0);
+  const circumference = 2 * Math.PI * 62;
+  const coloredData = data.map((item, index) => ({
+    ...item,
+    color: item.color || chartPalette[index % chartPalette.length],
+  }));
+  const positiveData = coloredData.filter((item) => item.value > 0);
+  const segments = positiveData.map((item, index) => {
+    const length = (item.value / total) * circumference;
+    const precedingValue = positiveData.slice(0, index).reduce((sum, previous) => sum + previous.value, 0);
+    return {
+      ...item,
+      length,
+      offset: (precedingValue / total) * circumference,
+    };
+  });
+
   return (
-    <section className="rounded-xl border border-slate-200 bg-white p-4">
+    <section className="analytics-chart rounded-xl border border-slate-200 bg-white p-4">
       <h3 className="mb-4 text-sm font-bold text-slate-800">{title}</h3>
-      {values.every((value) => value === 0) ? (
+      {total === 0 ? (
         <p className="py-8 text-center text-sm text-slate-500">No data for this selection.</p>
       ) : (
-        <div className="space-y-3" role="img" aria-label={`${title} bar chart`}>
-          {labels.map((label, index) => (
-            <div key={label} className="grid grid-cols-[6rem_1fr_3rem] items-center gap-2 text-xs">
-              <span className="truncate text-slate-600">{label}</span>
-              <div className="h-4 overflow-hidden rounded bg-slate-100">
-                <div className={`h-full rounded ${color}`} style={{ width: `${(values[index] / max) * 100}%` }} />
-              </div>
-              <span className="text-right font-semibold tabular-nums text-slate-700">{values[index]}</span>
+        <div className="grid grid-cols-1 items-center gap-4 sm:grid-cols-[180px_minmax(0,1fr)]">
+          <svg viewBox="0 0 180 180" className="mx-auto h-44 w-44" role="img" aria-label={`${title} pie chart`}>
+            <title>{title}: {total} total</title>
+            <circle cx="90" cy="90" r="62" fill="none" stroke="#e2e8f0" strokeWidth="28" />
+            {segments.map((segment) => (
+              <circle
+                key={segment.label}
+                cx="90"
+                cy="90"
+                r="62"
+                fill="none"
+                stroke={segment.color}
+                strokeWidth="28"
+                strokeDasharray={`${segment.length} ${circumference - segment.length}`}
+                strokeDashoffset={-segment.offset}
+                transform="rotate(-90 90 90)"
+              >
+                <title>{segment.label}: {segment.value}{segment.detail ? ` · ${segment.detail}` : ""}</title>
+              </circle>
+            ))}
+            <text x="90" y="87" textAnchor="middle" className="fill-slate-900 text-2xl font-bold">{total}</text>
+            <text x="90" y="108" textAnchor="middle" className="fill-slate-500 text-[10px]">Total</text>
+          </svg>
+          <ul className="space-y-2 text-sm">
+            {coloredData.map((item) => (
+              <li key={item.label} title={`${item.label}: ${item.value}${item.detail ? ` · ${item.detail}` : ""}`}
+                className="flex items-start justify-between gap-3">
+                <span className="flex min-w-0 items-start gap-2 text-slate-700">
+                  <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-sm" style={{ backgroundColor: item.color }} />
+                  <span className="break-words">{item.label}</span>
+                </span>
+                <strong className="shrink-0 tabular-nums text-slate-900">{item.value}</strong>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function BarChart({ title, data, color }: {
+  title: string;
+  data: ChartDatum[];
+  color: string;
+}) {
+  const max = Math.max(0, ...data.map((item) => item.value));
+  return (
+    <section className="analytics-chart rounded-xl border border-slate-200 bg-white p-4">
+      <h3 className="mb-4 text-sm font-bold text-slate-800">{title}</h3>
+      {max === 0 ? (
+        <p className="py-8 text-center text-sm text-slate-500">No data for this selection.</p>
+      ) : (
+        <div className="space-y-3" role="list" aria-label={`${title} bar chart`}>
+          {data.map((item) => (
+            <div key={item.label} title={`${item.label}: ${item.value}${item.detail ? ` · ${item.detail}` : ""}`}
+              className="grid grid-cols-[minmax(8rem,0.8fr)_minmax(0,2fr)_2.5rem] items-center gap-3 text-xs">
+              <span className="break-words text-slate-600">{item.label}</span>
+              <svg viewBox="0 0 400 24" preserveAspectRatio="none" className="h-5 w-full"
+                role="img" aria-label={`${item.label}: ${item.value}`}>
+                <title>{item.label}: {item.value}</title>
+                <rect x="0" y="2" width="400" height="20" rx="5" fill="#f1f5f9" />
+                <rect x="0" y="2" width={(Math.max(0, item.value) / max) * 400} height="20" rx="5" fill={color} />
+              </svg>
+              <span className="text-right font-semibold tabular-nums text-slate-700">{item.value}</span>
             </div>
           ))}
         </div>
       )}
     </section>
   );
+}
+
+function gradeBands(report: AcademicAnalyticsReport): ChartDatum[] {
+  return ["A", "B", "C", "D", "E", "F"].map((letter) => ({
+    label: letter,
+    value: report.grades.distribution.reduce((sum, grade) => {
+      const actualLetter = grade.letterGrade.trim().toUpperCase().charAt(0);
+      return actualLetter === letter ? sum + grade.count : sum;
+    }, 0),
+  }));
+}
+
+function registrationSlipData(report: AcademicAnalyticsReport): ChartDatum[] {
+  return Object.entries(report.registration.slips).map(([status, count]) => ({
+    label: status.replaceAll("_", " "),
+    value: count,
+  }));
+}
+
+function reportCharts(report: AcademicAnalyticsReport) {
+  return {
+    enrollment: report.enrollmentByProgram.map((item) => ({ label: item.program, value: item.count })),
+    grades: gradeBands(report),
+    payments: (["approved", "pending", "rejected"] as const).map((status) => ({
+      label: status.charAt(0).toUpperCase() + status.slice(1),
+      value: report.payments[status].count,
+      detail: `Total ${report.payments[status].total}`,
+      color: status === "approved" ? "#059669" : status === "pending" ? "#d97706" : "#dc2626",
+    })),
+    slips: registrationSlipData(report),
+  };
 }
 
 function downloadReport(report: AcademicAnalyticsReport) {
@@ -72,8 +183,10 @@ function downloadReport(report: AcademicAnalyticsReport) {
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = "academic-analytics.csv";
+  document.body.appendChild(anchor);
   anchor.click();
-  URL.revokeObjectURL(url);
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function AcademicAnalyticsPanel({ user, isDean, departments = [] }: {
@@ -125,18 +238,26 @@ export function AcademicAnalyticsPanel({ user, isDean, departments = [] }: {
       [key]: value === "" ? undefined : key === "department" || key === "program" ? value : Number(value),
     }));
   };
+  const charts = report ? reportCharts(report) : null;
 
   return (
     <div className="academic-analytics-report space-y-5">
       <style>{`
         @media print {
+          @page { margin: 14mm; }
           body.print-academic-analytics * { visibility: hidden !important; }
           body.print-academic-analytics .academic-analytics-report,
           body.print-academic-analytics .academic-analytics-report * { visibility: visible !important; }
           body.print-academic-analytics .academic-analytics-report {
-            position: absolute; inset: 0; width: 100%; padding: 1rem; background: white;
+            position: absolute; top: 0; left: 0; width: 100%; padding: 1rem; background: white;
           }
           .analytics-controls { display: none !important; }
+          .analytics-print-header { display: block !important; }
+          .analytics-chart, .analytics-summary-strip { break-inside: avoid; page-break-inside: avoid; }
+          .academic-analytics-report svg {
+            print-color-adjust: exact;
+            -webkit-print-color-adjust: exact;
+          }
         }
       `}</style>
       <header className="flex flex-wrap items-start justify-between gap-3">
@@ -202,10 +323,9 @@ export function AcademicAnalyticsPanel({ user, isDean, departments = [] }: {
       {!loading && report && (
         <>
           <section className="rounded-xl border border-slate-200 bg-white p-4 print:border-slate-400">
-            <div className="hidden print:block">
-              <h1 className="text-xl font-bold text-slate-900">Academic Analytics Report</h1>
-              <p className="mt-1 text-sm text-slate-700">Generated: {new Date(report.generatedAt).toLocaleString()}</p>
-              <p className="text-sm text-slate-700">Scope: {report.scope.label} · Requester role: {report.requesterRole}</p>
+            <div className="analytics-print-header mb-3 hidden text-center">
+              <h1 className="text-xl font-bold text-slate-900">Mekdela Amba University</h1>
+              <p className="mt-1 text-sm text-slate-700">Academic Analytics Report</p>
             </div>
             <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-slate-500">
               <span>Scope: <strong className="text-slate-700">{report.scope.label}</strong></span>
@@ -216,17 +336,15 @@ export function AcademicAnalyticsPanel({ user, isDean, departments = [] }: {
               {report.filters.program && <span>Program: {report.filters.program}</span>}
             </div>
           </section>
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <BarChart title="Enrollment by program" labels={report.enrollmentByProgram.map((item) => item.program)}
-              values={report.enrollmentByProgram.map((item) => item.count)} color="bg-blue-600" />
-            <BarChart title="Finalized grade distribution" labels={report.grades.distribution.map((item) => item.letterGrade)}
-              values={report.grades.distribution.map((item) => item.count)} color="bg-violet-600" />
-            <BarChart title="Payment status · count" labels={["Approved", "Pending", "Rejected"]}
-              values={[report.payments.approved.count, report.payments.pending.count, report.payments.rejected.count]} color="bg-emerald-600" />
-            <BarChart title="Registration slips" labels={Object.keys(report.registration.slips).map((status) => status.replaceAll("_", " "))}
-              values={Object.values(report.registration.slips)} color="bg-amber-500" />
-          </div>
-          <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {charts && (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <PieChart title="Enrollment by Program" data={charts.enrollment} />
+              <BarChart title="Finalized Grade Distribution (A–F)" data={charts.grades} color="#7c3aed" />
+              <PieChart title="Payment Status" data={charts.payments} />
+              <BarChart title="Registration Slips" data={charts.slips} color="#d97706" />
+            </div>
+          )}
+          <section className="analytics-summary-strip grid grid-cols-2 gap-3 sm:grid-cols-4">
             {[
               ["Pass rate", `${report.grades.passRate}%`],
               ["Courses", report.registration.courseCount],
@@ -238,12 +356,6 @@ export function AcademicAnalyticsPanel({ user, isDean, departments = [] }: {
               </div>
             ))}
           </section>
-          {report.enrollmentByProgram.every((item) => !item.count) && !report.grades.finalizedCount
-            && !report.registration.currentEnrollments && (
-              <p className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-sm text-slate-500">
-                No academic activity is available for the selected filters.
-              </p>
-            )}
         </>
       )}
     </div>

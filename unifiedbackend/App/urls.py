@@ -15,7 +15,6 @@ router.register(r'registrar-enrollments', views.RegistrarEnrollmentManagementVie
 router.register(r'academic-analytics', views.AcademicAnalyticsViewSet, basename='academic-analytics')
 router.register(r'materials', views.CourseMaterialViewSet, basename='coursematerial')
 router.register(r'questions', views.QuestionViewSet)
-router.register(r'announcements', views.AnnouncementViewSet, basename='announcement')
 router.register(r'academic-calendar-events', views.AcademicCalendarEventViewSet, basename='academic-calendar-event')
 router.register(r'assignments', views.AssignmentViewSet, basename='assignment')
 router.register(r'submissions', views.SubmissionViewSet, basename='submission')

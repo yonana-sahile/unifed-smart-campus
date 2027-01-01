@@ -164,6 +164,12 @@ const toPk = (id: string | number | null | undefined): number | null => {
 };
 
 // ---------- MAPPERS ----------
+const optionalNumber = (value: unknown): number | undefined => {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+};
+
 const mapUser = (u: any): User => ({
   id: `U_${u.id}`,
   username: u.username || '',
@@ -186,6 +192,8 @@ const mapUser = (u: any): User => ({
   department: u.department || undefined,
   specialization: u.specialization ?? undefined,
   officeHours: u.office_hours ?? undefined,
+  weeklyHours: optionalNumber(u.weekly_hours ?? u.weeklyHours),
+  weeklyLearningHours: optionalNumber(u.weekly_learning_hours ?? u.weeklyLearningHours),
   staffId: u.staff_id ?? undefined,
   librarySection: u.library_section ?? undefined,
   officerId: u.officer_id ?? undefined,
@@ -199,7 +207,12 @@ const mapCourse = (c: any): Course => ({
   id: String(c.id),
   courseCode: c.course_code ?? c.courseCode ?? '',
   courseTitle: c.course_title ?? c.courseTitle ?? '',
+  category: c.category ?? c.course_category ?? undefined,
   creditHours: c.credit_hours ?? c.creditHours ?? 0,
+  weeklyHours: optionalNumber(c.weekly_hours ?? c.weeklyHours),
+  weeklyLearningHours: optionalNumber(c.weekly_learning_hours ?? c.weeklyLearningHours),
+  lectureHours: optionalNumber(c.lecture_hours ?? c.lectureHours),
+  labHours: optionalNumber(c.lab_hours ?? c.labHours),
   description: c.description ?? '',
   department: c.department ?? '',
   instructorId: String(c.instructor ?? c.instructorId ?? ''),
@@ -394,7 +407,10 @@ const mapAttendanceSession = (s: any): AttendanceSession => ({
 // ---------- USERS ----------
 export const getUsers = (): Promise<User[]> => api.get('/users/').then(r => unwrapList<any>(r.data).filter(u => u && typeof u === 'object').map(mapUser));
 export const saveUsers = (users: User[]): Promise<User[]> => api.put('/users/', users).then(r => r.data);
-export const updateUser = (user: User): Promise<User> => api.put(`/users/${numericId(user.id, 'U_')}/`, user).then(r => r.data);
+export const updateUser = (user: User): Promise<User> => {
+  const { weeklyHours, weeklyLearningHours, ...payload } = user;
+  return api.put(`/users/${numericId(user.id, 'U_')}/`, payload).then(r => r.data);
+};
 export const addUser = (payload: any): Promise<User> => api.post('/users/', payload).then(r => mapUser(r.data));
 export const patchUser = (id: string, patch: any): Promise<User> => api.patch(`/users/${numericId(id, 'U_')}/`, patch).then(r => mapUser(r.data));
 export const deleteUser = (id: string): Promise<void> => api.delete(`/users/${numericId(id, 'U_')}/`).then(() => undefined);
@@ -911,6 +927,7 @@ export interface RegistrationSlipItem {
   courseId: string;
   courseCode: string;
   courseTitle: string;
+  category?: string;
   creditHours: number;
 }
 
@@ -945,6 +962,7 @@ const mapRegistrationSlip = (raw: any): RegistrationSlip => ({
     courseId: String(item.course_id),
     courseCode: item.course_code ?? '',
     courseTitle: item.course_title ?? '',
+    category: item.category ?? undefined,
     creditHours: Number(item.credit_hours),
   })),
   totalCredits: Number(raw.total_credits ?? 0),
@@ -964,7 +982,7 @@ export const createRegistrationSlips = (payload: {
   studentIds: string[];
   academicYear: number;
   semester: number;
-  items: Array<{ courseId: string; creditHours: number }>;
+  items: Array<{ courseId: string; creditHours: number; title?: string; category?: string }>;
 }): Promise<RegistrationSlip[]> =>
   api.post('/registration-slips/', {
     student_ids: payload.studentIds.map((id) => numericId(id, 'U_')),
@@ -973,6 +991,8 @@ export const createRegistrationSlips = (payload: {
     items: payload.items.map((item) => ({
       course_id: numericId(item.courseId),
       credit_hours: item.creditHours,
+      ...(item.title !== undefined ? { course_title: item.title } : {}),
+      ...(item.category !== undefined ? { category: item.category } : {}),
     })),
   }).then((response) => unwrapList<any>(response.data).map(mapRegistrationSlip));
 
@@ -1196,7 +1216,17 @@ export const rejectFacilityBooking = (id: string, reason: string): Promise<any> 
 export const cancelFacilityBooking = (id: string): Promise<any> => api.post(`/facility-bookings/${numericId(id)}/cancel/`).then(r => r.data);
 
 // ---------- CAMPUS ALERTS ----------
-export const getCampusAlerts = (): Promise<CampusAlert[]> => api.get('/campus-alerts/').then(r => unwrapList<CampusAlert>(r.data));
+export const getCampusAlerts = (): Promise<CampusAlert[]> =>
+  api.get('/campus-alerts/').then(r =>
+    unwrapList<any>(r.data).map((alert: any) => ({
+      ...alert,
+      targetAudience: alert.targetAudience ?? alert.target_audience ?? 'ALL',
+      senderName: alert.senderName ?? alert.sender_name ?? 'Registrar',
+      timestamp: alert.timestamp ?? '',
+      activeUntil: alert.activeUntil ?? alert.active_until ?? '',
+      channelsSent: alert.channelsSent ?? alert.channels_sent ?? [],
+    }))
+  );
 export const saveCampusAlerts = (alerts: CampusAlert[]): Promise<CampusAlert[]> => api.put('/campus-alerts/', alerts).then(r => r.data);
 export const addCampusAlert = (alert: Omit<CampusAlert, 'id' | 'timestamp'>): Promise<CampusAlert> => api.post('/campus-alerts/', alert).then(r => r.data);
 export const updateCampusAlert = (id: string, patch: any): Promise<CampusAlert> => api.patch(`/campus-alerts/${numericId(id)}/`, patch).then(r => r.data);

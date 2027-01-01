@@ -1,8 +1,145 @@
+import base64
+
 from django.contrib.auth import get_user_model
 from django.urls import reverse
+from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework.test import APITestCase
 
-from .models import AcademicCalendarEvent, Announcement, AuditLog, Course, CourseSchedule, Grade, RegistrationSlip
+from .models import AcademicCalendarEvent, Announcement, AuditLog, Course, CourseMaterial, CourseSchedule, Grade, RegistrationSlip
+
+
+class CourseMaterialUploadApiTests(APITestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.instructor = user_model.objects.create_user(
+            username='material-instructor',
+            password='test-password',
+            role='INSTRUCTOR',
+        )
+        self.course = Course.objects.create(
+            course_code='MAT101',
+            course_title='Materials Test Course',
+            credit_hours=3,
+            description='Test course',
+            department='Test',
+            instructor=self.instructor,
+            semester='1',
+            academic_year=2027,
+        )
+        self.client.force_authenticate(self.instructor)
+
+    def test_multipart_file_and_existing_json_file_data_are_supported(self):
+        uploaded_content = b'lecture notes'
+        multipart_response = self.client.post(
+            reverse('coursematerial-list'),
+            {
+                'course': self.course.pk,
+                'title': 'Multipart notes',
+                'file_type': 'Document',
+                'description': 'Uploaded notes',
+                'file': SimpleUploadedFile(
+                    'notes.txt',
+                    uploaded_content,
+                    content_type='text/plain',
+                ),
+            },
+            format='multipart',
+        )
+        self.assertEqual(multipart_response.status_code, 201, multipart_response.data)
+        multipart_material = CourseMaterial.objects.get(pk=multipart_response.data['id'])
+        self.assertEqual(multipart_material.file_name, 'notes.txt')
+        self.assertEqual(
+            multipart_material.file_data,
+            f'data:text/plain;base64,{base64.b64encode(uploaded_content).decode("ascii")}',
+        )
+
+        json_file_data = 'data:text/plain;base64,ZW5jb2RlZCBub3Rlcw=='
+        json_response = self.client.post(
+            reverse('coursematerial-list'),
+            {
+                'course': self.course.pk,
+                'title': 'Existing JSON notes',
+                'file_type': 'Document',
+                'description': 'Existing JSON creation',
+                'file_data': json_file_data,
+                'file_name': 'existing.txt',
+                'file_size': '13 B',
+            },
+            format='json',
+        )
+        self.assertEqual(json_response.status_code, 201, json_response.data)
+        self.assertEqual(
+            CourseMaterial.objects.get(pk=json_response.data['id']).file_data,
+            json_file_data,
+        )
+
+
+class RegistrationSlipCourseMetadataApiTests(APITestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.department_head = user_model.objects.create_user(
+            username='registration-metadata-dept-head',
+            password='test-password',
+            role='DEPARTMENT_HEAD',
+            department='Biology',
+        )
+        self.student = user_model.objects.create_user(
+            username='registration-metadata-student',
+            password='test-password',
+            role='STUDENT',
+            department='Biology',
+        )
+        self.instructor = user_model.objects.create_user(
+            username='registration-metadata-instructor',
+            password='test-password',
+            role='INSTRUCTOR',
+            department='Biology',
+        )
+        self.course = Course.objects.create(
+            course_code='BIO-META',
+            course_title='Catalog Biology',
+            credit_hours=3,
+            description='Registration metadata test',
+            department='Biology',
+            instructor=self.instructor,
+            semester='1',
+            academic_year=2027,
+        )
+        self.client.force_authenticate(self.department_head)
+
+    def create_slip(self, item):
+        return self.client.post(
+            reverse('registration-slip-list'),
+            {
+                'student_ids': [self.student.pk],
+                'academic_year': 2027,
+                'semester': 1,
+                'items': [item],
+            },
+            format='json',
+        )
+
+    def test_optional_course_metadata_is_saved_and_legacy_payload_still_works(self):
+        edited_response = self.create_slip({
+            'course_id': self.course.pk,
+            'course_title': 'Edited Biology Title',
+            'category': 'Supporting Course',
+            'credit_hours': 4,
+        })
+        self.assertEqual(edited_response.status_code, 201, edited_response.data)
+        edited_item = edited_response.data[0]['items'][0]
+        self.assertEqual(edited_item['course_title'], 'Edited Biology Title')
+        self.assertEqual(edited_item['category'], 'Supporting Course')
+        self.assertEqual(edited_item['credit_hours'], 4)
+
+        legacy_response = self.create_slip({
+            'course_id': self.course.pk,
+            'credit_hours': 3,
+        })
+        self.assertEqual(legacy_response.status_code, 201, legacy_response.data)
+        legacy_item = legacy_response.data[0]['items'][0]
+        self.assertEqual(legacy_item['course_title'], self.course.course_title)
+        self.assertNotIn('category', legacy_item)
 
 
 class AcademicCalendarEventApiTests(APITestCase):

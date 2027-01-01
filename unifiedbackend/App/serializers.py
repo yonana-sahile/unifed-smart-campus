@@ -1,3 +1,5 @@
+import base64
+import mimetypes
 import os
 from django.conf import settings
 from rest_framework import serializers
@@ -180,6 +182,8 @@ class CourseScheduleSerializer(serializers.ModelSerializer):
 
 # ---------- COURSE MATERIAL ----------
 class CourseMaterialSerializer(serializers.ModelSerializer):
+    file = serializers.FileField(write_only=True, required=False)
+
     class Meta:
         model = CourseMaterial
         fields = '__all__'
@@ -193,6 +197,33 @@ class CourseMaterialSerializer(serializers.ModelSerializer):
             'instructor_name': {'required': False, 'allow_blank': True, 'allow_null': True},
             'description': {'required': False, 'allow_blank': True},
         }
+
+    def _encode_uploaded_file(self, validated_data):
+        uploaded_file = validated_data.pop('file', None)
+        if uploaded_file is None:
+            return validated_data
+
+        content = b''.join(uploaded_file.chunks())
+        content_type = mimetypes.guess_type(uploaded_file.name)[0] or 'application/octet-stream'
+        validated_data['file_data'] = (
+            f'data:{content_type};base64,{base64.b64encode(content).decode("ascii")}'
+        )
+        validated_data.setdefault('file_name', uploaded_file.name)
+        size = uploaded_file.size
+        validated_data.setdefault(
+            'file_size',
+            f'{size / (1024 * 1024):.1f} MB'
+            if size >= 1024 * 1024
+            else f'{size / 1024:.1f} KB' if size >= 1024
+            else f'{size} B',
+        )
+        return validated_data
+
+    def create(self, validated_data):
+        return super().create(self._encode_uploaded_file(validated_data))
+
+    def update(self, instance, validated_data):
+        return super().update(instance, self._encode_uploaded_file(validated_data))
 
 
 # ---------- ANNOUNCEMENT ----------
@@ -639,12 +670,33 @@ class RegistrationSlipSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     'items': f'{course.course_code} must have positive integer credit hours.',
                 })
-            validated_items.append({
+            course_title = item.get('course_title', course.course_title)
+            if (
+                not isinstance(course_title, str)
+                or not course_title.strip()
+                or len(course_title.strip()) > 200
+            ):
+                raise serializers.ValidationError({
+                    'items': f'{course.course_code} must have a title of 1 to 200 characters.',
+                })
+            category = item.get('category', getattr(course, 'category', None))
+            if category is not None and (
+                not isinstance(category, str)
+                or not category.strip()
+                or len(category.strip()) > 100
+            ):
+                raise serializers.ValidationError({
+                    'items': f'{course.course_code} must have a valid category.',
+                })
+            validated_item = {
                 'course_id': course.pk,
                 'course_code': course.course_code,
-                'course_title': course.course_title,
+                'course_title': course_title.strip(),
                 'credit_hours': credit_hours,
-            })
+            }
+            if category is not None:
+                validated_item['category'] = category.strip()
+            validated_items.append(validated_item)
             total_credits += credit_hours
 
         max_credits = getattr(settings, 'REGISTRATION_SLIP_MAX_CREDITS', 24)

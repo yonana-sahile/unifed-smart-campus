@@ -10,7 +10,7 @@ import {
   Zap, GraduationCap, Target, Radio, Cpu, Command, ArrowRight, CornerDownLeft,
   Hash, GripVertical, Layers, User as UserIcon, PartyPopper, CheckCircle2,
   AlertCircle, Sun, Sunset, Moon, Clock, Download, Send, Pin, Megaphone,
-  TrendingDown, FileText, Lock, Unlock,
+  TrendingDown, FileText, Lock, Unlock, Printer,
 } from "lucide-react";
 import { motion, AnimatePresence, animate, useMotionValue, useTransform } from "motion/react";
 import confetti from "canvas-confetti";
@@ -23,11 +23,85 @@ type Insight = {
   icon: "unassigned" | "overload" | "idle" | "lowRating" | "lowPass";
   action?: InsightAction;
 };
+type FacultyWorkloadStatus = "Balanced" | "Overloaded" | "Unassigned";
+type FacultySortField = "instructorName" | "creditHours" | "rating" | "weeklyHours";
+interface FacultyWorkloadRow {
+  key: string;
+  instructorKey: string;
+  instructorId: string;
+  instructorName: string;
+  courseId: string;
+  courseCode: string;
+  courseTitle: string;
+  creditHours: number | null;
+  rating: number | null;
+  weeklyHours: number | null;
+  weeklyHoursSource: string;
+  status: FacultyWorkloadStatus;
+}
 type Circular = {
   id: string; title: string; body: string;
   audience: "Faculty" | "Students" | "Everyone";
   priority: "Normal" | "Urgent"; pinned: boolean; at: Date;
   recipientCount?: number; sentBy?: string;
+};
+
+type DataRecord = Record<string, unknown>;
+
+const asDataRecord = (value: unknown): DataRecord =>
+  value && typeof value === "object" ? value as DataRecord : {};
+
+const firstField = (record: DataRecord, ...keys: string[]): unknown => {
+  for (const key of keys) {
+    if (record[key] !== undefined && record[key] !== null) return record[key];
+  }
+  return undefined;
+};
+
+const textField = (record: DataRecord, ...keys: string[]): string => {
+  const value = firstField(record, ...keys);
+  return value === undefined ? "" : String(value).trim();
+};
+
+const numberField = (
+  record: DataRecord,
+  ...keys: string[]
+): { value: number; key: string } | undefined => {
+  for (const key of keys) {
+    const raw = record[key];
+    if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) continue;
+    const value = Number(raw);
+    if (Number.isFinite(value)) return { value, key };
+  }
+  return undefined;
+};
+
+const comparableId = (value: unknown): string => {
+  const record = asDataRecord(value);
+  const id = value && typeof value === "object"
+    ? firstField(record, "id", "pk", "instructor_id", "instructorId", "course_id", "courseId")
+    : value;
+  return normId(typeof id === "string" || typeof id === "number" ? id : "").trim().toLowerCase();
+};
+
+const comparableName = (value: string): string => value.trim().toLowerCase().replace(/\s+/g, " ");
+
+const timeDurationHours = (start: string, end: string): number | undefined => {
+  const toMinutes = (time: string): number | undefined => {
+    const match = time.trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+    if (!match) return undefined;
+    const hour = Number(match[1]);
+    const minute = Number(match[2]);
+    if (hour > 23 || minute > 59) return undefined;
+    return hour * 60 + minute;
+  };
+  const startMinutes = toMinutes(start);
+  const endMinutes = toMinutes(end);
+  if (startMinutes === undefined || endMinutes === undefined || startMinutes === endMinutes) return undefined;
+  const durationMinutes = endMinutes > startMinutes
+    ? endMinutes - startMinutes
+    : 24 * 60 - startMinutes + endMinutes;
+  return durationMinutes / 60;
 };
 export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [activeTab, setActiveTab] = useState<Tab>("overview");
@@ -49,6 +123,14 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
   const [courseFilter, setCourseFilter] = useState<"all" | "unassigned" | "assigned">("all");
   const [courseSort, setCourseSort] = useState<"code" | "title" | "instructor">("code");
   const [courseSchedules, setCourseSchedules] = useState<CourseSchedule[]>([]);
+  const [facultySearch, setFacultySearch] = useState("");
+  const [facultyCourseFilter, setFacultyCourseFilter] = useState("all");
+  const [facultyRatingFilter, setFacultyRatingFilter] = useState<"all" | "rated" | "4plus">("all");
+  const [facultyStatusFilter, setFacultyStatusFilter] = useState<"all" | FacultyWorkloadStatus>("all");
+  const [facultySort, setFacultySort] = useState<{ field: FacultySortField; direction: "asc" | "desc" }>({
+    field: "instructorName",
+    direction: "asc",
+  });
   const [scheduleForm, setScheduleForm] = useState({
     courseId: "",
     room: "",
@@ -67,6 +149,11 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
   const [registrationSlips, setRegistrationSlips] = useState<RegistrationSlip[]>([]);
   const [slipStudentIds, setSlipStudentIds] = useState<string[]>([]);
   const [slipCourseIds, setSlipCourseIds] = useState<string[]>([]);
+  const [slipCourseEdits, setSlipCourseEdits] = useState<Record<string, {
+    title?: string;
+    category?: string;
+    credits?: number;
+  }>>({});
   const [slipAcademicYear, setSlipAcademicYear] = useState(user.academicYear || new Date().getFullYear());
   const [slipSemester, setSlipSemester] = useState(user.semester === 2 ? 2 : 1);
   const [lockStudentId, setLockStudentId] = useState("");
@@ -207,11 +294,58 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
     }
   };
 
+  const slipCourseRows = courses.map((course) => {
+    const catalogTitle = course.courseTitle;
+    const catalogCategory = course.category?.trim() || "Major Course";
+    const catalogCredits = Number(course.creditHours) || 0;
+    const edits = slipCourseEdits[course.id];
+    const title = edits?.title ?? catalogTitle;
+    const category = edits?.category ?? catalogCategory;
+    const credits = edits?.credits ?? catalogCredits;
+    return {
+      ...course,
+      catalogTitle,
+      catalogCategory,
+      catalogCredits,
+      title,
+      category,
+      credits,
+      edited: title !== catalogTitle || category !== catalogCategory || credits !== catalogCredits,
+    };
+  });
+  const slipAvailableCourseRows = slipCourseRows.filter((course) =>
+    !user.department || course.department.trim().toLowerCase() === user.department.trim().toLowerCase()
+  );
+  const selectedSlipCourses = slipAvailableCourseRows.filter((course) => slipCourseIds.includes(course.id));
+  const selectedSlipTotalCredits = selectedSlipCourses.reduce((total, course) => total + course.credits, 0);
+
+  const updateSlipCourseEdit = (courseId: string, changes: {
+    title?: string;
+    category?: string;
+    credits?: number;
+  }) => {
+    setSlipCourseEdits((current) => ({
+      ...current,
+      [courseId]: { ...current[courseId], ...changes },
+    }));
+  };
+  const resetSlipCourseEdit = (courseId: string) => {
+    setSlipCourseEdits((current) => {
+      const next = { ...current };
+      delete next[courseId];
+      return next;
+    });
+  };
+
   const saveAndSendRegistrationSlips = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const selectedCourses = courses.filter((course) => slipCourseIds.includes(course.id));
+    const selectedCourses = selectedSlipCourses;
     if (!slipStudentIds.length || !selectedCourses.length) {
       pushToast({ type: "error", title: "Incomplete slip", message: "Select at least one student and one course." });
+      return;
+    }
+    if (selectedCourses.some((course) => !course.title.trim())) {
+      pushToast({ type: "error", title: "Course title required", message: "Enter a title for every selected course." });
       return;
     }
     setSavingRegistration(true);
@@ -222,7 +356,9 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
         semester: Number(slipSemester),
         items: selectedCourses.map((course) => ({
           courseId: course.id,
-          creditHours: Number(course.creditHours),
+          title: course.title,
+          category: course.category,
+          creditHours: course.credits,
         })),
       });
       const sent = await Promise.all(
@@ -605,6 +741,299 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
     });
   }, [instructors, evaluations]);
 
+  const facultyWorkloadRows = useMemo(() => {
+    const department = comparableName(String(user.department || ""));
+    const normalizedCourses = courses.map((course) => {
+      const record = asDataRecord(course);
+      const instructorRef = firstField(record, "instructorId", "instructor_id", "instructor");
+      const instructorRecord = asDataRecord(instructorRef);
+      const creditHours = numberField(record, "creditHours", "credit_hours")?.value;
+      const lectureHours = numberField(record, "lectureHours", "lecture_hours")?.value;
+      const labHours = numberField(record, "labHours", "lab_hours")?.value;
+      return {
+        id: comparableId(firstField(record, "id", "courseId", "course_id")),
+        code: textField(record, "courseCode", "course_code"),
+        title: textField(record, "courseTitle", "course_title"),
+        department: textField(record, "department"),
+        instructorId: comparableId(instructorRef)
+          || comparableId(firstField(instructorRecord, "id", "pk")),
+        instructorName: textField(record, "instructorName", "instructor_name")
+          || textField(instructorRecord, "fullName", "full_name", "name"),
+        creditHours: creditHours !== undefined && creditHours >= 0 ? creditHours : null,
+        weeklyHours: numberField(record, "weeklyHours", "weekly_hours")?.value,
+        weeklyLearningHours: numberField(record, "weeklyLearningHours", "weekly_learning_hours")?.value,
+        lectureHours: lectureHours !== undefined && lectureHours >= 0 ? lectureHours : undefined,
+        labHours: labHours !== undefined && labHours >= 0 ? labHours : undefined,
+        academicYear: numberField(record, "academicYear", "academic_year")?.value,
+        semester: textField(record, "semester"),
+      };
+    }).filter((course) =>
+      course.id
+      && (!department || !course.department || comparableName(course.department) === department)
+    );
+    const normalizedSchedules = courseSchedules.map((schedule) => {
+      const record = asDataRecord(schedule);
+      return {
+        courseId: comparableId(firstField(record, "courseId", "course_id", "course")),
+        instructorId: comparableId(firstField(record, "instructorId", "instructor_id")),
+        academicYear: numberField(record, "academicYear", "academic_year")?.value,
+        semester: textField(record, "semester"),
+        startTime: textField(record, "startTime", "start_time"),
+        endTime: textField(record, "endTime", "end_time"),
+      };
+    });
+    const normalizedEvaluations = evaluations.map((evaluation) => {
+      const record = asDataRecord(evaluation);
+      const ratings = asDataRecord(firstField(record, "ratings"));
+      const nestedRating = numberField(ratings, "overallRating", "overall_rating")?.value;
+      const directRating = numberField(record, "overallRating", "overall_rating")?.value;
+      const rating = nestedRating !== undefined && nestedRating > 0
+        ? nestedRating
+        : directRating !== undefined && directRating > 0 ? directRating : null;
+      return {
+        instructorId: comparableId(firstField(record, "instructorId", "instructor_id", "instructor")),
+        instructorName: textField(record, "instructorName", "instructor_name"),
+        courseId: comparableId(firstField(record, "courseId", "course_id", "course")),
+        rating,
+      };
+    });
+
+    return boardInstructors.flatMap((instructor, instructorIndex) => {
+      const record = asDataRecord(instructor);
+      const instructorId = comparableId(firstField(record, "id", "instructorId", "instructor_id"));
+      const sourceName = textField(record, "fullName", "full_name", "name", "username");
+      const instructorName = sourceName && sourceName.toLowerCase() !== "unknown user"
+        ? sourceName
+        : "Instructor name unavailable";
+      const instructorNameKey = comparableName(instructorName);
+      const instructorKey = instructorId || `faculty-${instructorIndex}`;
+      const assignedCourses = normalizedCourses.filter((course) => {
+        if (course.instructorId) return course.instructorId === instructorId;
+        if (course.instructorName && comparableName(course.instructorName) === instructorNameKey) return true;
+        return Boolean(instructorId) && normalizedSchedules.some((schedule) =>
+          schedule.courseId === course.id && schedule.instructorId === instructorId
+        );
+      });
+      const uniqueAssignedCourses = Array.from(
+        new Map<string, (typeof normalizedCourses)[number]>(
+          assignedCourses.map((course) => [course.id, course] as const),
+        ).values(),
+      );
+      const apiWeeklyLearningField = numberField(
+        record,
+        "weekly_learning_hours",
+        "weeklyLearningHours",
+      );
+      const apiWeeklyHoursField = numberField(
+        record,
+        "weekly_hours",
+        "weeklyHours",
+      );
+      const apiWeeklyField = apiWeeklyLearningField && apiWeeklyLearningField.value >= 0
+        ? apiWeeklyLearningField
+        : apiWeeklyHoursField && apiWeeklyHoursField.value >= 0
+        ? apiWeeklyHoursField
+        : undefined;
+      const apiWeeklyHours = apiWeeklyField?.value;
+      const weeklyCourseHours = uniqueAssignedCourses.map((course) => {
+        const courseLearningHours = numberField(course, "weekly_learning_hours", "weeklyLearningHours");
+        const courseWeeklyHours = numberField(course, "weekly_hours", "weeklyHours");
+        const courseApiHours = courseLearningHours && courseLearningHours.value >= 0
+          ? courseLearningHours
+          : courseWeeklyHours && courseWeeklyHours.value >= 0 ? courseWeeklyHours : undefined;
+        if (courseApiHours && courseApiHours.value >= 0) {
+          return {
+            value: courseApiHours.value,
+            source: courseApiHours.key === "weeklyLearningHours" || courseApiHours.key === "weekly_learning_hours"
+              ? "course API weekly_learning_hours"
+              : "course API weekly_hours",
+          };
+        }
+        if (course.lectureHours !== undefined || course.labHours !== undefined) {
+          return {
+            value: (course.lectureHours ?? 0) + (course.labHours ?? 0),
+            source: "course lecture/lab hours",
+          };
+        }
+        const matchingSchedules = normalizedSchedules.filter((schedule) =>
+          schedule.courseId === course.id
+          && (!schedule.instructorId || schedule.instructorId === instructorId)
+          && (!course.academicYear || !schedule.academicYear || course.academicYear === schedule.academicYear)
+          && (!course.semester || !schedule.semester
+            || comparableName(course.semester).replace(/\D/g, "") === comparableName(schedule.semester).replace(/\D/g, ""))
+        );
+        const durations = matchingSchedules.map((schedule) =>
+          timeDurationHours(schedule.startTime, schedule.endTime)
+        );
+        return matchingSchedules.length > 0 && durations.every((duration) => duration !== undefined)
+          ? {
+              value: durations.reduce((sum, duration) => sum + (duration ?? 0), 0),
+              source: "scheduled meeting durations",
+            }
+          : null;
+      });
+      const hasCompleteComputedHours = uniqueAssignedCourses.length > 0
+        && weeklyCourseHours.every((value) => value !== null);
+      const computedWeeklyHours = hasCompleteComputedHours
+        ? weeklyCourseHours.reduce((sum, item) => sum + (item?.value ?? 0), 0)
+        : null;
+      const computedSources = new Set(
+        weeklyCourseHours.filter(
+          (value): value is { value: number; source: string } => value !== null,
+        )
+          .map((value) => value.source),
+      );
+      const weeklyHours = apiWeeklyHours ?? computedWeeklyHours;
+      let weeklyHoursSource = "Unavailable: no weekly-hour value or assigned-course schedule exists.";
+      if (apiWeeklyField) {
+        weeklyHoursSource = `API ${apiWeeklyField.key === "weeklyLearningHours" || apiWeeklyField.key === "weekly_learning_hours"
+          ? "weekly_learning_hours"
+          : "weekly_hours"}`;
+      } else if (hasCompleteComputedHours) {
+        weeklyHoursSource = `Computed per assigned course using ${Array.from(computedSources).join(" and ")}.`;
+      } else if (uniqueAssignedCourses.length > 0) {
+        weeklyHoursSource = "Unavailable: at least one assigned course has no complete lecture/lab hours or scheduled time.";
+      }
+      const instructorEvaluations = normalizedEvaluations.filter((evaluation) =>
+        (evaluation.instructorId && evaluation.instructorId === instructorId)
+        || (!evaluation.instructorId
+          && evaluation.instructorName
+          && comparableName(evaluation.instructorName) === instructorNameKey)
+      );
+      const totalInstructorCredits = uniqueAssignedCourses.reduce(
+        (sum, course) => sum + (course.creditHours ?? 0),
+        0,
+      );
+      let status: FacultyWorkloadStatus = "Balanced";
+      if (uniqueAssignedCourses.length === 0) {
+        status = "Unassigned";
+      } else if (totalInstructorCredits > 18 || (weeklyHours !== null && weeklyHours > 40)) {
+        status = "Overloaded";
+      }
+
+      const rows = uniqueAssignedCourses.length > 0 ? uniqueAssignedCourses : [null];
+      return rows.map((course) => {
+        const instructorRatingValues = instructorEvaluations.flatMap((evaluation) =>
+          evaluation.rating !== null
+            ? [{ courseId: evaluation.courseId, rating: evaluation.rating }]
+            : [],
+        );
+        const matchingCourseRatings = course
+          ? instructorRatingValues.filter((evaluation) => evaluation.courseId === course.id)
+          : [];
+        const ratings = matchingCourseRatings.length > 0
+          ? matchingCourseRatings.map((evaluation) => evaluation.rating)
+          : instructorRatingValues.map((evaluation) => evaluation.rating);
+        const rating = ratings.length > 0
+          ? ratings.reduce((sum, value) => sum + value, 0) / ratings.length
+          : null;
+        return {
+          key: `${instructorKey}-${course?.id || "unassigned"}`,
+          instructorKey,
+          instructorId,
+          instructorName,
+          courseId: course?.id || "",
+          courseCode: course?.code || "",
+          courseTitle: course?.title || "",
+          creditHours: course?.creditHours ?? null,
+          rating,
+          weeklyHours,
+          weeklyHoursSource,
+          status,
+        };
+      });
+    });
+  }, [boardInstructors, courses, courseSchedules, evaluations, user.department]);
+
+  const facultyCourseOptions = Array.from(new Map<string, { id: string; code: string; title: string }>(
+    facultyWorkloadRows.filter((row) => row.courseId)
+      .map((row) => [row.courseId, { id: row.courseId, code: row.courseCode, title: row.courseTitle }] as const),
+  ).values()).sort((a, b) => `${a.code} ${a.title}`.localeCompare(`${b.code} ${b.title}`));
+  const filteredFacultyRows = useMemo(() => {
+    const query = facultySearch.trim().toLowerCase();
+    const filtered = facultyWorkloadRows.filter((row) => {
+      const matchesSearch = !query
+        || row.instructorName.toLowerCase().includes(query)
+        || row.courseCode.toLowerCase().includes(query)
+        || row.courseTitle.toLowerCase().includes(query);
+      const matchesCourse = facultyCourseFilter === "all" || row.courseId === facultyCourseFilter;
+      const matchesRating = facultyRatingFilter === "all"
+        || (facultyRatingFilter === "rated" && row.rating !== null)
+        || (facultyRatingFilter === "4plus" && row.rating !== null && row.rating >= 4);
+      const matchesStatus = facultyStatusFilter === "all" || row.status === facultyStatusFilter;
+      return matchesSearch && matchesCourse && matchesRating && matchesStatus;
+    });
+    return filtered.sort((a, b) => {
+      let result = 0;
+      if (facultySort.field === "instructorName") {
+        result = a.instructorName.localeCompare(b.instructorName);
+      } else {
+        const aValue = facultySort.field === "creditHours"
+          ? a.creditHours
+          : facultySort.field === "rating" ? a.rating : a.weeklyHours;
+        const bValue = facultySort.field === "creditHours"
+          ? b.creditHours
+          : facultySort.field === "rating" ? b.rating : b.weeklyHours;
+        if (aValue === null && bValue !== null) return 1;
+        if (bValue === null && aValue !== null) return -1;
+        result = (aValue ?? 0) - (bValue ?? 0);
+      }
+      if (result === 0) result = a.instructorName.localeCompare(b.instructorName)
+        || a.courseCode.localeCompare(b.courseCode);
+      return facultySort.direction === "asc" ? result : -result;
+    });
+  }, [facultyWorkloadRows, facultySearch, facultyCourseFilter, facultyRatingFilter, facultyStatusFilter, facultySort]);
+  const facultySummary = useMemo(() => {
+    const courseCredits = new Map<string, number | null>();
+    const instructorWeeklyHours = new Map<string, number | null>();
+    filteredFacultyRows.forEach((row) => {
+      if (row.courseId && !courseCredits.has(row.courseId)) {
+        courseCredits.set(row.courseId, row.creditHours);
+      }
+      if (!instructorWeeklyHours.has(row.instructorId || row.instructorKey)) {
+        instructorWeeklyHours.set(row.instructorId || row.instructorKey, row.weeklyHours);
+      }
+    });
+    const uniqueWeeklyHours = Array.from(instructorWeeklyHours.values());
+    const uniqueCourseCredits = Array.from(courseCredits.values());
+    return {
+      creditHours: uniqueCourseCredits.every((credits) => credits !== null)
+        ? uniqueCourseCredits.reduce((sum, credits) => sum + (credits ?? 0), 0)
+        : null,
+      weeklyHours: uniqueWeeklyHours.length > 0 && uniqueWeeklyHours.every((hours) => hours !== null)
+        ? uniqueWeeklyHours.reduce((sum, hours) => sum + (hours ?? 0), 0)
+        : null,
+    };
+  }, [filteredFacultyRows]);
+  const toggleFacultySort = (field: FacultySortField) => {
+    setFacultySort((current) => ({
+        field,
+        direction: current.field === field && current.direction === "asc" ? "desc" : "asc",
+    }));
+  };
+  const exportFaculty = () => {
+    downloadCSV(`faculty-workload-${new Date().toISOString().slice(0, 10)}.csv`, [
+        ["Instructor Name", "Course Name", "Credit Hours", "Rating", "Weekly Learning Total Time (hours)", "Workload Status"],
+        ...filteredFacultyRows.map((row) => [
+          row.instructorName,
+          [row.courseCode, row.courseTitle].filter(Boolean).join(" · ") || "—",
+          row.creditHours ?? "—",
+          row.rating === null ? "—" : row.rating.toFixed(1),
+          row.weeklyHours ?? "—",
+          row.status,
+        ]),
+        [
+          "Totals / Summary",
+          "",
+          facultySummary.creditHours ?? "—",
+          "",
+          facultySummary.weeklyHours ?? "—",
+          "",
+        ],
+    ]);
+    window.print();
+  };
+
   const insights = useMemo(
     () => buildInsights({ courses, instructors, grades, evaluations }),
     [courses, instructors, grades, evaluations]
@@ -654,17 +1083,29 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
       ...filteredCourses.map((c) => [c.courseCode, c.courseTitle, c.creditHours, c.instructorName || "Unassigned"]),
     ]);
 
-  const exportFaculty = () =>
-    downloadCSV(`faculty-${new Date().toISOString().slice(0, 10)}.csv`, [
-      ["Name", "Specialization", "Courses", "Avg Rating", "Evaluations"],
-      ...evaluationsByInstructor.map(({ instructor, count, average }) => [
-        instructor.fullName,
-        instructor.specialization || "",
-        courses.filter((c) => normId(c.instructorId) === normId(instructor.id)).length,
-        average != null ? average.toFixed(2) : "",
-        count,
+  const scheduledCourseRows = courseSchedules;
+  const scheduleContext = scheduledCourseRows.length > 0
+    ? Array.from(new Set(scheduledCourseRows.map(
+      (schedule) => `${schedule.academicYear} / Semester ${schedule.semester}`,
+    ))).sort().join(" · ")
+    : `${scheduleForm.academicYear} / Semester ${scheduleForm.semester}`;
+  const formatScheduleDayTime = (schedule: CourseSchedule) =>
+    `${schedule.dayOfWeek} · ${schedule.startTime.slice(0, 5)}–${schedule.endTime.slice(0, 5)}`;
+  const exportScheduleAndPrint = () => {
+    downloadCSV(`scheduled-courses-${new Date().toISOString().slice(0, 10)}.csv`, [
+      ["Course Code", "Course Title", "Instructor", "Day & Time", "Room", "Academic Year", "Term"],
+      ...scheduledCourseRows.map((schedule) => [
+        schedule.courseCode,
+        schedule.courseTitle,
+        schedule.instructorName,
+        formatScheduleDayTime(schedule),
+        schedule.room,
+        schedule.academicYear,
+        `Semester ${schedule.semester}`,
       ]),
     ]);
+    window.print();
+  };
 
   const navItems: { id: Tab; label: string; shortLabel: string; Icon: typeof Layout }[] = [
     { id: "overview", label: "Department Overview", shortLabel: "Overview", Icon: Layout },
@@ -706,6 +1147,156 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans" id="dept_head_dashboard_main">
+      {activeTab === "faculty" && (
+        <>
+          <style>{`
+            @media print {
+              @page { margin: 14mm; }
+              body * { visibility: hidden !important; }
+              #department-faculty-workload-print,
+              #department-faculty-workload-print * { visibility: visible !important; }
+              #department-faculty-workload-print {
+                display: block !important;
+                position: absolute !important;
+                top: 0 !important;
+                left: 0 !important;
+                width: 100% !important;
+                padding: 0 !important;
+                color: #111827 !important;
+                background: #fff !important;
+                font-family: Arial, sans-serif !important;
+              }
+              #department-faculty-workload-print table {
+                width: 100%;
+                border-collapse: collapse;
+                font-size: 9pt;
+              }
+              #department-faculty-workload-print th,
+              #department-faculty-workload-print td {
+                border: 1px solid #9ca3af;
+                padding: 6px;
+                text-align: left;
+              }
+              #department-faculty-workload-print thead { display: table-header-group; }
+              #department-faculty-workload-print tr { break-inside: avoid; }
+            }
+          `}</style>
+          <div id="department-faculty-workload-print" className="hidden">
+            <header style={{ textAlign: "center", marginBottom: "18px" }}>
+              <h1 style={{ fontSize: "18pt", fontWeight: 700, margin: 0 }}>Mekdela Amba University</h1>
+              <p style={{ fontSize: "11pt", margin: "8px 0 0" }}>
+                Faculty &amp; Workload{user.department ? ` · ${user.department}` : ""}
+              </p>
+            </header>
+            <table>
+              <thead>
+                <tr>
+                  <th>Instructor Name</th>
+                  <th>Course Name</th>
+                  <th>Credit Hours</th>
+                  <th>Rating</th>
+                  <th>Weekly Learning Total Time</th>
+                  <th>Workload Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredFacultyRows.length === 0 ? (
+                  <tr><td colSpan={6}>No faculty workload rows match the selected filters.</td></tr>
+                ) : filteredFacultyRows.map((row) => (
+                  <tr key={row.key}>
+                    <td>{row.instructorName}</td>
+                    <td>{[row.courseCode, row.courseTitle].filter(Boolean).join(" · ") || "—"}</td>
+                    <td>{row.creditHours ?? "—"}</td>
+                    <td>{row.rating === null ? "—" : row.rating.toFixed(1)}</td>
+                    <td>{row.weeklyHours === null ? "—" : `${row.weeklyHours.toFixed(1)} h`}</td>
+                    <td>{row.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <th colSpan={2}>Totals / Summary</th>
+                  <td>{facultySummary.creditHours === null ? "—" : `${facultySummary.creditHours} credits`}</td>
+                  <td>—</td>
+                  <td>{facultySummary.weeklyHours === null ? "—" : `${facultySummary.weeklyHours.toFixed(1)} h`}</td>
+                  <td>{filteredFacultyRows.length} rows</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </>
+      )}
+      {activeTab === "schedule" && (
+        <>
+          <style>{`
+            @media print {
+              @page { margin: 14mm; }
+              body * { visibility: hidden !important; }
+              #department-course-schedule-print,
+              #department-course-schedule-print * { visibility: visible !important; }
+              #department-course-schedule-print {
+                display: block !important;
+                position: absolute !important;
+                top: 0 !important;
+                left: 0 !important;
+                width: 100% !important;
+                padding: 0 !important;
+                color: #111827 !important;
+                background: #fff !important;
+                font-family: Arial, sans-serif !important;
+              }
+              #department-course-schedule-print table {
+                width: 100%;
+                border-collapse: collapse;
+                font-size: 10pt;
+              }
+              #department-course-schedule-print th,
+              #department-course-schedule-print td {
+                border: 1px solid #9ca3af;
+                padding: 7px;
+                text-align: left;
+              }
+              #department-course-schedule-print thead { display: table-header-group; }
+              #department-course-schedule-print tr { break-inside: avoid; }
+            }
+          `}</style>
+          <div id="department-course-schedule-print" className="hidden">
+            <header style={{ textAlign: "center", marginBottom: "18px" }}>
+              <h1 style={{ fontSize: "18pt", fontWeight: 700, margin: 0 }}>Mekdela Amba University</h1>
+              <p style={{ fontSize: "11pt", margin: "8px 0 0" }}>Academic year / semester: {scheduleContext}</p>
+            </header>
+            <h2 style={{ fontSize: "13pt", fontWeight: 700, margin: "0 0 10px" }}>Scheduled Courses</h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>Course Code</th>
+                  <th>Course Title</th>
+                  <th>Instructor</th>
+                  <th>Day &amp; Time</th>
+                  <th>Room</th>
+                  <th>Year</th>
+                  <th>Term</th>
+                </tr>
+              </thead>
+              <tbody>
+                {scheduledCourseRows.length === 0 ? (
+                  <tr><td colSpan={7}>No course meetings have been scheduled.</td></tr>
+                ) : scheduledCourseRows.map((schedule) => (
+                  <tr key={schedule.id}>
+                    <td>{schedule.courseCode}</td>
+                    <td>{schedule.courseTitle}</td>
+                    <td>{schedule.instructorName}</td>
+                    <td>{formatScheduleDayTime(schedule)}</td>
+                    <td>{schedule.room}</td>
+                    <td>{schedule.academicYear}</td>
+                    <td>Semester {schedule.semester}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
       <UniversityTopBar
         user={user} onLogout={onLogout}
         portalTitle="Department Chair & Academic Council"
@@ -1316,68 +1907,171 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                     <div>
-                      <h2 className="text-2xl font-display font-bold text-slate-900">Faculty Members</h2>
-                      <p className="text-sm text-slate-500">{instructors.length} active instructors in the department</p>
+                      <h2 className="text-2xl font-display font-bold text-slate-900">Faculty &amp; Workload</h2>
+                      <p className="text-sm text-slate-500">
+                        {boardInstructors.length} instructors · Overloaded above 18 assigned credits or 40 weekly hours.
+                      </p>
                     </div>
-                    <ExportButton onClick={exportFaculty} />
+                    <button
+                      type="button"
+                      onClick={exportFaculty}
+                      className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-700 transition hover:border-primary/40 hover:text-primary hover:shadow-sm"
+                    >
+                      <Download className="h-4 w-4" />
+                      <Printer className="h-4 w-4" />
+                      <span>Print &amp; Download</span>
+                    </button>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {instructors.map((inst, i) => {
-                      // R1-6: Faculty cards use normId
-                      const load = courses.filter((c) => normId(c.instructorId) === normId(inst.id)).length;
-                      const evalData = evaluationsByInstructor.find((e) => e.instructor.id === inst.id);
-                      return (
-                        <motion.div
-                          key={inst.id}
-                          initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}
-                          transition={{ delay: i * 0.04 }}
-                          onClick={() => setSelectedInstructor(inst)}
-                          className="bg-white rounded-2xl border border-slate-200 hover:shadow-lg hover:border-primary/40 transition p-5 space-y-4 cursor-pointer"
-                        >
-                          <div className="flex items-center space-x-3">
-                            <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-blue-500 via-indigo-500 to-purple-600 flex items-center justify-center text-white font-bold text-lg shadow-md">
-                              {inst.fullName.charAt(0)}
-                            </div>
-                            <div className="min-w-0">
-                              <h3 className="font-bold text-slate-900 truncate">{inst.fullName}</h3>
-                              <p className="text-[11px] text-slate-500 font-mono truncate">
-                                {inst.specialization || "Faculty"} • {inst.department || "SE"}
-                              </p>
-                            </div>
-                          </div>
-                          <div className="grid grid-cols-2 gap-2">
-                            <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                              <span className="block text-[10px] font-mono text-slate-400">COURSES / CR</span>
-                              <strong className="block text-lg mt-0.5 text-slate-900">
-                                {load}
-                                <span className="text-sm font-normal text-slate-500 ml-1">
-                                  / {courses
-                                    .filter((c) => normId(c.instructorId) === normId(inst.id))
-                                    .reduce((s, c) => s + (Number(c.creditHours) || 0), 0)}
-                                </span>
-                              </strong>
-                            </div>
-                            <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                              <span className="block text-[10px] font-mono text-slate-400">RATING</span>
-                              <strong className="block text-lg mt-0.5 text-slate-900">
-                                {evalData?.average != null ? evalData.average.toFixed(1) : "—"}
-                              </strong>
-                            </div>
-                          </div>
-                          <div className="flex items-center justify-between pt-1">
-                            <LoadPill load={load} />
-                            {inst.officeHours && (
-                              <span className="text-[10px] font-mono text-slate-400 truncate">{inst.officeHours}</span>
-                            )}
-                          </div>
-                        </motion.div>
-                      );
-                    })}
+                  <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm md:grid-cols-2 xl:grid-cols-5">
+                    <label className="text-xs font-semibold text-slate-600">
+                      Search instructor / course
+                      <input
+                        type="search"
+                        value={facultySearch}
+                        onChange={(event) => setFacultySearch(event.target.value)}
+                        placeholder="Name, code, or title"
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal"
+                      />
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600">
+                      Course
+                      <select
+                        value={facultyCourseFilter}
+                        onChange={(event) => setFacultyCourseFilter(event.target.value)}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal"
+                      >
+                        <option value="all">All courses</option>
+                        {facultyCourseOptions.map((course) => (
+                          <option key={course.id} value={course.id}>
+                            {[course.code, course.title].filter(Boolean).join(" · ") || course.id}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600">
+                      Rating
+                      <select
+                        value={facultyRatingFilter}
+                        onChange={(event) => setFacultyRatingFilter(event.target.value as typeof facultyRatingFilter)}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal"
+                      >
+                        <option value="all">All</option>
+                        <option value="rated">Rated</option>
+                        <option value="4plus">4.0+</option>
+                      </select>
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600">
+                      Status
+                      <select
+                        value={facultyStatusFilter}
+                        onChange={(event) => setFacultyStatusFilter(event.target.value as typeof facultyStatusFilter)}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal"
+                      >
+                        <option value="all">All statuses</option>
+                        <option value="Balanced">Balanced</option>
+                        <option value="Overloaded">Overloaded</option>
+                        <option value="Unassigned">Unassigned</option>
+                      </select>
+                    </label>
+                    <div className="flex items-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFacultySearch("");
+                          setFacultyCourseFilter("all");
+                          setFacultyRatingFilter("all");
+                          setFacultyStatusFilter("all");
+                          setFacultySort({ field: "instructorName", direction: "asc" });
+                        }}
+                        className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-50"
+                      >
+                        Reset
+                      </button>
+                    </div>
                   </div>
-                  {instructors.length === 0 && (
-                    <div className="text-center py-16 text-slate-400 text-sm">No instructors found.</div>
-                  )}
+
+                  <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
+                    <table className="w-full min-w-[1050px] text-left text-sm">
+                      <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                        <tr>
+                          <th className="px-4 py-3">Instructor Name</th>
+                          <th className="px-4 py-3">Course Name</th>
+                          <th className="px-4 py-3" aria-sort={facultySort.field === "creditHours" ? (facultySort.direction === "asc" ? "ascending" : "descending") : "none"}>
+                            <button type="button" onClick={() => toggleFacultySort("creditHours")} className="inline-flex items-center gap-1">
+                              Credit Hours {facultySort.field === "creditHours" ? (facultySort.direction === "asc" ? "▲" : "▼") : ""}
+                            </button>
+                          </th>
+                          <th className="px-4 py-3" aria-sort={facultySort.field === "rating" ? (facultySort.direction === "asc" ? "ascending" : "descending") : "none"}>
+                            <button type="button" onClick={() => toggleFacultySort("rating")} className="inline-flex items-center gap-1">
+                              Rating {facultySort.field === "rating" ? (facultySort.direction === "asc" ? "▲" : "▼") : ""}
+                            </button>
+                          </th>
+                          <th className="px-4 py-3" aria-sort={facultySort.field === "weeklyHours" ? (facultySort.direction === "asc" ? "ascending" : "descending") : "none"}>
+                            <button
+                              type="button"
+                              title="Uses API weekly_learning_hours / weekly_hours when present; otherwise sums course lecture/lab hours or scheduled end-minus-start durations."
+                              onClick={() => toggleFacultySort("weeklyHours")}
+                              className="inline-flex items-center gap-1"
+                            >
+                              Weekly Learning Total Time {facultySort.field === "weeklyHours" ? (facultySort.direction === "asc" ? "▲" : "▼") : ""}
+                            </button>
+                          </th>
+                          <th className="px-4 py-3">Workload Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredFacultyRows.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="px-4 py-14 text-center text-sm text-slate-500">
+                              No faculty workload rows match the selected filters.
+                            </td>
+                          </tr>
+                        ) : filteredFacultyRows.map((row) => (
+                          <tr key={row.key} className="hover:bg-slate-50/70">
+                            <td className="px-4 py-3 font-semibold text-slate-800">{row.instructorName}</td>
+                            <td className="px-4 py-3 text-slate-700">
+                              {[row.courseCode, row.courseTitle].filter(Boolean).join(" · ") || "—"}
+                            </td>
+                            <td className="px-4 py-3 tabular-nums">{row.creditHours ?? "—"}</td>
+                            <td className="px-4 py-3 tabular-nums">{row.rating === null ? "—" : row.rating.toFixed(1)}</td>
+                            <td className="px-4 py-3 tabular-nums" title={row.weeklyHoursSource}>
+                              {row.weeklyHours === null ? "—" : `${row.weeklyHours.toFixed(1)} h`}
+                            </td>
+                            <td className="px-4 py-3">
+                              <span
+                                title="Overloaded above 18 total assigned credits or 40 weekly hours."
+                                className={`inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${
+                                  row.status === "Overloaded"
+                                    ? "bg-rose-100 text-rose-800"
+                                    : row.status === "Unassigned"
+                                    ? "bg-slate-100 text-slate-600"
+                                    : "bg-emerald-100 text-emerald-800"
+                                }`}
+                              >
+                                {row.status}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot className="border-t-2 border-slate-200 bg-slate-50 font-bold text-slate-800">
+                        <tr>
+                          <th colSpan={2} className="px-4 py-3 text-left">Totals / Summary</th>
+                          <td className="px-4 py-3">
+                            {facultySummary.creditHours === null ? "—" : `${facultySummary.creditHours} credits`}
+                          </td>
+                          <td className="px-4 py-3">—</td>
+                          <td className="px-4 py-3" title="Weekly hours are summed once per visible instructor.">
+                            {facultySummary.weeklyHours === null ? "—" : `${facultySummary.weeklyHours.toFixed(1)} h`}
+                          </td>
+                          <td className="px-4 py-3 text-xs font-medium text-slate-500">
+                            {filteredFacultyRows.length} rows
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
                 </motion.div>
               )}
 
@@ -1444,13 +2138,13 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                   key="registration"
                   initial={{ opacity: 0, y: 15 }} animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -15 }} transition={{ duration: 0.25 }}
-                  className="space-y-6"
+                  className="space-y-5"
                 >
                   <div>
                     <h2 className="text-2xl font-display font-bold text-slate-900">Registration Slip</h2>
                     <p className="mt-1 text-sm text-slate-500">Prepare course breakdowns and deliver them to students for confirmation.</p>
                   </div>
-                  <form onSubmit={saveAndSendRegistrationSlips} className="grid gap-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:grid-cols-2">
+                  <form onSubmit={saveAndSendRegistrationSlips} className="grid gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:grid-cols-2">
                     <div className="space-y-4">
                       <label className="block text-sm font-semibold text-slate-700">
                         Students
@@ -1468,15 +2162,18 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                       </label>
                       <div className="grid grid-cols-2 gap-3">
                         <label className="text-sm font-semibold text-slate-700">
-                          Academic year
+                          <span className="flex items-center justify-between gap-2">
+                            Academic year
+                            <span className="text-xs font-medium text-slate-500">{formatAcademicYearRange(slipAcademicYear)}</span>
+                          </span>
                           <input type="number" min={1} required value={slipAcademicYear}
                             onChange={(event) => setSlipAcademicYear(Number(event.target.value))}
-                            className="mt-2 w-full rounded-xl border border-slate-200 p-2.5" />
+                            className="mt-1.5 w-full rounded-xl border border-slate-200 p-2.5" />
                         </label>
                         <label className="text-sm font-semibold text-slate-700">
                           Semester
                           <select value={slipSemester} onChange={(event) => setSlipSemester(Number(event.target.value))}
-                            className="mt-2 w-full rounded-xl border border-slate-200 p-2.5">
+                            className="mt-1.5 w-full rounded-xl border border-slate-200 p-2.5">
                             <option value={1}>Semester 1</option>
                             <option value={2}>Semester 2</option>
                           </select>
@@ -1485,38 +2182,94 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                     </div>
                     <div>
                       <h3 className="mb-2 text-sm font-semibold text-slate-700">Courses and credit hours</h3>
-                      <div className="max-h-64 space-y-2 overflow-y-auto rounded-xl border border-slate-200 p-3">
-                        {courses.filter((course) =>
-                          !user.department || course.department.trim().toLowerCase() === user.department.trim().toLowerCase()
-                        ).map((course) => (
-                          <label key={course.id} className="flex items-center justify-between gap-3 rounded-lg px-2 py-2 text-sm hover:bg-slate-50">
-                            <span className="flex min-w-0 items-center gap-2">
-                              <input type="checkbox" checked={slipCourseIds.includes(course.id)}
-                                onChange={(event) => setSlipCourseIds((current) => event.target.checked
-                                  ? [...current, course.id]
-                                  : current.filter((id) => id !== course.id))}
+                      <div className="max-h-96 space-y-3 overflow-y-auto rounded-xl border border-slate-200 p-3">
+                        {slipAvailableCourseRows.length === 0 ? (
+                          <p className="p-2 text-sm text-slate-500">No courses available for this department.</p>
+                        ) : slipAvailableCourseRows.map((course) => (
+                          <div key={course.id} className="space-y-3 rounded-xl border border-slate-100 bg-slate-50/60 p-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="flex min-w-0 items-center gap-2 text-sm font-semibold text-slate-800">
+                                <input type="checkbox" checked={slipCourseIds.includes(course.id)}
+                                  onChange={(event) => setSlipCourseIds((current) => event.target.checked
+                                    ? [...current, course.id]
+                                    : current.filter((id) => id !== course.id))}
+                                />
+                                <span><b>{course.courseCode}</b></span>
+                              </label>
+                              <div className="flex items-center gap-2">
+                                <span className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${course.edited ? "bg-amber-100 text-amber-800" : "bg-slate-100 text-slate-600"}`}>
+                                  {course.edited ? "Edited" : "Catalog"}
+                                </span>
+                                {course.edited && (
+                                  <button type="button" onClick={() => resetSlipCourseEdit(course.id)}
+                                    className="text-xs font-semibold text-primary hover:underline">
+                                    Reset
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <label className="block text-xs font-semibold text-slate-600">
+                              Course title
+                              <input type="text" maxLength={200} value={course.title}
+                                onChange={(event) => updateSlipCourseEdit(course.id, { title: event.target.value })}
+                                className="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-normal text-slate-800"
                               />
-                              <span className="truncate"><b>{course.courseCode}</b> · {course.courseTitle}</span>
-                            </span>
-                            <span className="shrink-0 text-xs text-slate-500">{course.creditHours} credits</span>
-                          </label>
+                            </label>
+                            <div className="grid gap-3 sm:grid-cols-2">
+                              <label className="block text-xs font-semibold text-slate-600">
+                                Category
+                                <select value={course.category}
+                                  onChange={(event) => updateSlipCourseEdit(course.id, { category: event.target.value })}
+                                  className="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-normal text-slate-800">
+                                  {Array.from(new Set(["Major Course", "Supporting Course", course.catalogCategory])).map((category) => (
+                                    <option key={category} value={category}>{category}</option>
+                                  ))}
+                                </select>
+                              </label>
+                              <label className="block text-xs font-semibold text-slate-600">
+                                Credit Hours
+                                <input type="number" min={1} max={12} step={1} value={course.credits}
+                                  onChange={(event) => {
+                                    const value = Number(event.target.value);
+                                    updateSlipCourseEdit(course.id, {
+                                      credits: Math.min(12, Math.max(1, Math.round(Number.isFinite(value) ? value : 1))),
+                                    });
+                                  }}
+                                  className="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-normal text-slate-800"
+                                />
+                              </label>
+                            </div>
+                          </div>
                         ))}
                       </div>
-                      <button type="submit" disabled={savingRegistration}
-                        className="mt-4 inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">
-                        <FileText className="h-4 w-4" />{savingRegistration ? "Sending..." : "Create and send to students"}
-                      </button>
+                      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded-full bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800">
+                            {selectedSlipCourses.length} course{selectedSlipCourses.length === 1 ? "" : "s"} selected
+                          </span>
+                          <span className="rounded-full bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800">
+                            {slipStudentIds.length} student{slipStudentIds.length === 1 ? "" : "s"} selected
+                          </span>
+                          <span className="rounded-full bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700">
+                            Total credit hours: {selectedSlipTotalCredits}
+                          </span>
+                        </div>
+                        <button type="submit" disabled={savingRegistration}
+                          className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">
+                          <FileText className="h-4 w-4" />{savingRegistration ? "Sending..." : "Create and send to students"}
+                        </button>
+                      </div>
                     </div>
                   </form>
 
-                  <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                    <h3 className="mb-3 text-lg font-bold text-slate-900">Manual semester registration lock</h3>
+                  <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                    <h3 className="mb-2 text-base font-bold text-slate-900">Manual semester registration lock</h3>
                     <div className="flex flex-wrap items-end gap-3">
                       <label className="min-w-60 flex-1 text-sm font-semibold text-slate-700">
                         Student
                         <select value={lockStudentId || students[0]?.id || ""}
                           onChange={(event) => setLockStudentId(event.target.value)}
-                          className="mt-2 w-full rounded-xl border border-slate-200 p-2.5">
+                          className="mt-1.5 w-full rounded-xl border border-slate-200 p-2.5">
                           {students.map((student) => <option key={student.id} value={student.id}>{student.fullName}</option>)}
                         </select>
                       </label>
@@ -1533,19 +2286,19 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                         );
                       })()}
                     </div>
-                    <p className="mt-2 text-xs text-slate-500">Applies to academic year {slipAcademicYear}, semester {slipSemester}. Registrar approval also unlocks the matching semester.</p>
+                    <p className="mt-2 text-xs text-slate-500">Applies to {formatAcademicYearRange(slipAcademicYear)} · Semester {slipSemester}. Registrar approval also unlocks the matching semester.</p>
                   </section>
 
                   <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-                    <h3 className="border-b border-slate-100 p-5 text-lg font-bold text-slate-900">Slip status</h3>
+                    <h3 className="border-b border-slate-100 p-4 text-base font-bold text-slate-900">Slip status</h3>
                     {registrationSlips.length === 0 ? (
-                      <p className="p-5 text-sm text-slate-500">No registration slips created yet.</p>
+                      <p className="p-4 text-sm text-slate-500">No registration slips created yet.</p>
                     ) : (
                       <div className="divide-y divide-slate-100">
                         {registrationSlips.map((slip) => (
                           <article key={slip.id} className="flex flex-wrap items-center justify-between gap-3 p-4">
                             <div>
-                              <p className="font-semibold text-slate-800">{slip.studentName} · {slip.academicYear}, Semester {slip.semester}</p>
+                              <p className="font-semibold text-slate-800">{slip.studentName} · {formatAcademicYearRange(slip.academicYear)} · Semester {slip.semester}</p>
                               <p className="text-xs text-slate-500">{slip.items.map((item) => item.courseCode).join(", ")} · {slip.totalCredits} credits</p>
                             </div>
                             <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold capitalize text-slate-700">{slip.status.replaceAll("_", " ")}</span>
@@ -1578,9 +2331,20 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                   exit={{ opacity: 0, y: -15 }}
                   className="space-y-5"
                 >
-                  <div>
-                    <h2 className="text-2xl font-display font-bold text-slate-900">Semester Course Schedule</h2>
-                    <p className="mt-1 text-sm text-slate-500">Assign course meeting times and rooms. Instructor and room conflicts are checked when saving.</p>
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div>
+                      <h2 className="text-2xl font-display font-bold text-slate-900">Semester Course Schedule</h2>
+                      <p className="mt-1 text-sm text-slate-500">Assign course meeting times and rooms. Instructor and room conflicts are checked when saving.</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={exportScheduleAndPrint}
+                      className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-700 transition hover:border-primary/40 hover:text-primary hover:shadow-sm"
+                    >
+                      <Download className="h-4 w-4" />
+                      <Printer className="h-4 w-4" />
+                      <span>Print &amp; Download</span>
+                    </button>
                   </div>
                   <form onSubmit={submitCourseSchedule} className="grid grid-cols-1 gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm md:grid-cols-2 xl:grid-cols-4">
                     <label className="text-xs font-semibold text-slate-600">
@@ -1657,8 +2421,8 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                   </form>
 
                   <section className="space-y-3">
-                    <h3 className="text-lg font-display font-bold text-slate-900">Scheduled courses</h3>
-                    {courseSchedules.length === 0 ? (
+                    <h3 className="text-lg font-display font-bold text-slate-900">Scheduled Courses</h3>
+                    {scheduledCourseRows.length === 0 ? (
                       <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
                         No course meetings have been scheduled.
                       </div>
@@ -1673,11 +2437,11 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
-                            {courseSchedules.map((schedule) => (
+                            {scheduledCourseRows.map((schedule) => (
                               <tr key={schedule.id}>
                                 <td className="p-3"><strong>{schedule.courseCode}</strong><br /><span className="text-xs text-slate-500">{schedule.courseTitle}</span></td>
                                 <td className="p-3">{schedule.instructorName}</td>
-                                <td className="p-3">{schedule.dayOfWeek} · {schedule.startTime.slice(0, 5)}–{schedule.endTime.slice(0, 5)}</td>
+                                <td className="p-3">{formatScheduleDayTime(schedule)}</td>
                                 <td className="p-3">{schedule.room}</td>
                                 <td className="p-3">{schedule.academicYear} / {schedule.semester}</td>
                                 <td className="p-3">
@@ -2639,6 +3403,10 @@ function academicYearLabel(now: Date = new Date()): string {
   const month = now.getMonth();
   const startYear = month >= 8 ? year : year - 1;
   return `${startYear}/${startYear + 1}`;
+}
+
+function formatAcademicYearRange(year: number): string {
+  return Number.isFinite(year) && year > 0 ? `${year}/${year + 1}` : "—";
 }
 
 const TAB_ORDER: Tab[] = ["overview", "courses", "schedule", "faculty", "evaluations", "alerts", "facilities", "analytics"];

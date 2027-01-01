@@ -924,6 +924,7 @@ class AcademicAnalyticsViewSet(viewsets.ViewSet):
 # ---------- COURSE MATERIAL ----------
 class CourseMaterialViewSet(BaseViewSet):
     serializer_class = CourseMaterialSerializer
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def get_queryset(self):
         user = self.request.user
@@ -2796,8 +2797,8 @@ class CampusAlertViewSet(BaseViewSet):
     def get_queryset(self):
         queryset = super().get_queryset()
         if getattr(self.request.user, 'role', None) == 'STUDENT':
-            return queryset.filter(sender_name__iendswith='(INSTRUCTOR)')
-        return queryset
+            queryset = queryset.filter(Q(target_audience='ALL') | Q(target_audience='STUDENTS'))
+        return queryset.order_by('-timestamp')
 
 
 # ---------- CAMPUS MEDIA POST ----------

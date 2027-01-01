@@ -366,8 +366,7 @@ void (async () => {
         (CampusDatabase as any).getTranscripts?.(),
         CampusDatabase.getAcademicCalendarEvents(),
         CampusDatabase.getCourseSchedules(),
-        CampusDatabase.getOfficialSemesterGradeReport(),
-        CampusDatabase.getOfficialAcademicTranscript(),
+        CampusDatabase.getRegistrationSlips(),
       ]);
 
       const getSafe = (index: number, defaultVal: any) => {
@@ -382,13 +381,6 @@ void (async () => {
       }
       if (results[13].status === "rejected") {
         console.error("Failed to load course schedules:", results[13].reason);
-      }
-      if (results[14].status === "rejected" || results[15].status === "rejected") {
-        const reason = results[14].status === "rejected" ? results[14].reason : results[15].status === "rejected" ? results[15].reason : null;
-        console.error("Failed to load official academic record status:", reason);
-        setOfficialReportError("Unable to load the official academic record lock status.");
-      } else {
-        setOfficialReportError(null);
       }
       setCourses(Array.isArray(getSafe(0, [])) ? getSafe(0, []) : []);
       setMaterials(Array.isArray(getSafe(1, [])) ? getSafe(1, []) : []);
@@ -424,8 +416,55 @@ void (async () => {
         uploadedAt: resource.uploaded_at ?? resource.uploadedAt ?? "",
       })) as LibraryResource[]);
       setTranscripts(Array.isArray(getSafe(11, [])) ? getSafe(11, []) : []);
-      if (results[14].status === "fulfilled") setOfficialSemesterReport(results[14].value);
-      if (results[15].status === "fulfilled") setOfficialTranscriptReport(results[15].value);
+      const loadedCourses = Array.isArray(getSafe(0, [])) ? getSafe(0, []) as Course[] : [];
+      const loadedSettings = getSafe(8, null);
+      const loadedSchedules = Array.isArray(getSafe(13, [])) ? getSafe(13, []) as CourseSchedule[] : [];
+      const loadedSlips = Array.isArray(getSafe(14, [])) ? getSafe(14, []) as RegistrationSlip[] : [];
+      setRegistrationSlips(loadedSlips);
+
+      const academicYearCandidates = [
+        Number(user.academicYear),
+        Number((loadedSettings as any)?.academicYear),
+        Number((loadedSettings as any)?.academic_year),
+        ...loadedSlips.map((slip) => Number(slip.academicYear)),
+        ...loadedCourses.map((course) => Number(course.academicYear)),
+        ...loadedSchedules.map((schedule) => Number(schedule.academicYear)),
+      ];
+      const academicYear = academicYearCandidates.find((value) => Number.isInteger(value) && value > 0)
+        ?? new Date().getFullYear();
+      const semesterCandidates = [
+        Number(user.semester),
+        ...loadedSlips.map((slip) => Number(slip.semester)),
+        ...loadedSchedules.map((schedule) => Number(schedule.semester)),
+      ];
+      const semester = semesterCandidates.find((value) => value === 1 || value === 2) ?? 1;
+
+      const officialRecordResults = await Promise.allSettled([
+        CampusDatabase.getOfficialSemesterGradeReport({
+          studentId: user.studentId,
+          academicYear,
+          semester,
+        }),
+        CampusDatabase.getOfficialAcademicTranscript({
+          studentId: user.studentId,
+          academicYear,
+        }),
+      ]);
+      if (officialRecordResults[0].status === "fulfilled") {
+        setOfficialSemesterReport(officialRecordResults[0].value);
+      }
+      if (officialRecordResults[1].status === "fulfilled") {
+        setOfficialTranscriptReport(officialRecordResults[1].value);
+      }
+      if (officialRecordResults[0].status === "rejected" || officialRecordResults[1].status === "rejected") {
+        const reason = officialRecordResults[0].status === "rejected"
+          ? officialRecordResults[0].reason
+          : officialRecordResults[1].reason;
+        console.error("Failed to load official academic record status:", reason);
+        setOfficialReportError("Unable to load the official academic record lock status.");
+      } else {
+        setOfficialReportError(null);
+      }
 
       const allUsers: User[] = Array.isArray(getSafe(9, [])) ? getSafe(9, []) : [];
       setInstructors(
@@ -3603,7 +3642,7 @@ void (async () => {
                     Outstanding Semester Fees
                   </h2>
                   <p className="text-slate-500 text-xs sm:text-sm">
-                    Review your tuition balance and verify online card payments directly.
+                    Review your tuition balance and verify manual payments directly.
                   </p>
                 </div>
 
@@ -3840,82 +3879,215 @@ void (async () => {
               </motion.div>
             )}
 
-            {activeTab === "registration" && (
-              <motion.div
-                key="student-registration-slips"
-                initial={{ opacity: 0, y: 12 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -12 }}
-                className="space-y-5"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-xl font-display font-bold text-slate-900 sm:text-2xl">Registration Slip</h2>
-                    <p className="mt-1 text-sm text-slate-500">Review your courses and credit hours before submitting to the Registrar.</p>
-                  </div>
-                  <button type="button" onClick={() => void refreshRegistrationSlips()} disabled={loadingRegistrationSlips}
-                    className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 disabled:opacity-50">
-                    {loadingRegistrationSlips ? "Refreshing..." : "Refresh"}
-                  </button>
-                </div>
-                {(user as User & { semesterRegistrationLocked?: boolean }).semesterRegistrationLocked && (
-                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-                    Registration for this semester is currently locked. An approved slip will unlock the matching semester.
-                  </div>
-                )}
-                {loadingRegistrationSlips && registrationSlips.length === 0 ? (
-                  <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-500">Loading registration slips...</div>
-                ) : registrationSlips.length === 0 ? (
-                  <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
-                    Your department head has not sent a registration slip yet.
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    {registrationSlips.map((slip) => (
-                      <article key={slip.id} className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 p-4 sm:p-5">
-                          <div>
-                            <h3 className="font-bold text-slate-900">Academic year {slip.academicYear} · Semester {slip.semester}</h3>
-                            <p className="mt-1 text-xs text-slate-500">Prepared by {slip.deptHeadName || "Department Head"}</p>
-                          </div>
-                          <span className={`rounded-full px-3 py-1 text-xs font-bold capitalize ${
-                            slip.status === "approved" ? "bg-emerald-100 text-emerald-800"
-                              : slip.status === "rejected" ? "bg-rose-100 text-rose-800"
-                                : "bg-amber-100 text-amber-800"
-                          }`}>{slip.status.replace(/_/g, " ")}</span>
-                        </div>
-                        <div className="divide-y divide-slate-100">
-                          {slip.items.map((item) => (
-                            <div key={`${slip.id}-${item.courseId}`} className="flex items-center justify-between gap-3 px-4 py-3 sm:px-5">
-                              <div>
-                                <p className="text-sm font-semibold text-slate-800">{item.courseCode} · {item.courseTitle}</p>
-                              </div>
-                              <span className="shrink-0 text-sm font-semibold text-slate-700">{item.creditHours} credits</span>
-                            </div>
-                          ))}
-                        </div>
-                        <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 px-4 py-4 sm:px-5">
-                          <span className="text-sm font-bold text-slate-800">Total: {slip.totalCredits} credit hours</span>
-                          {slip.status === "submitted_to_student" && (
-                            <button type="button" onClick={() => void submitSlipToRegistrar(slip)}
-                              disabled={submittingSlipId === slip.id}
-                              className="rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">
-                              {submittingSlipId === slip.id ? "Submitting..." : "Verify and submit to Registrar"}
-                            </button>
-                          )}
-                        </div>
-                        {slip.status === "rejected" && slip.rejectionReason && (
-                          <div className="border-t border-rose-100 bg-rose-50 px-4 py-3 text-sm text-rose-900 sm:px-5">
-                            <b>Registrar feedback:</b> {slip.rejectionReason}
-                          </div>
-                        )}
-                      </article>
-                    ))}
-                  </div>
-                )}
-              </motion.div>
-            )}
+          {activeTab === "registration" && (
+  <motion.div
+    key="student-registration-slips"
+    initial={{ opacity: 0, y: 12 }}
+    animate={{ opacity: 1, y: 0 }}
+    exit={{ opacity: 0, y: -12 }}
+    className="space-y-6"
+  >
+    {/* Top Action Bar (hidden when printing) */}
+    <div className="flex flex-wrap items-start justify-between gap-3 print:hidden">
+      <div>
+        <h2 className="text-xl font-display font-bold text-slate-900 sm:text-2xl">
+          Registration Slip
+        </h2>
+        <p className="mt-1 text-sm text-slate-500">
+          Review your courses and credit hours before submitting to the Registrar.
+        </p>
+      </div>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => void refreshRegistrationSlips()}
+          disabled={loadingRegistrationSlips}
+          className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:opacity-50"
+        >
+          {loadingRegistrationSlips ? "Refreshing..." : "Refresh"}
+        </button>
+        {registrationSlips.length > 0 && (
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="rounded-xl bg-slate-900 px-3.5 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-slate-800"
+          >
+            Print / Download PDF
+          </button>
+        )}
+      </div>
+    </div>
 
+    {(user as User & { semesterRegistrationLocked?: boolean }).semesterRegistrationLocked && (
+      <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-sm text-amber-900 print:hidden">
+        Registration for this semester is currently locked. An approved slip will unlock the matching semester.
+      </div>
+    )}
+
+    {loadingRegistrationSlips && registrationSlips.length === 0 ? (
+      <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500 shadow-sm">
+        Loading registration slips...
+      </div>
+    ) : registrationSlips.length === 0 ? (
+      <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
+        Your department head has not sent a registration slip yet.
+      </div>
+    ) : (
+      <div className="space-y-6">
+        {registrationSlips.map((slip) => {
+          const statusClasses =
+            slip.status === "approved"
+              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+              : slip.status === "rejected"
+                ? "bg-rose-50 text-rose-700 border-rose-200"
+                : "bg-amber-50 text-amber-700 border-amber-200";
+
+          return (
+            <article
+              key={slip.id}
+className="w-full overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm print:mx-auto print:max-w-4xl print:border-slate-300 print:shadow-none"
+            >
+              {/* Official University Letterhead */}
+              <div className="border-b-2 border-slate-900 bg-slate-50/70 px-6 py-5 sm:px-8">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-slate-500">
+                      Mekdela Amba University
+                    </p>
+                    <h3 className="mt-1 text-lg font-display font-bold text-slate-900 sm:text-xl">
+                      Official Course Registration Slip
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Office of the Registrar · Student Information System
+                    </p>
+                  </div>
+                  <div className="flex flex-col items-end gap-1.5">
+                    <span
+                      className={`inline-flex items-center rounded-full border px-3 py-1 text-xs font-bold capitalize ${statusClasses}`}
+                    >
+                      {slip.status.replace(/_/g, " ")}
+                    </span>
+                    <span className="text-[11px] font-medium text-slate-500">
+                      Academic Year {slip.academicYear} · Semester {slip.semester}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-6 p-6 sm:p-8">
+                {/* Student & Term Metadata Grid */}
+                <div className="grid grid-cols-1 gap-4 rounded-lg border border-slate-100 bg-slate-50/80 p-4 sm:grid-cols-3">
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      Academic Term
+                    </p>
+                    <p className="mt-0.5 text-sm font-semibold text-slate-900">
+                      {slip.academicYear} · Semester {slip.semester}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      Prepared By
+                    </p>
+                    <p className="mt-0.5 text-sm font-semibold capitalize text-slate-900">
+                      {slip.deptHeadName || "Department Head"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      Student Name
+                    </p>
+                    <p className="mt-0.5 text-sm font-semibold text-slate-900">
+                      {user?.fullName || user?.name || user?.username || "Student"}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Courses Table */}
+                <div className="overflow-x-auto rounded-lg border border-slate-200">
+                  <table className="w-full border-collapse text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                        <th className="w-12 px-4 py-3">#</th>
+                        <th className="w-36 px-4 py-3">Course Code</th>
+                        <th className="px-4 py-3">Course Title</th>
+                        <th className="w-32 px-4 py-3 text-right">Credit Hours</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {slip.items.map((item, idx) => (
+                        <tr key={`${slip.id}-${item.courseId}`} className="hover:bg-slate-50/50">
+                          <td className="px-4 py-3 text-slate-500">{idx + 1}</td>
+                          <td className="px-4 py-3 font-mono text-xs font-bold uppercase text-slate-800">
+                            {item.courseCode}
+                          </td>
+                          <td className="px-4 py-3 font-medium capitalize text-slate-800">
+                            {item.courseTitle}
+                          </td>
+                          <td className="px-4 py-3 text-right font-semibold text-slate-800">
+                            {item.creditHours}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="border-t-2 border-slate-200 bg-slate-50/90 font-bold text-slate-900">
+                        <td colSpan={3} className="px-4 py-3 text-right text-xs uppercase tracking-wider text-slate-600">
+                          Total Credit Hours
+                        </td>
+                        <td className="px-4 py-3 text-right text-sm">
+                          {slip.totalCredits}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+
+                {/* Rejection Feedback */}
+                {slip.status === "rejected" && slip.rejectionReason && (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+                    <b>Registrar feedback:</b> {slip.rejectionReason}
+                  </div>
+                )}
+
+                {/* Official Verification / Action Footer */}
+                <div className="flex flex-wrap items-end justify-between gap-4 border-t border-slate-200 pt-5">
+                  <div className="text-xs text-slate-500">
+                    {slip.status === "approved" ? (
+                      <p className="font-medium text-emerald-700">
+                        ✓ Electronically approved and verified via MAU Smart Campus.
+                      </p>
+                    ) : (
+                      <p>Student Signature: _________________________</p>
+                    )}
+                    <p className="mt-1">
+                      Department Head: <span className="font-medium capitalize text-slate-700">{slip.deptHeadName || "Department Head"}</span>
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-3 print:hidden">
+                    {slip.status === "submitted_to_student" && (
+                      <button
+                        type="button"
+                        onClick={() => void submitSlipToRegistrar(slip)}
+                        disabled={submittingSlipId === slip.id}
+                        className="rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:opacity-95 disabled:opacity-50"
+                      >
+                        {submittingSlipId === slip.id
+                          ? "Submitting..."
+                          : "Verify and submit to Registrar"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    )}
+  </motion.div>
+)}
             {/* DIGITAL CLEARANCE: the full Clearance System embedded edge-to-edge */}
             {activeTab === "clearance" && (
               <motion.div

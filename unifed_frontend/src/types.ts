@@ -34,6 +34,8 @@ export interface User {
   department?: string;
   specialization?: string;
   officeHours?: string;
+  weeklyHours?: number;
+  weeklyLearningHours?: number;
   staffId?: string;
   librarySection?: string;
   officerId?: string;
@@ -62,7 +64,12 @@ export interface Course {
   id: string;
   courseCode: string;
   courseTitle: string;
+  category?: string;
   creditHours: number;
+  weeklyHours?: number;
+  weeklyLearningHours?: number;
+  lectureHours?: number;
+  labHours?: number;
   description: string;
   department: string;
   instructorId: string;
