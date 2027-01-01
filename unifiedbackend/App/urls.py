@@ -11,6 +11,8 @@ router.register(r'staff-registration', views.StaffRegistrationViewSet, basename=
 router.register(r'users', views.UserViewSet)
 router.register(r'courses', views.CourseViewSet, basename='course')
 router.register(r'course-schedules', views.CourseScheduleViewSet, basename='course-schedule')
+router.register(r'registrar-enrollments', views.RegistrarEnrollmentManagementViewSet, basename='registrar-enrollment')
+router.register(r'academic-analytics', views.AcademicAnalyticsViewSet, basename='academic-analytics')
 router.register(r'materials', views.CourseMaterialViewSet, basename='coursematerial')
 router.register(r'questions', views.QuestionViewSet)
 router.register(r'announcements', views.AnnouncementViewSet, basename='announcement')

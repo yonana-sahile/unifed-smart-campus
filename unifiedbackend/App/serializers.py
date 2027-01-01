@@ -200,7 +200,7 @@ class AnnouncementSerializer(serializers.ModelSerializer):
     class Meta:
         model = Announcement
         fields = '__all__'
-        read_only_fields = ['target_role', 'calendar_event']
+        read_only_fields = ['target_role', 'recipient', 'calendar_event']
         extra_kwargs = {
             'course': {'required': False, 'allow_null': True},
             'course_title': {'required': False, 'allow_blank': True},

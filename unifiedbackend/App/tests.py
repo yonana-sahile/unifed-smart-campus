@@ -2,7 +2,7 @@ from django.contrib.auth import get_user_model
 from django.urls import reverse
 from rest_framework.test import APITestCase
 
-from .models import AcademicCalendarEvent, Announcement, AuditLog, Course, CourseSchedule
+from .models import AcademicCalendarEvent, Announcement, AuditLog, Course, CourseSchedule, Grade, RegistrationSlip
 
 
 class AcademicCalendarEventApiTests(APITestCase):
@@ -214,6 +214,129 @@ class CourseScheduleApiTests(APITestCase):
         self.assertEqual(response.status_code, 403)
 
 
+class InstructorGradeSubmissionApiTests(APITestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.instructor = user_model.objects.create_user(
+            username='grade-instructor',
+            password='test-password',
+            role='INSTRUCTOR',
+        )
+        self.other_instructor = user_model.objects.create_user(
+            username='grade-other-instructor',
+            password='test-password',
+            role='INSTRUCTOR',
+        )
+        self.student = user_model.objects.create_user(
+            username='grade-student',
+            password='test-password',
+            role='STUDENT',
+            semester_registration_locked=True,
+            locked_academic_year=2027,
+            locked_semester=1,
+        )
+        self.registrar = user_model.objects.create_user(
+            username='grade-registrar',
+            password='test-password',
+            role='REGISTRAR',
+        )
+        self.course = Course.objects.create(
+            course_code='BIO-101',
+            course_title='Biology',
+            credit_hours=3,
+            description='',
+            department='Biology',
+            instructor=self.instructor,
+            semester='1',
+            academic_year=2027,
+        )
+        self.grade = Grade.objects.create(
+            student=self.student,
+            student_name=self.student.full_name,
+            course=self.course,
+            course_title=self.course.course_title,
+            course_code=self.course.course_code,
+            credit_hours=self.course.credit_hours,
+            continuous_assessment_score=40,
+            mid_exam_score=18,
+            final_exam_score=27,
+            total_grade=85,
+            semester='1',
+        )
+
+    @staticmethod
+    def list_results(response):
+        data = response.data
+        return data.get('results', []) if isinstance(data, dict) else data
+
+    def test_submit_publishes_to_student_and_registrar_and_audits_without_changing_lock(self):
+        self.client.force_authenticate(self.instructor)
+        response = self.client.post(
+            reverse('grade-submit-result', args=[self.grade.pk]),
+            format='json',
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['status'], 'SUBMITTED')
+        self.assertEqual(response.data['total_grade'], 85)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action='SUBMIT_GRADE_RESULT',
+                entity_type='Grade',
+                entity_id=str(self.grade.pk),
+            ).count(),
+            1,
+        )
+
+        self.student.refresh_from_db()
+        self.assertTrue(self.student.semester_registration_locked)
+        self.assertEqual(self.student.locked_academic_year, 2027)
+        self.assertEqual(self.student.locked_semester, 1)
+
+        self.client.force_authenticate(self.student)
+        student_grades = self.client.get(reverse('grade-list'))
+        self.assertEqual(student_grades.status_code, 200)
+        self.assertEqual(
+            [row['id'] for row in self.list_results(student_grades)],
+            [self.grade.pk],
+        )
+
+        self.client.force_authenticate(self.registrar)
+        registrar_grades = self.client.get(reverse('grade-list'))
+        self.assertEqual(registrar_grades.status_code, 200)
+        self.assertIn(
+            self.grade.pk,
+            [row['id'] for row in self.list_results(registrar_grades)],
+        )
+
+    def test_submit_rejects_scores_outside_component_limits(self):
+        self.grade.continuous_assessment_score = 50.1
+        self.grade.save()
+        self.client.force_authenticate(self.instructor)
+        response = self.client.post(
+            reverse('grade-submit-result', args=[self.grade.pk]),
+            format='json',
+        )
+        self.assertEqual(response.status_code, 400)
+        self.grade.refresh_from_db()
+        self.assertEqual(self.grade.status, 'CALCULATED')
+        self.assertFalse(AuditLog.objects.filter(action='SUBMIT_GRADE_RESULT').exists())
+
+    def test_non_instructor_cannot_submit_and_instructor_cannot_submit_another_courses_grade(self):
+        self.client.force_authenticate(self.student)
+        denied = self.client.post(
+            reverse('grade-submit-result', args=[self.grade.pk]),
+            format='json',
+        )
+        self.assertEqual(denied.status_code, 403)
+
+        self.client.force_authenticate(self.other_instructor)
+        hidden = self.client.post(
+            reverse('grade-submit-result', args=[self.grade.pk]),
+            format='json',
+        )
+        self.assertEqual(hidden.status_code, 404)
+
+
 class StaffRegistrationApiTests(APITestCase):
     def setUp(self):
         self.it_admin = get_user_model().objects.create_user(
@@ -290,3 +413,325 @@ class StaffRegistrationApiTests(APITestCase):
             format='json',
         )
         self.assertEqual(public_registration.status_code, 400)
+
+
+class RegistrarAddDropApiTests(APITestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.registrar = user_model.objects.create_user(
+            username='add-drop-registrar',
+            password='test-password',
+            role='REGISTRAR',
+        )
+        self.student = user_model.objects.create_user(
+            username='add-drop-student',
+            password='test-password',
+            role='STUDENT',
+            first_name='Ada',
+            last_name='Student',
+        )
+        self.other_student = user_model.objects.create_user(
+            username='add-drop-other-student',
+            password='test-password',
+            role='STUDENT',
+        )
+        self.instructor = user_model.objects.create_user(
+            username='add-drop-instructor',
+            password='test-password',
+            role='INSTRUCTOR',
+            department='Biology',
+        )
+        self.department_head = user_model.objects.create_user(
+            username='add-drop-department-head',
+            password='test-password',
+            role='DEPARTMENT_HEAD',
+            department='Biology',
+        )
+        self.course = Course.objects.create(
+            course_code='BIO-ADD-DROP',
+            course_title='Biology',
+            credit_hours=3,
+            description='',
+            department='Biology',
+            instructor=self.instructor,
+            semester='1',
+            academic_year=2027,
+            capacity=2,
+        )
+
+    def add_payload(self):
+        return {'student_id': self.student.pk, 'course_id': self.course.pk}
+
+    def test_add_and_drop_update_enrollment_count_and_target_notifications(self):
+        self.client.force_authenticate(self.registrar)
+        added = self.client.post(
+            reverse('registrar-enrollment-add'),
+            self.add_payload(),
+            format='json',
+        )
+        self.assertEqual(added.status_code, 201, added.data)
+        self.assertTrue(
+            Grade.objects.filter(student=self.student, course=self.course).exists()
+        )
+        self.course.refresh_from_db()
+        self.assertEqual(self.course.enrolled_students_count, 1)
+        self.assertEqual(
+            set(Announcement.objects.values_list('recipient_id', flat=True)),
+            {self.student.pk, self.instructor.pk, self.department_head.pk},
+        )
+        self.assertEqual(AuditLog.objects.filter(entity_type='CourseEnrollment').count(), 1)
+
+        for recipient in (self.student, self.instructor, self.department_head):
+            self.client.force_authenticate(recipient)
+            feed = self.client.get(reverse('announcement-list'))
+            self.assertEqual(feed.status_code, 200)
+            rows = feed.data.get('results', feed.data)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['recipient'], recipient.pk)
+
+        self.client.force_authenticate(self.other_student)
+        other_feed = self.client.get(reverse('announcement-list'))
+        self.assertEqual(other_feed.status_code, 200)
+        self.assertEqual(other_feed.data.get('results', other_feed.data), [])
+
+        self.client.force_authenticate(self.registrar)
+        dropped = self.client.post(
+            reverse('registrar-enrollment-drop'),
+            self.add_payload(),
+            format='json',
+        )
+        self.assertEqual(dropped.status_code, 200, dropped.data)
+        self.assertFalse(
+            Grade.objects.filter(student=self.student, course=self.course).exists()
+        )
+        self.course.refresh_from_db()
+        self.assertEqual(self.course.enrolled_students_count, 0)
+        self.assertEqual(Announcement.objects.count(), 6)
+        self.assertEqual(AuditLog.objects.filter(entity_type='CourseEnrollment').count(), 2)
+
+    def test_add_drop_endpoints_are_registrar_only(self):
+        self.client.force_authenticate(self.student)
+        response = self.client.post(
+            reverse('registrar-enrollment-add'),
+            self.add_payload(),
+            format='json',
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(Grade.objects.filter(student=self.student, course=self.course).exists())
+
+
+class AcademicAnalyticsApiTests(APITestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.department_head = user_model.objects.create_user(
+            username='analytics-department-head',
+            password='test-password',
+            role='DEPARTMENT_HEAD',
+            department='Biology',
+        )
+        self.student = user_model.objects.create_user(
+            username='analytics-student',
+            password='test-password',
+            role='STUDENT',
+            department='Biology',
+            program='Regular',
+            academic_year=2027,
+            semester=1,
+        )
+        self.other_student = user_model.objects.create_user(
+            username='analytics-other-student',
+            password='test-password',
+            role='STUDENT',
+            department='Chemistry',
+            program='Regular',
+            academic_year=2027,
+            semester=1,
+        )
+        self.instructor = user_model.objects.create_user(
+            username='analytics-instructor',
+            password='test-password',
+            role='INSTRUCTOR',
+            department='Biology',
+        )
+        self.course = Course.objects.create(
+            course_code='BIO-ANALYTICS',
+            course_title='Biology Analytics',
+            credit_hours=3,
+            description='',
+            department='Biology',
+            instructor=self.instructor,
+            semester='1',
+            academic_year=2027,
+            capacity=30,
+        )
+        Grade.objects.create(
+            student=self.student,
+            student_name='Analytics Student',
+            course=self.course,
+            course_title=self.course.course_title,
+            course_code=self.course.course_code,
+            credit_hours=3,
+            total_grade=95,
+            letter_grade='A',
+            semester='1',
+            status='APPROVED',
+        )
+
+    def test_department_head_reports_are_scoped_and_use_finalized_grades(self):
+        self.client.force_authenticate(self.department_head)
+        response = self.client.get(
+            reverse('academic-analytics-reports'),
+            {'academic_year': 2027, 'semester': 1},
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['scope']['department'], 'Biology')
+        self.assertEqual(response.data['registration']['current_enrollments'], 1)
+        self.assertEqual(response.data['enrollment_by_program'][0], {
+            'program': 'Regular',
+            'count': 1,
+        })
+        self.assertEqual(response.data['grades']['finalized_count'], 1)
+        self.assertEqual(response.data['grades']['pass_count'], 1)
+
+    def test_student_cannot_access_analytics_reports(self):
+        self.client.force_authenticate(self.student)
+        response = self.client.get(reverse('academic-analytics-reports'))
+        self.assertEqual(response.status_code, 403)
+
+
+class OfficialAcademicRecordsApiTests(APITestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.student = user_model.objects.create_user(
+            username='official-record-student',
+            password='test-password',
+            role='STUDENT',
+            student_id='OFFICIAL-001',
+            academic_year=2027,
+            semester=1,
+        )
+        self.registrar = user_model.objects.create_user(
+            username='official-record-registrar',
+            password='test-password',
+            role='REGISTRAR',
+            first_name='Official',
+            last_name='Registrar',
+            is_active_registrar=True,
+        )
+        self.instructor = user_model.objects.create_user(
+            username='official-record-instructor',
+            password='test-password',
+            role='INSTRUCTOR',
+            first_name='Result',
+            last_name='Instructor',
+        )
+        self.semester_one = self._course('OFF-101', '1')
+        self.semester_two = self._course('OFF-201', '2')
+        self.grade_one = self._grade(self.semester_one, 'SUBMITTED')
+
+    def _course(self, code, semester):
+        return Course.objects.create(
+            course_code=code,
+            course_title=f'Course {code}',
+            credit_hours=3,
+            description='',
+            department='Testing',
+            instructor=self.instructor,
+            semester=semester,
+            academic_year=2027,
+        )
+
+    def _grade(self, course, grade_status):
+        return Grade.objects.create(
+            student=self.student,
+            student_name=self.student.full_name,
+            course=course,
+            course_title=course.course_title,
+            course_code=course.course_code,
+            credit_hours=course.credit_hours,
+            total_grade=85,
+            semester=course.semester,
+            status=grade_status,
+        )
+
+    def test_semester_report_waits_for_every_enrolled_result_and_stamps_release(self):
+        pending_grade = self._grade(self._course('OFF-102', '1'), 'CALCULATED')
+        self.client.force_authenticate(self.student)
+        path = reverse('grade-semester-report')
+
+        locked = self.client.get(path, {'academic_year': 2027, 'semester': 1})
+        self.assertEqual(locked.status_code, 200, locked.data)
+        self.assertTrue(locked.data['locked'])
+        self.assertIn(self.instructor.full_name, locked.data['reason'])
+        self.assertEqual(locked.data['grades'], [])
+        hidden_grade_list = self.client.get(reverse('grade-list'))
+        self.assertEqual(hidden_grade_list.status_code, 200, hidden_grade_list.data)
+        self.assertEqual(hidden_grade_list.data.get('results', hidden_grade_list.data), [])
+
+        pending_grade.status = 'SUBMITTED'
+        pending_grade.save(update_fields=['status'])
+        released = self.client.get(path, {'academic_year': 2027, 'semester': 1})
+        self.assertEqual(released.status_code, 200, released.data)
+        self.assertFalse(released.data['locked'])
+        self.assertEqual(released.data['signature']['registrar_name'], self.registrar.full_name)
+        self.assertEqual(len(released.data['grades']), 2)
+        visible_grade_list = self.client.get(reverse('grade-list'))
+        self.assertEqual(len(visible_grade_list.data.get('results', visible_grade_list.data)), 2)
+        export = self.client.post(
+            reverse('grade-audit-export'),
+            {'academic_year': 2027, 'semester': 1},
+            format='json',
+        )
+        self.assertEqual(export.status_code, 200, export.data)
+        self.assertEqual(
+            AuditLog.objects.filter(action='EXPORT', entity_type='OfficialSemesterReport').count(),
+            1,
+        )
+
+    def test_annual_transcript_waits_for_both_semesters(self):
+        self.client.force_authenticate(self.student)
+        path = reverse('transcript-official')
+
+        first_semester_only = self.client.get(path, {'academic_year': 2027})
+        self.assertEqual(first_semester_only.status_code, 200, first_semester_only.data)
+        self.assertTrue(first_semester_only.data['locked'])
+        self.assertIn('Semester 2', first_semester_only.data['reason'])
+
+        self._grade(self.semester_two, 'SUBMITTED')
+        released = self.client.get(path, {'academic_year': 2027})
+        self.assertEqual(released.status_code, 200, released.data)
+        self.assertFalse(released.data['locked'])
+        self.assertEqual(released.data['signature']['registrar_name'], self.registrar.full_name)
+        self.assertEqual(len(released.data['grades']), 2)
+        export = self.client.post(
+            reverse('transcript-audit-export'),
+            {'academic_year': 2027},
+            format='json',
+        )
+        self.assertEqual(export.status_code, 200, export.data)
+        self.assertEqual(
+            AuditLog.objects.filter(action='EXPORT', entity_type='OfficialTranscript').count(),
+            1,
+        )
+
+    def test_registrar_registration_approval_updates_student_current_term(self):
+        department_head = get_user_model().objects.create_user(
+            username='official-record-dept-head',
+            password='test-password',
+            role='DEPARTMENT_HEAD',
+        )
+        slip = RegistrationSlip.objects.create(
+            student=self.student,
+            dept_head=department_head,
+            academic_year=2028,
+            semester=2,
+            status='submitted_to_registrar',
+        )
+        self.client.force_authenticate(self.registrar)
+        response = self.client.post(reverse('registration-slip-approve', args=[slip.pk]))
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.academic_year, 2028)
+        self.assertEqual(self.student.semester, 2)

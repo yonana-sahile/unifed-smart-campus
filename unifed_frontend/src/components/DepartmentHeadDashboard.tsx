@@ -3,6 +3,7 @@ import type { User, Course, CourseSchedule, Grade, InstructorEvaluation, Announc
 import { CampusDatabase, type RegistrationSlip } from "../services/api";
 import { UniversityTopBar, AcademicFooter } from "./UniversityHeader";
 import { FacilitiesTab } from "./FacilitiesTab";
+import { AcademicAnalyticsPanel } from "./AcademicAnalyticsPanel";
 import {
   Users, BookOpen, Calendar, TrendingUp, AlertTriangle, Layout, X, Check, RefreshCw,
   Sparkles, BarChart3, Award, Activity, ChevronRight, ChevronDown, Search,
@@ -14,7 +15,7 @@ import {
 import { motion, AnimatePresence, animate, useMotionValue, useTransform } from "motion/react";
 import confetti from "canvas-confetti";
 
-type Tab = "overview" | "courses" | "schedule" | "faculty" | "evaluations" | "alerts" | "facilities" | "registration";
+type Tab = "overview" | "courses" | "schedule" | "faculty" | "evaluations" | "alerts" | "facilities" | "registration" | "analytics";
 type InsightSeverity = "critical" | "warning" | "info";
 type InsightAction = { kind: "tab"; target: string } | { kind: "board" };
 type Insight = {
@@ -127,7 +128,7 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
       }
       const tag = (e.target as HTMLElement)?.tagName;
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-      if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && /^[1-7]$/.test(e.key)) {
+      if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && /^[1-8]$/.test(e.key)) {
         setActiveTab(TAB_ORDER[Number(e.key) - 1]);
       }
     };
@@ -673,6 +674,7 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
     { id: "evaluations", label: "Instructor Evaluations", shortLabel: "Evaluations", Icon: TrendingUp },
   ];
   const smartItems: { id: Tab; label: string; shortLabel: string; Icon: typeof Layout }[] = [
+    { id: "analytics", label: "Reports & Analytics", shortLabel: "Reports", Icon: BarChart3 },
     { id: "registration", label: "Registration Slip", shortLabel: "Registration", Icon: FileText },
     { id: "alerts", label: "Broadcast Circulars", shortLabel: "Alerts", Icon: Radio },
     { id: "facilities", label: "Lab & Hall Bookings", shortLabel: "Facilities", Icon: Cpu },
@@ -1698,6 +1700,9 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
               {activeTab === "facilities" && (
                 <FacilitiesTab user={user} pushToast={pushToast} />
               )}
+              {activeTab === "analytics" && (
+                <AcademicAnalyticsPanel user={user} isDean={false} />
+              )}
             </AnimatePresence>
           </div>
         </main>
@@ -2636,7 +2641,7 @@ function academicYearLabel(now: Date = new Date()): string {
   return `${startYear}/${startYear + 1}`;
 }
 
-const TAB_ORDER: Tab[] = ["overview", "courses", "schedule", "faculty", "evaluations", "alerts", "facilities"];
+const TAB_ORDER: Tab[] = ["overview", "courses", "schedule", "faculty", "evaluations", "alerts", "facilities", "analytics"];
 
 function downloadCSV(filename: string, rows: (string | number | null | undefined)[][]) {
   const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;

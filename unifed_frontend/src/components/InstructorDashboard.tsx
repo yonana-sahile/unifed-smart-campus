@@ -907,19 +907,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
 
     setConfirmLoading(true);
     try {
-      const updated: any = await CampusDatabase.updateGrade(gradeId, { status: "SUBMITTED" });
-      const normalized: Grade = { ...gradeObj, status: updated?.status ?? "SUBMITTED" };
+      const updated = await CampusDatabase.submitFinalGradeResult(gradeId);
+      const normalized: Grade = { ...gradeObj, ...updated, status: "SUBMITTED" };
       setGrades((prev) => prev.map((g) => (g.id === gradeId ? normalized : g)));
-
-      await CampusDatabase.addAuditLog(
-        user.id,
-        user.fullName,
-        "INSTRUCTOR",
-        "Submit Final Grade",
-        "Grade",
-        gradeId,
-        `Submitted final calculated grade for student ${gradeObj.studentName} to Registrar.`
-      );
 
       notify.success(
         "Grade submitted to Registrar",

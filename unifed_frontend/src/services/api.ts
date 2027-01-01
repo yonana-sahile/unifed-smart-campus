@@ -3,6 +3,10 @@ import type {
   User,
   StaffRegistrationInput,
   Course,
+  AcademicAnalyticsFilters,
+  AcademicAnalyticsReport,
+  RegistrarEnrollmentChange,
+  RegistrarEnrollmentDropResponse,
   CourseSchedule,
   CourseMaterial,
   Announcement,
@@ -12,7 +16,10 @@ import type {
   Exam,
   ExamAttempt,
   Grade,
+  FinalGradeSubmission,
   Transcript,
+  OfficialSemesterGradeReport,
+  OfficialAcademicTranscript,
   AttendanceRecord,
   AttendanceSession,
   AttendanceCheckIn,
@@ -425,6 +432,18 @@ export const saveCourses = (courses: Course[]): Promise<Course[]> => api.put('/c
 export const updateCourse = (id: string, course: any): Promise<Course> => api.patch(`/courses/${numericId(id)}/`, course).then(r => r.data);
 export const addCourse = (course: any): Promise<Course> => api.post('/courses/', course).then(r => mapCourse(r.data));
 export const deleteCourse = (id: string): Promise<void> => api.delete(`/courses/${numericId(id)}/`).then(() => undefined);
+export const addRegistrarEnrollment = (input: RegistrarEnrollmentChange): Promise<Grade> =>
+  api.post('/registrar-enrollments/add/', {
+    student_id: numericId(input.studentId, 'U_'),
+    course_id: numericId(input.courseId),
+  }).then(r => mapGrade(r.data));
+export const dropRegistrarEnrollment = (
+  input: RegistrarEnrollmentChange,
+): Promise<RegistrarEnrollmentDropResponse> =>
+  api.post('/registrar-enrollments/drop/', {
+    student_id: numericId(input.studentId, 'U_'),
+    course_id: numericId(input.courseId),
+  }).then(r => r.data);
 
 // ---------- COURSE SCHEDULES ----------
 export const getCourseSchedules = (): Promise<CourseSchedule[]> =>
@@ -456,6 +475,65 @@ export const updateCourseSchedule = (
 };
 export const deleteCourseSchedule = (id: string): Promise<void> =>
   api.delete(`/course-schedules/${numericId(id)}/`).then(() => undefined);
+
+const mapAcademicAnalytics = (raw: any): AcademicAnalyticsReport => ({
+  generatedAt: raw.generated_at,
+  requesterRole: raw.requester_role,
+  scope: raw.scope,
+  filters: {
+    program: raw.filters?.program ?? null,
+    academicYear: raw.filters?.academic_year ?? null,
+    semester: raw.filters?.semester ?? null,
+  },
+  enrollmentByProgram: (raw.enrollment_by_program ?? []).map((row: any) => ({
+    program: row.program,
+    count: Number(row.count ?? 0),
+  })),
+  grades: {
+    distribution: (raw.grades?.distribution ?? []).map((row: any) => ({
+      letterGrade: row.letter_grade,
+      count: Number(row.count ?? 0),
+    })),
+    finalizedCount: Number(raw.grades?.finalized_count ?? 0),
+    passCount: Number(raw.grades?.pass_count ?? 0),
+    failCount: Number(raw.grades?.fail_count ?? 0),
+    passRate: Number(raw.grades?.pass_rate ?? 0),
+    failRate: Number(raw.grades?.fail_rate ?? 0),
+  },
+  payments: {
+    approved: {
+      count: Number(raw.payments?.approved?.count ?? 0),
+      total: Number(raw.payments?.approved?.total ?? 0),
+    },
+    pending: {
+      count: Number(raw.payments?.pending?.count ?? 0),
+      total: Number(raw.payments?.pending?.total ?? 0),
+    },
+    rejected: {
+      count: Number(raw.payments?.rejected?.count ?? 0),
+      total: Number(raw.payments?.rejected?.total ?? 0),
+    },
+  },
+  registration: {
+    courseCount: Number(raw.registration?.course_count ?? 0),
+    currentEnrollments: Number(raw.registration?.current_enrollments ?? 0),
+    addCount: Number(raw.registration?.add_count ?? 0),
+    dropCount: Number(raw.registration?.drop_count ?? 0),
+    slips: raw.registration?.slips ?? {},
+  },
+});
+
+export const getAcademicAnalytics = (
+  filters: AcademicAnalyticsFilters = {},
+): Promise<AcademicAnalyticsReport> =>
+  api.get('/academic-analytics/reports/', {
+    params: {
+      department: filters.department || undefined,
+      program: filters.program || undefined,
+      academic_year: filters.academicYear,
+      semester: filters.semester,
+    },
+  }).then(r => mapAcademicAnalytics(r.data));
 
 // ---------- MATERIALS ----------
 export const getMaterials = (): Promise<CourseMaterial[]> => api.get('/materials/').then(r => unwrapList<any>(r.data).map(mapMaterial));
@@ -617,6 +695,46 @@ export const saveGrades = (grades: Grade[]): Promise<Grade[]> => api.put('/grade
 export const addGrade = (payload: any): Promise<Grade> => api.post('/grades/', payload).then(r => mapGrade(r.data));
 export const updateGrade = (id: string, grade: any): Promise<Grade> => api.patch(`/grades/${numericId(id)}/`, grade).then(r => mapGrade(r.data));
 export const deleteGrade = (id: string): Promise<void> => api.delete(`/grades/${numericId(id)}/`).then(() => undefined);
+export const submitFinalGradeResult = (id: string): Promise<FinalGradeSubmission> =>
+  api.post(`/grades/${numericId(id)}/submit-result/`).then(r => mapGrade(r.data));
+
+const mapRegistrarSignature = (raw: any) => raw?.registrar_name ? {
+  registrarName: String(raw.registrar_name),
+  role: 'Registrar' as const,
+  signedAt: String(raw.signed_at),
+} : null;
+
+export const getOfficialSemesterGradeReport = (filters: {
+  studentId?: string;
+  academicYear?: number;
+  semester?: number;
+} = {}): Promise<OfficialSemesterGradeReport> =>
+  api.get('/grades/semester-report/', {
+    params: {
+      student_id: filters.studentId ? numericId(filters.studentId, 'U_') : undefined,
+      academic_year: filters.academicYear,
+      semester: filters.semester,
+    },
+  }).then(({ data }) => ({
+    studentId: String(data.student_id),
+    academicYear: Number(data.academic_year),
+    semester: Number(data.semester),
+    locked: Boolean(data.locked),
+    reason: data.reason ?? '',
+    grades: (data.grades ?? []).map(mapGrade),
+    signature: mapRegistrarSignature(data.signature),
+  }));
+
+export const auditOfficialSemesterReportExport = (payload: {
+  studentId?: string;
+  academicYear: number;
+  semester: number;
+}): Promise<void> =>
+  api.post('/grades/audit-export/', {
+    student_id: payload.studentId ? numericId(payload.studentId, 'U_') : undefined,
+    academic_year: payload.academicYear,
+    semester: payload.semester,
+  }).then(() => undefined);
 
 // ---------- TRANSCRIPTS ----------
 export const getTranscripts = (): Promise<Transcript[]> => api.get('/transcripts/').then(r => unwrapList<Transcript>(r.data));
@@ -624,6 +742,31 @@ export const saveTranscripts = (transcripts: Transcript[]): Promise<Transcript[]
 export const addTranscript = (payload: any): Promise<Transcript> => api.post('/transcripts/', payload).then(r => r.data);
 export const updateTranscript = (id: string, patch: any): Promise<Transcript> => api.patch(`/transcripts/${numericId(id)}/`, patch).then(r => r.data);
 export const deleteTranscript = (id: string): Promise<void> => api.delete(`/transcripts/${numericId(id)}/`).then(() => undefined);
+export const getOfficialAcademicTranscript = (filters: {
+  studentId?: string;
+  academicYear?: number;
+} = {}): Promise<OfficialAcademicTranscript> =>
+  api.get('/transcripts/official/', {
+    params: {
+      student_id: filters.studentId ? numericId(filters.studentId, 'U_') : undefined,
+      academic_year: filters.academicYear,
+    },
+  }).then(({ data }) => ({
+    studentId: String(data.student_id),
+    academicYear: Number(data.academic_year),
+    locked: Boolean(data.locked),
+    reason: data.reason ?? '',
+    grades: (data.grades ?? []).map(mapGrade),
+    signature: mapRegistrarSignature(data.signature),
+  }));
+export const auditOfficialTranscriptExport = (payload: {
+  studentId?: string;
+  academicYear: number;
+}): Promise<void> =>
+  api.post('/transcripts/audit-export/', {
+    student_id: payload.studentId ? numericId(payload.studentId, 'U_') : undefined,
+    academic_year: payload.academicYear,
+  }).then(() => undefined);
 
 // ---------- ATTENDANCE ----------
 export const getAttendance = (): Promise<AttendanceRecord[]> => api.get('/attendance/').then(r => unwrapList<any>(r.data).map(mapAttendance));
@@ -1409,9 +1552,13 @@ export const CampusDatabase = {
 
   // Courses
   getCourses, saveCourses, updateCourse, addCourse, deleteCourse,
+  addRegistrarEnrollment, dropRegistrarEnrollment,
 
   // Course Schedules
   getCourseSchedules, createCourseSchedule, updateCourseSchedule, deleteCourseSchedule,
+
+  // Department and Dean reports
+  getAcademicAnalytics,
 
   // Materials
   getMaterials, saveMaterials, addMaterial, updateMaterial, deleteMaterial,
@@ -1439,10 +1586,12 @@ export const CampusDatabase = {
   logMonitoringEvent, getMonitoringEvents,
 
   // Grades
-  getGrades, saveGrades, addGrade, updateGrade, deleteGrade,
+  getGrades, saveGrades, addGrade, updateGrade, deleteGrade, submitFinalGradeResult,
+  getOfficialSemesterGradeReport, auditOfficialSemesterReportExport,
 
   // Transcripts
   getTranscripts, saveTranscripts, addTranscript, updateTranscript, deleteTranscript,
+  getOfficialAcademicTranscript, auditOfficialTranscriptExport,
 
   // Attendance
   getAttendance, saveAttendance, addAttendance, updateAttendance, deleteAttendance,

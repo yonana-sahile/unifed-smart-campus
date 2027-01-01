@@ -11,6 +11,11 @@ class IsDeptHead(permissions.BasePermission):
         return request.user.is_authenticated and request.user.role == 'DEPARTMENT_HEAD'
 
 
+class IsDean(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'DEAN'
+
+
 class IsInstructor(permissions.BasePermission):
     def has_permission(self, request, view):
         return request.user.is_authenticated and request.user.role == 'INSTRUCTOR'

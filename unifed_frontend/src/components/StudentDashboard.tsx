@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, DragEvent, ChangeEvent, FormEvent } from "react";
-import type { User, Course, CourseMaterial, CourseSchedule, Announcement, AcademicCalendarEvent, Assignment, Submission, Exam, ExamAttempt, Grade, LibraryResource } from "../types";
+import type { User, Course, CourseMaterial, CourseSchedule, Announcement, AcademicCalendarEvent, Assignment, Submission, Exam, ExamAttempt, Grade, LibraryResource, OfficialSemesterGradeReport, OfficialAcademicTranscript } from "../types";
 import {
   CampusDatabase,
   type ManualPayment,
@@ -72,6 +72,9 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   const [examAttempts, setExamAttempts] = useState<ExamAttempt[]>([]);
   const [grades, setGrades] = useState<Grade[]>([]);
   const [transcripts, setTranscripts] = useState<any[]>([]);
+  const [officialSemesterReport, setOfficialSemesterReport] = useState<OfficialSemesterGradeReport | null>(null);
+  const [officialTranscriptReport, setOfficialTranscriptReport] = useState<OfficialAcademicTranscript | null>(null);
+  const [officialReportError, setOfficialReportError] = useState<string | null>(null);
   const [settings, setSettings] = useState<any>(null);
   const [registrationSlips, setRegistrationSlips] = useState<RegistrationSlip[]>([]);
   const [loadingRegistrationSlips, setLoadingRegistrationSlips] = useState(false);
@@ -239,6 +242,26 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
       });
     }
   };
+
+  const handlePrintSemesterReport = async () => {
+    if (!officialSemesterReport || officialSemesterReport.locked || !officialSemesterReport.signature) return;
+    try {
+      await CampusDatabase.auditOfficialSemesterReportExport({
+        academicYear: officialSemesterReport.academicYear,
+        semester: officialSemesterReport.semester,
+      });
+      document.body.classList.add("print-official-semester-report");
+      window.addEventListener("afterprint", () => {
+        document.body.classList.remove("print-official-semester-report");
+      }, { once: true });
+      window.print();
+      document.body.classList.remove("print-official-semester-report");
+    } catch (error: any) {
+      toast.error("Could not print the official semester report", {
+        description: error?.response?.data?.reason || error?.message || "Export audit failed.",
+      });
+    }
+  };
 useEffect(() => {
     loadData();
   }, []);
@@ -336,6 +359,8 @@ void (async () => {
         (CampusDatabase as any).getTranscripts?.(),
         CampusDatabase.getAcademicCalendarEvents(),
         CampusDatabase.getCourseSchedules(),
+        CampusDatabase.getOfficialSemesterGradeReport(),
+        CampusDatabase.getOfficialAcademicTranscript(),
       ]);
 
       const getSafe = (index: number, defaultVal: any) => {
@@ -350,6 +375,13 @@ void (async () => {
       }
       if (results[13].status === "rejected") {
         console.error("Failed to load course schedules:", results[13].reason);
+      }
+      if (results[14].status === "rejected" || results[15].status === "rejected") {
+        const reason = results[14].status === "rejected" ? results[14].reason : results[15].status === "rejected" ? results[15].reason : null;
+        console.error("Failed to load official academic record status:", reason);
+        setOfficialReportError("Unable to load the official academic record lock status.");
+      } else {
+        setOfficialReportError(null);
       }
       setCourses(Array.isArray(getSafe(0, [])) ? getSafe(0, []) : []);
       setMaterials(Array.isArray(getSafe(1, [])) ? getSafe(1, []) : []);
@@ -385,6 +417,8 @@ void (async () => {
         uploadedAt: resource.uploaded_at ?? resource.uploadedAt ?? "",
       })) as LibraryResource[]);
       setTranscripts(Array.isArray(getSafe(11, [])) ? getSafe(11, []) : []);
+      if (results[14].status === "fulfilled") setOfficialSemesterReport(results[14].value);
+      if (results[15].status === "fulfilled") setOfficialTranscriptReport(results[15].value);
 
       const allUsers: User[] = Array.isArray(getSafe(9, [])) ? getSafe(9, []) : [];
       setInstructors(
@@ -1151,7 +1185,12 @@ void (async () => {
     }
   };
 
-  const getMyGrades = () => grades.filter((g) => isMe(g.studentId));
+  const getMyGrades = () =>
+    grades.filter(
+      (g) =>
+        isMe(g.studentId) &&
+        (g.status === "SUBMITTED" || g.status === "APPROVED")
+    );
 
   const hasSubmitted = (assignmentId: string) =>
     submissions.some((s) => String(s.assignmentId) === String(assignmentId) && isMe(s.studentId));
@@ -3041,8 +3080,18 @@ void (async () => {
                 initial={{ opacity: 0, y: 15 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -15 }}
-                className="space-y-6"
+                className="official-semester-grade-screen space-y-6"
               >
+                <style>{`
+                  @media print {
+                    body.print-official-semester-report * { visibility: hidden !important; }
+                    body.print-official-semester-report .official-semester-grade-report,
+                    body.print-official-semester-report .official-semester-grade-report * { visibility: visible !important; }
+                    body.print-official-semester-report .official-semester-grade-report {
+                      position: absolute; inset: 0; width: 100%; padding: 1.5rem; background: white;
+                    }
+                  }
+                `}</style>
                 <div>
                   <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900">
                     Continuous Assessment & Grades
@@ -3051,6 +3100,58 @@ void (async () => {
                     View your academic score sheets, continuous assessment component breakdowns, and verified letter grades.
                   </p>
                 </div>
+
+                {officialReportError ? (
+                  <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+                    {officialReportError}
+                  </div>
+                ) : officialSemesterReport?.locked ? (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+                    <span className="font-bold">Semester results locked.</span> {officialSemesterReport.reason}
+                  </div>
+                ) : officialSemesterReport?.signature ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 print:border-emerald-500">
+                    <span><span className="font-bold">Official semester report · Digitally signed by </span>
+                      {officialSemesterReport.signature.registrarName} · {new Date(officialSemesterReport.signature.signedAt).toLocaleString()}</span>
+                    <button type="button" onClick={() => void handlePrintSemesterReport()}
+                      className="print:hidden rounded-lg border border-emerald-300 px-3 py-1.5 text-xs font-bold">
+                      Print signed report
+                    </button>
+                  </div>
+                ) : null}
+
+                {officialSemesterReport && !officialSemesterReport.locked && (
+                  <section className="official-semester-grade-report rounded-xl border border-slate-300 bg-white p-5 shadow-sm print:shadow-none">
+                    <header className="mb-4 border-b border-slate-200 pb-3">
+                      <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Mekdela Amba University · Official Semester Grade Report</p>
+                      <h3 className="mt-1 text-lg font-bold text-slate-900">
+                        Academic Year {officialSemesterReport.academicYear} · Semester {officialSemesterReport.semester}
+                      </h3>
+                      <p className="text-sm text-slate-600">{user.fullName} · Student ID {user.studentId || "—"}</p>
+                    </header>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-100 text-slate-600 uppercase">
+                          <tr><th className="p-2">Course code</th><th className="p-2">Course</th><th className="p-2">Credits</th><th className="p-2">Score</th><th className="p-2">Grade</th></tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {officialSemesterReport.grades.map((grade) => (
+                            <tr key={grade.id}>
+                              <td className="p-2 font-mono">{grade.courseCode}</td><td className="p-2">{grade.courseTitle}</td>
+                              <td className="p-2">{grade.creditHours}</td><td className="p-2">{grade.totalGrade}%</td><td className="p-2 font-bold">{grade.letterGrade}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {officialSemesterReport.signature && (
+                      <footer className="mt-5 border-t border-slate-200 pt-3 text-sm text-slate-800">
+                        Digitally signed by <strong>{officialSemesterReport.signature.registrarName}</strong>
+                        <span className="block text-xs text-slate-500">Active Registrar · {new Date(officialSemesterReport.signature.signedAt).toLocaleString()}</span>
+                      </footer>
+                    )}
+                  </section>
+                )}
 
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                   <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
@@ -3217,7 +3318,7 @@ void (async () => {
   >
     <div>
       <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900">
-        Official Academic Transcript
+        Official Academic Transcript {officialTranscriptReport?.academicYear ? `(Academic Year ${officialTranscriptReport.academicYear})` : ""}
       </h2>
       <p className="text-slate-500 text-xs sm:text-sm">
         Download your official transcript as a signed PDF. Locked if you have an
@@ -3227,10 +3328,9 @@ void (async () => {
 
     {(() => {
       const t = transcripts[0];
-      const approvedGrades = grades.filter(
-        (g) => isMe(g.studentId) && g.status === "APPROVED"
-      );
+      const approvedGrades = officialTranscriptReport?.grades ?? [];
       const blocked = (user.outstandingFees ?? 0) > 0;
+      const recordLocked = !officialTranscriptReport || officialTranscriptReport.locked;
 
       return (
 <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-sm space-y-5">
@@ -3255,9 +3355,18 @@ void (async () => {
                       )}
                     </span>
                     <span className="text-xs text-slate-500 font-mono">
-                      {t?.issued_by ? `Issued by: ${t.issued_by}` : "Auto-synced with approved grades"}
+                      {officialTranscriptReport?.signature
+                        ? `Digitally signed by: ${officialTranscriptReport.signature.registrarName}`
+                        : t?.issued_by ? `Issued by: ${t.issued_by}` : "Awaiting official annual release"}
                     </span>
                   </div>
+
+                  {officialTranscriptReport?.signature && (
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 print:border-emerald-600">
+                      Official transcript digitally signed by <strong>{officialTranscriptReport.signature.registrarName}</strong>
+                      <span className="block text-[11px]">Active Registrar · {new Date(officialTranscriptReport.signature.signedAt).toLocaleString()}</span>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
@@ -3337,10 +3446,14 @@ void (async () => {
                 Clear your fees via the Finance tab first.
               </div>
             </div>
+          ) : recordLocked ? (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              <span className="font-bold block mb-1">Academic-year transcript locked.</span>
+              {officialTranscriptReport?.reason || "Transcript lock status is unavailable. Refresh before exporting."}
+            </div>
           ) : approvedGrades.length === 0 ? (
             <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
-              No approved grades yet. Your transcript will be available once your
-              registrar approves the course grades.
+              No finalized grades are available for this academic year.
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -3373,7 +3486,7 @@ void (async () => {
 
 <button
                     onClick={handleDownloadTranscriptPdf}
-                    disabled={blocked || approvedGrades.length === 0}
+                    disabled={blocked || recordLocked || approvedGrades.length === 0}
                     className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-primary hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-sm flex items-center justify-center space-x-2 transition"
                   >
             <Download className="w-4 h-4" />

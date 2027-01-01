@@ -165,6 +165,13 @@ class Announcement(models.Model):
     posted_by = models.CharField(max_length=100)
     posted_at = models.DateTimeField(auto_now_add=True)
     target_role = models.CharField(max_length=20, choices=TARGET_ROLE_CHOICES, default='ALL')
+    recipient = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='targeted_announcements',
+        null=True,
+        blank=True,
+    )
     calendar_event = models.ForeignKey(
         'AcademicCalendarEvent',
         on_delete=models.CASCADE,
