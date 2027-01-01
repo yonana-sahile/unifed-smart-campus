@@ -1,6 +1,11 @@
 import { useState, useEffect, useRef, useCallback, DragEvent, ChangeEvent, FormEvent } from "react";
-import type { User, Course, CourseMaterial, Announcement, Assignment, Submission, Exam, ExamAttempt, Grade, LibraryResource } from "../types";
-import { CampusDatabase, type ManualPayment, type ManualPaymentFeeType } from "../services/api";
+import type { User, Course, CourseMaterial, Announcement, AcademicCalendarEvent, Assignment, Submission, Exam, ExamAttempt, Grade, LibraryResource } from "../types";
+import {
+  CampusDatabase,
+  type ManualPayment,
+  type ManualPaymentFeeType,
+  type RegistrationSlip,
+} from "../services/api";
 import { UniversityTopBar, AcademicFooter, UniversitySeal } from "./UniversityHeader";
 import { SmartAICopilot } from "./SmartAICopilot";
 import { SmartCampusFacilities } from "./SmartCampusFacilities";
@@ -52,13 +57,14 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   // ===== CLINIC TAB (ADDED "clinic" to union) =====
   const [activeTab, setActiveTab] = useState<
     "dashboard" | "courses" | "materials" | "library" | "exams" | "zoom" | "grades" |
-    "attendance" | "transcript" | "fees" | "dormitory" | "copilot" | "facilities" | "alerts" | "clearance" | "clinic"
+    "attendance" | "transcript" | "fees" | "dormitory" | "copilot" | "facilities" | "alerts" | "clearance" | "clinic" | "registration"
   >("dashboard");
 
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [courses, setCourses] = useState<Course[]>([]);
   const [materials, setMaterials] = useState<CourseMaterial[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [calendarEvents, setCalendarEvents] = useState<AcademicCalendarEvent[]>([]);
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
@@ -66,6 +72,9 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   const [grades, setGrades] = useState<Grade[]>([]);
   const [transcripts, setTranscripts] = useState<any[]>([]);
   const [settings, setSettings] = useState<any>(null);
+  const [registrationSlips, setRegistrationSlips] = useState<RegistrationSlip[]>([]);
+  const [loadingRegistrationSlips, setLoadingRegistrationSlips] = useState(false);
+  const [submittingSlipId, setSubmittingSlipId] = useState<string | null>(null);
 
   // Library resources
   const [libraryResources, setLibraryResources] = useState<LibraryResource[]>([]);
@@ -324,6 +333,7 @@ void (async () => {
         CampusDatabase.getUsers(),
         (CampusDatabase as any).getLibraryResources?.(),
         (CampusDatabase as any).getTranscripts?.(),
+        CampusDatabase.getAcademicCalendarEvents(),
       ]);
 
       const getSafe = (index: number, defaultVal: any) => {
@@ -333,9 +343,13 @@ void (async () => {
           : defaultVal;
       };
 
+      if (results[12].status === "rejected") {
+        console.error("Failed to load academic calendar events:", results[12].reason);
+      }
       setCourses(Array.isArray(getSafe(0, [])) ? getSafe(0, []) : []);
       setMaterials(Array.isArray(getSafe(1, [])) ? getSafe(1, []) : []);
       setAnnouncements(Array.isArray(getSafe(2, [])) ? getSafe(2, []) : []);
+      setCalendarEvents(Array.isArray(getSafe(12, [])) ? getSafe(12, []) : []);
       setAssignments(Array.isArray(getSafe(3, [])) ? getSafe(3, []) : []);
       setSubmissions(Array.isArray(getSafe(4, [])) ? getSafe(4, []) : []);
       setExams(Array.isArray(getSafe(5, [])) ? getSafe(5, []) : []);
@@ -395,6 +409,44 @@ void (async () => {
       setLoadingManualPayments(false);
     }
   }, []);
+
+  const refreshRegistrationSlips = useCallback(async () => {
+    setLoadingRegistrationSlips(true);
+    try {
+      setRegistrationSlips(await CampusDatabase.getRegistrationSlips());
+    } catch (error: any) {
+      console.error("Could not load registration slips:", error);
+      toast.error("Couldn't load registration slips", {
+        description: error?.response?.data
+          ? JSON.stringify(error.response.data)
+          : error?.message || "Unknown error",
+      });
+    } finally {
+      setLoadingRegistrationSlips(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "registration") void refreshRegistrationSlips();
+  }, [activeTab, refreshRegistrationSlips]);
+
+  const submitSlipToRegistrar = async (slip: RegistrationSlip) => {
+    setSubmittingSlipId(slip.id);
+    try {
+      const submitted = await CampusDatabase.submitRegistrationSlipToRegistrar(slip.id);
+      setRegistrationSlips((current) => current.map((item) => item.id === submitted.id ? submitted : item));
+      toast.success("Registration slip submitted to the Registrar.");
+    } catch (error: any) {
+      console.error("Could not submit registration slip:", error);
+      toast.error("Couldn't submit registration slip", {
+        description: error?.response?.data
+          ? JSON.stringify(error.response.data)
+          : error?.message || "Unknown error",
+      });
+    } finally {
+      setSubmittingSlipId(null);
+    }
+  };
 
   useEffect(() => {
     if (activeTab === "fees") void refreshManualPayments();
@@ -1432,10 +1484,14 @@ void (async () => {
   const smartItems = [
     { id: "copilot", label: "Smart AI Copilot", shortLabel: "AI Copilot", Icon: Sparkles, isCopilot: true },
     { id: "clinic", label: "Student Clinic", shortLabel: "Clinic", Icon: HeartPulse },
+    { id: "registration", label: "Registration Slip", shortLabel: "Registration", Icon: FileText },
     { id: "clearance", label: "Digital Clearance", shortLabel: "Clearance", Icon: ShieldCheck },
     { id: "facilities", label: "Smart Labs & Facilities", shortLabel: "Facilities", Icon: Cpu },
     { id: "alerts", label: "Campus Alerts", shortLabel: "Alerts", Icon: Radio },
   ] as const;
+  const registrationBadge = registrationSlips.filter(
+    (slip) => slip.status === "submitted_to_student"
+  ).length;
 
   const clearancePortalSrc = user.studentId
     ? `${CLEARANCE_PORTAL_URL}?studentId=${encodeURIComponent(user.studentId)}`
@@ -1600,6 +1656,9 @@ void (async () => {
                   >
                     <Icon className="w-4 h-4 text-amber-400" />
                     <span>{label}</span>
+                    {id === "registration" && registrationBadge > 0 && (
+                      <span className="ml-auto min-w-5 rounded-full bg-rose-500 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">{registrationBadge}</span>
+                    )}
                   </button>
                 ))}
               </nav>
@@ -1633,6 +1692,9 @@ void (async () => {
           >
             <Icon className={`w-3.5 h-3.5 ${activeTab === id ? "text-amber-300" : "text-amber-400/80"}`} />
             <span>{shortLabel}</span>
+            {id === "registration" && registrationBadge > 0 && (
+              <span className="rounded-full bg-rose-500 px-1.5 text-[9px] font-bold text-white">{registrationBadge}</span>
+            )}
           </button>
         ))}
       </div>
@@ -1686,6 +1748,9 @@ void (async () => {
               >
                 <Icon className={`w-4 h-4 ${isCopilot ? "text-cyan-400" : "text-amber-400"}`} />
                 <span>{label}</span>
+                {id === "registration" && registrationBadge > 0 && (
+                  <span className="ml-auto rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white">{registrationBadge}</span>
+                )}
                 {isCopilot && (
                   <span className="ml-auto px-1.5 py-0.5 rounded text-[9px] font-bold bg-cyan-500/20 text-cyan-300">AI</span>
                 )}
@@ -2109,13 +2174,24 @@ void (async () => {
                         <span>Bulletin Board</span>
                       </h3>
                       <div className="space-y-4">
-                        {announcements.map((an) => (
+                        {announcements.filter((an) => an.courseTitle !== "Academic Calendar").map((an) => (
                           <div key={an.id} className="border-l-4 border-primary pl-4 py-2 space-y-1">
                             <span className="text-[10px] font-mono text-slate-400">
                             {new Date(an.postedAt).toLocaleDateString()} · {an.postedBy}
                             </span>
                             <h4 className="font-semibold text-slate-800 text-xs md:text-sm line-clamp-1">{an.title}</h4>
                             <p className="text-xs text-slate-500 line-clamp-2">{an.content}</p>
+                          </div>
+                        ))}
+                        {calendarEvents.map((event) => (
+                          <div key={`calendar-${event.id}`} className="border-l-4 border-amber-400 pl-4 py-2 space-y-1">
+                            <span className="text-[10px] font-mono text-slate-400">
+                              Academic calendar · Year {event.academicYear}, Semester {event.semester}
+                            </span>
+                            <h4 className="font-semibold text-slate-800 text-xs md:text-sm line-clamp-1">{event.title}</h4>
+                            <p className="text-xs text-slate-500">
+                              {event.eventType.replaceAll("_", " ")} · {new Date(`${event.startDate}T00:00:00`).toLocaleDateString()} – {new Date(`${event.endDate}T00:00:00`).toLocaleDateString()}
+                            </p>
                           </div>
                         ))}
                       </div>
@@ -3569,6 +3645,82 @@ void (async () => {
                         </button>
                       </div>
                     </div>
+                  </div>
+                )}
+              </motion.div>
+            )}
+
+            {activeTab === "registration" && (
+              <motion.div
+                key="student-registration-slips"
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -12 }}
+                className="space-y-5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-xl font-display font-bold text-slate-900 sm:text-2xl">Registration Slip</h2>
+                    <p className="mt-1 text-sm text-slate-500">Review your courses and credit hours before submitting to the Registrar.</p>
+                  </div>
+                  <button type="button" onClick={() => void refreshRegistrationSlips()} disabled={loadingRegistrationSlips}
+                    className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 disabled:opacity-50">
+                    {loadingRegistrationSlips ? "Refreshing..." : "Refresh"}
+                  </button>
+                </div>
+                {(user as User & { semesterRegistrationLocked?: boolean }).semesterRegistrationLocked && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                    Registration for this semester is currently locked. An approved slip will unlock the matching semester.
+                  </div>
+                )}
+                {loadingRegistrationSlips && registrationSlips.length === 0 ? (
+                  <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-500">Loading registration slips...</div>
+                ) : registrationSlips.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
+                    Your department head has not sent a registration slip yet.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {registrationSlips.map((slip) => (
+                      <article key={slip.id} className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 p-4 sm:p-5">
+                          <div>
+                            <h3 className="font-bold text-slate-900">Academic year {slip.academicYear} · Semester {slip.semester}</h3>
+                            <p className="mt-1 text-xs text-slate-500">Prepared by {slip.deptHeadName || "Department Head"}</p>
+                          </div>
+                          <span className={`rounded-full px-3 py-1 text-xs font-bold capitalize ${
+                            slip.status === "approved" ? "bg-emerald-100 text-emerald-800"
+                              : slip.status === "rejected" ? "bg-rose-100 text-rose-800"
+                                : "bg-amber-100 text-amber-800"
+                          }`}>{slip.status.replace(/_/g, " ")}</span>
+                        </div>
+                        <div className="divide-y divide-slate-100">
+                          {slip.items.map((item) => (
+                            <div key={`${slip.id}-${item.courseId}`} className="flex items-center justify-between gap-3 px-4 py-3 sm:px-5">
+                              <div>
+                                <p className="text-sm font-semibold text-slate-800">{item.courseCode} · {item.courseTitle}</p>
+                              </div>
+                              <span className="shrink-0 text-sm font-semibold text-slate-700">{item.creditHours} credits</span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 px-4 py-4 sm:px-5">
+                          <span className="text-sm font-bold text-slate-800">Total: {slip.totalCredits} credit hours</span>
+                          {slip.status === "submitted_to_student" && (
+                            <button type="button" onClick={() => void submitSlipToRegistrar(slip)}
+                              disabled={submittingSlipId === slip.id}
+                              className="rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">
+                              {submittingSlipId === slip.id ? "Submitting..." : "Verify and submit to Registrar"}
+                            </button>
+                          )}
+                        </div>
+                        {slip.status === "rejected" && slip.rejectionReason && (
+                          <div className="border-t border-rose-100 bg-rose-50 px-4 py-3 text-sm text-rose-900 sm:px-5">
+                            <b>Registrar feedback:</b> {slip.rejectionReason}
+                          </div>
+                        )}
+                      </article>
+                    ))}
                   </div>
                 )}
               </motion.div>

@@ -33,6 +33,9 @@ class User(AbstractUser):
     student_id = models.CharField(max_length=20, blank=True, null=True, unique=True)
     academic_year = models.IntegerField(blank=True, null=True)
     semester = models.IntegerField(blank=True, null=True)
+    semester_registration_locked = models.BooleanField(default=False)
+    locked_academic_year = models.PositiveIntegerField(blank=True, null=True)
+    locked_semester = models.PositiveSmallIntegerField(blank=True, null=True)
     program = models.CharField(max_length=100, blank=True, null=True)
     gpa = models.FloatField(blank=True, null=True)
     cgpa = models.FloatField(blank=True, null=True)
@@ -108,6 +111,13 @@ class CourseMaterial(models.Model):
 
 # ---------- ANNOUNCEMENT ----------
 class Announcement(models.Model):
+    TARGET_ROLE_CHOICES = (
+        ('ALL', 'All authenticated users'),
+        ('STUDENT', 'Students'),
+        ('INSTRUCTOR', 'Instructors'),
+        ('DEPARTMENT_HEAD', 'Department Heads'),
+    )
+
     course = models.ForeignKey(
         Course,
         on_delete=models.CASCADE,
@@ -120,6 +130,51 @@ class Announcement(models.Model):
     content = models.TextField()
     posted_by = models.CharField(max_length=100)
     posted_at = models.DateTimeField(auto_now_add=True)
+    target_role = models.CharField(max_length=20, choices=TARGET_ROLE_CHOICES, default='ALL')
+    calendar_event = models.ForeignKey(
+        'AcademicCalendarEvent',
+        on_delete=models.CASCADE,
+        related_name='announcements',
+        null=True,
+        blank=True,
+    )
+
+    def __str__(self):
+        return self.title
+
+
+class AcademicCalendarEvent(models.Model):
+    EVENT_TYPE_CHOICES = (
+        ('SEMESTER', 'Semester'),
+        ('REGISTRATION', 'Registration'),
+        ('EXAM', 'Examination'),
+        ('HOLIDAY', 'Holiday'),
+        ('OTHER', 'Other'),
+    )
+    SEMESTER_CHOICES = (
+        (1, 'Semester 1'),
+        (2, 'Semester 2'),
+    )
+
+    title = models.CharField(max_length=200)
+    event_type = models.CharField(max_length=20, choices=EVENT_TYPE_CHOICES)
+    start_date = models.DateField()
+    end_date = models.DateField()
+    academic_year = models.PositiveIntegerField()
+    semester = models.PositiveSmallIntegerField(choices=SEMESTER_CHOICES)
+    is_published = models.BooleanField(default=False)
+    published_at = models.DateTimeField(null=True, blank=True)
+    published_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        related_name='published_academic_calendar_events',
+        null=True,
+        blank=True,
+        limit_choices_to={'role': 'REGISTRAR'},
+    )
+
+    class Meta:
+        ordering = ('start_date', 'id')
 
     def __str__(self):
         return self.title
@@ -672,6 +727,42 @@ class AuditLog(models.Model):
 
     def __str__(self):
         return f"{self.user_name} - {self.action}"
+
+
+class RegistrationSlip(models.Model):
+    STATUS_CHOICES = (
+        ('draft', 'Draft'),
+        ('submitted_to_student', 'Submitted to student'),
+        ('submitted_to_registrar', 'Submitted to registrar'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+    )
+
+    student = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name='registration_slips',
+        limit_choices_to={'role': 'STUDENT'},
+    )
+    dept_head = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name='registration_slips_created',
+        limit_choices_to={'role': 'DEPARTMENT_HEAD'},
+    )
+    academic_year = models.PositiveIntegerField()
+    semester = models.PositiveSmallIntegerField()
+    items = models.JSONField(default=list)
+    total_credits = models.PositiveSmallIntegerField(default=0)
+    status = models.CharField(max_length=32, choices=STATUS_CHOICES, default='draft')
+    rejection_reason = models.TextField(blank=True)
+    reviewed_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='registration_slips_reviewed',
+        limit_choices_to={'role': 'REGISTRAR'},
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Registration slip {self.pk} for {self.student}"
 
 
 # ---------- SYSTEM SETTINGS ----------

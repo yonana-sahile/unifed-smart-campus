@@ -78,6 +78,19 @@ export interface Announcement {
   postedAt: string;
 }
 
+export interface AcademicCalendarEvent {
+  id: string;
+  title: string;
+  eventType: string;
+  startDate: string;
+  endDate: string;
+  academicYear: number;
+  semester: number;
+  isPublished: boolean;
+  publishedAt: string | null;
+  publishedBy: string | null;
+}
+
 export interface Assignment {
   id: string;
   courseId: string;

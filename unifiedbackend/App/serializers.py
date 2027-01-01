@@ -1,4 +1,5 @@
 import os
+from django.conf import settings
 from rest_framework import serializers
 from django.contrib.auth.password_validation import validate_password
 from django.db import transaction
@@ -22,13 +23,17 @@ class UserSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'username', 'full_name', 'email', 'role', 'is_active',
             'avatar_url', 'phone_number', 'student_id', 'academic_year',
-            'semester', 'program', 'gpa', 'cgpa', 'outstanding_fees',
+            'semester', 'semester_registration_locked', 'locked_academic_year',
+            'locked_semester', 'program', 'gpa', 'cgpa', 'outstanding_fees',
             'cost_sharing_balance', 'instructor_id', 'department',
             'specialization', 'office_hours', 'staff_id', 'library_section',
             'officer_id', 'bio',
             'password',
         ]
-        read_only_fields = ['id']
+        read_only_fields = [
+            'id', 'semester_registration_locked', 'locked_academic_year',
+            'locked_semester',
+        ]
         extra_kwargs = {
             'avatar_url': {'required': False, 'allow_blank': True, 'allow_null': True},
         }
@@ -111,12 +116,29 @@ class AnnouncementSerializer(serializers.ModelSerializer):
     class Meta:
         model = Announcement
         fields = '__all__'
+        read_only_fields = ['target_role', 'calendar_event']
         extra_kwargs = {
             'course': {'required': False, 'allow_null': True},
             'course_title': {'required': False, 'allow_blank': True},
             'posted_by': {'required': True, 'allow_blank': False},
             'posted_at': {'required': False, 'read_only': True},
         }
+
+
+class AcademicCalendarEventSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AcademicCalendarEvent
+        fields = '__all__'
+        read_only_fields = ['id', 'is_published', 'published_at', 'published_by']
+
+    def validate(self, attrs):
+        start_date = attrs.get('start_date', getattr(self.instance, 'start_date', None))
+        end_date = attrs.get('end_date', getattr(self.instance, 'end_date', None))
+        if start_date and end_date and end_date < start_date:
+            raise serializers.ValidationError({
+                'end_date': 'End date must be on or after the start date.'
+            })
+        return attrs
 
 
 # ---------- ASSIGNMENT ----------
@@ -465,6 +487,107 @@ class AuditLogSerializer(serializers.ModelSerializer):
     class Meta:
         model = AuditLog
         fields = '__all__'
+
+
+class RegistrationSlipSerializer(serializers.ModelSerializer):
+    student_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        write_only=True,
+        required=False,
+    )
+    student_name = serializers.CharField(source='student.full_name', read_only=True)
+    student_identifier = serializers.CharField(source='student.student_id', read_only=True)
+    dept_head_name = serializers.CharField(source='dept_head.full_name', read_only=True)
+    reviewed_by_name = serializers.CharField(
+        source='reviewed_by.full_name', read_only=True, allow_null=True,
+    )
+
+    class Meta:
+        model = RegistrationSlip
+        fields = [
+            'id', 'student', 'student_ids', 'student_name', 'student_identifier',
+            'dept_head', 'dept_head_name', 'academic_year', 'semester', 'items',
+            'total_credits', 'status', 'rejection_reason', 'reviewed_by',
+            'reviewed_by_name', 'reviewed_at', 'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'student', 'dept_head', 'total_credits', 'status',
+            'rejection_reason', 'reviewed_by', 'reviewed_at', 'created_at',
+            'updated_at',
+        ]
+
+    def validate(self, attrs):
+        year = attrs.get('academic_year', getattr(self.instance, 'academic_year', None))
+        semester = attrs.get('semester', getattr(self.instance, 'semester', None))
+        if year is not None and year < 1:
+            raise serializers.ValidationError({'academic_year': 'Academic year must be positive.'})
+        if semester is not None and semester not in (1, 2):
+            raise serializers.ValidationError({'semester': 'Semester must be 1 or 2.'})
+
+        items = attrs.get('items')
+        if items is None and self.instance:
+            items = self.instance.items
+        if not isinstance(items, list) or not items:
+            raise serializers.ValidationError({'items': 'Add at least one course.'})
+
+        validated_items = []
+        seen_courses = set()
+        total_credits = 0
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise serializers.ValidationError({
+                    'items': f'Course item {index + 1} must be an object.',
+                })
+            course_id = item.get('course_id', item.get('course'))
+            try:
+                course = Course.objects.get(pk=course_id)
+            except (Course.DoesNotExist, TypeError, ValueError):
+                raise serializers.ValidationError({
+                    'items': f'Course item {index + 1} references an unknown course.',
+                })
+            if course.pk in seen_courses:
+                raise serializers.ValidationError({
+                    'items': f'{course.course_code} is included more than once.',
+                })
+            seen_courses.add(course.pk)
+            credit_hours = item.get('credit_hours', course.credit_hours)
+            if isinstance(credit_hours, bool) or not isinstance(credit_hours, int) or credit_hours <= 0:
+                raise serializers.ValidationError({
+                    'items': f'{course.course_code} must have positive integer credit hours.',
+                })
+            validated_items.append({
+                'course_id': course.pk,
+                'course_code': course.course_code,
+                'course_title': course.course_title,
+                'credit_hours': credit_hours,
+            })
+            total_credits += credit_hours
+
+        max_credits = getattr(settings, 'REGISTRATION_SLIP_MAX_CREDITS', 24)
+        if total_credits > max_credits:
+            raise serializers.ValidationError({
+                'total_credits': (
+                    f'Total credits exceed the maximum of {max_credits} '
+                    'credit hours for a registration slip.'
+                ),
+            })
+        attrs['items'] = validated_items
+        attrs['total_credits'] = total_credits
+
+        student_ids = attrs.get('student_ids')
+        if student_ids is not None:
+            if not student_ids:
+                raise serializers.ValidationError({'student_ids': 'Select at least one student.'})
+            if len(set(student_ids)) != len(student_ids):
+                raise serializers.ValidationError({'student_ids': 'Students must be unique.'})
+            found = set(User.objects.filter(
+                pk__in=student_ids, role='STUDENT',
+            ).values_list('pk', flat=True))
+            if found != set(student_ids):
+                raise serializers.ValidationError({'student_ids': 'One or more students are invalid.'})
+        elif self.instance is None:
+            raise serializers.ValidationError({'student_ids': 'Select at least one student.'})
+        return attrs
 
 
 # ---------- SYSTEM SETTINGS ----------

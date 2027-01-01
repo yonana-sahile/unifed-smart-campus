@@ -1,6 +1,6 @@
 import { useState, useEffect, ChangeEvent, FormEvent } from "react";
 import {
-  User, Course, CourseMaterial, Announcement, Assignment, Submission, Exam, ExamAttempt, Grade, Question,
+  User, Course, CourseMaterial, Announcement, AcademicCalendarEvent, Assignment, Submission, Exam, ExamAttempt, Grade, Question,
   MaterialInventoryItem, MaterialRequisition
 } from "../types";
 import { CampusDatabase } from "../services/api";
@@ -43,6 +43,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const [courses, setCourses] = useState<Course[]>([]);
   const [materials, setMaterials] = useState<CourseMaterial[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [calendarEvents, setCalendarEvents] = useState<AcademicCalendarEvent[]>([]);
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
@@ -296,7 +297,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       const [
         materialsData, announcementsData, assignmentsData,
         submissionsData, examsData, gradesData, attemptsData, attendanceData,
-        reqData, catalogData
+        reqData, catalogData, calendarEventsData
       ] = await Promise.all([
         CampusDatabase.getMaterials().catch(() => []),
         CampusDatabase.getAnnouncements().catch(() => []),
@@ -307,11 +308,16 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         CampusDatabase.getExamAttempts().catch(() => []),
         CampusDatabase.getAttendance().catch(() => []),
         Promise.resolve(CampusDatabase.getMaterialRequisitions()).catch(() => []),
-        Promise.resolve(CampusDatabase.getInventoryItems()).catch(() => [])
+        Promise.resolve(CampusDatabase.getInventoryItems()).catch(() => []),
+        CampusDatabase.getAcademicCalendarEvents().catch((error) => {
+          console.error("Failed to load academic calendar events:", error);
+          return [];
+        })
       ]);
 
       setMaterials(Array.isArray(materialsData) ? materialsData : []);
       setAnnouncements(Array.isArray(announcementsData) ? announcementsData : []);
+      setCalendarEvents(Array.isArray(calendarEventsData) ? calendarEventsData : []);
       setAssignments(Array.isArray(assignmentsData) ? assignmentsData : []);
       setSubmissions(Array.isArray(submissionsData) ? submissionsData : []);
       setExams(Array.isArray(examsData) ? examsData : []);
@@ -1502,6 +1508,29 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                     </div>
                   </div>
                 </div>
+                <section className="mt-6 rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-sm">
+                  <h3 className="font-display font-bold text-slate-800 text-base flex items-center gap-2">
+                    <Calendar className="h-5 w-5 text-primary" />
+                    Academic Calendar
+                  </h3>
+                  {calendarEvents.length === 0 ? (
+                    <p className="mt-3 text-xs text-slate-500">No published academic calendar events.</p>
+                  ) : (
+                    <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                      {calendarEvents.map((event) => (
+                        <article key={event.id} className="rounded-lg border border-slate-100 bg-slate-50 p-3">
+                          <p className="text-[10px] font-mono uppercase tracking-wide text-slate-400">
+                            {event.eventType.replaceAll("_", " ")} · Year {event.academicYear}, Semester {event.semester}
+                          </p>
+                          <h4 className="mt-1 text-sm font-semibold text-slate-800">{event.title}</h4>
+                          <p className="mt-1 text-xs text-slate-500">
+                            {new Date(`${event.startDate}T00:00:00`).toLocaleDateString()} – {new Date(`${event.endDate}T00:00:00`).toLocaleDateString()}
+                          </p>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </section>
               </>
             )}
 
