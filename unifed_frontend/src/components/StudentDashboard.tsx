@@ -1668,7 +1668,7 @@ void (async () => {
               </div>
 
               <nav className="p-3 flex-1 overflow-y-auto space-y-1">
-                {navItems.map(({ id, label, Icon }) => (
+                {navItems.map(({ id, label, Icon, isFees }: any) => (
                   <button
                     key={id}
                     onClick={() => goToTab(id)}
@@ -1679,6 +1679,9 @@ void (async () => {
                   >
                     <Icon className={`w-4 h-4 ${id === "zoom" ? "text-blue-400" : "text-amber-400"}`} />
                     <span>{label}</span>
+                    {isFees && Number(user.outstandingFees ?? 0) > 0 && (
+                      <span className="ml-auto rounded-full bg-red-500 px-1.5 py-0.5 text-[10px] font-bold text-white">!</span>
+                    )}
                   </button>
                 ))}
 
@@ -1766,7 +1769,7 @@ void (async () => {
                     <span>LIVE</span>
                   </span>
                 )}
-                {isFees && user.outstandingFees && user.outstandingFees > 0 && (
+                {isFees && Number(user.outstandingFees ?? 0) > 0 && (
                   <span className="bg-red-500 text-white text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full">!</span>
                 )}
               </button>
