@@ -22,6 +22,14 @@ DEMO_USERS = [
      "staff_id": "MMS001"},
     {"username": "tolossa", "email": "tolossa.seme@moe.gov.et", "full_name": "Dr. Tolossa Seme", "role": "AUDITOR",
      "staff_id": "MOE001"},
+    {"username": "storekeeper", "email": "storekeeper@mau.edu.et", "full_name": "Demo Storekeeper",
+     "role": "STOREKEEPER", "staff_id": "MMS-SK-01"},
+    {"username": "procurement_finance", "email": "procurement.finance@mau.edu.et",
+     "full_name": "Demo Procurement Finance Officer", "role": "PROCUREMENT_FINANCE", "staff_id": "MMS-PF-01"},
+    {"username": "safety_officer", "email": "safety.officer@mau.edu.et", "full_name": "Demo Safety Officer",
+     "role": "SAFETY_OFFICER", "staff_id": "MMS-SO-01"},
+    {"username": "security_guard", "email": "security.guard@mau.edu.et", "full_name": "Demo Security Guard",
+     "role": "SECURITY_GUARD", "staff_id": "MMS-SG-01"},
 ]
 
 
