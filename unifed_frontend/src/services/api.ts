@@ -26,6 +26,8 @@ import type {
   StudentClearance,
   FacilityBooking,
   CampusAlert,
+  MMSDepartment,
+  MMSItemCategory,
   CampusMediaPost,
   // ===== CLINIC TYPES (ADDED) =====
   StudentClinicProfile,
@@ -175,6 +177,11 @@ const mapUser = (u: any): User => ({
   staffId: u.staff_id ?? undefined,
   librarySection: u.library_section ?? undefined,
   officerId: u.officer_id ?? undefined,
+  mmsUnitId: u.mmsUnit ?? null,
+  mmsUnitCode: u.mmsUnitCode ?? undefined,
+  mmsUnitName: u.mmsUnitName ?? undefined,
+  mmsDashboardTitle: u.mmsDashboardTitle ?? undefined,
+  mmsAllowedCategoryIds: Array.isArray(u.mmsAllowedCategories) ? u.mmsAllowedCategories.map(Number) : [],
   bio: u.bio ?? undefined,
 } as User);
 
@@ -745,6 +752,16 @@ export const deleteZoomSession = (id: string): Promise<void> => api.delete(`/zoo
 // =====================================================================
 export const getInventoryItems = (): Promise<any[]> => api.get('/mms/inventory/').then(r => unwrapList(r.data));
 export const addInventoryItem = (item: any): Promise<any> => api.post('/mms/inventory/', item).then(r => r.data);
+export const getMMSDepartments = (): Promise<MMSDepartment[]> => api.get('/mms/departments/').then(r => unwrapList<MMSDepartment>(r.data));
+export const addMMSDepartment = (department: Partial<MMSDepartment>): Promise<MMSDepartment> =>
+  api.post('/mms/departments/', department).then(r => r.data);
+export const updateMMSDepartment = (id: number, department: Partial<MMSDepartment>): Promise<MMSDepartment> =>
+  api.patch(`/mms/departments/${id}/`, department).then(r => r.data);
+export const getMMSItemCategories = (): Promise<MMSItemCategory[]> => api.get('/mms/item-categories/').then(r => unwrapList<MMSItemCategory>(r.data));
+export const addMMSItemCategory = (category: Partial<MMSItemCategory>): Promise<MMSItemCategory> =>
+  api.post('/mms/item-categories/', category).then(r => r.data);
+export const updateMMSItemCategory = (id: number, category: Partial<MMSItemCategory>): Promise<MMSItemCategory> =>
+  api.patch(`/mms/item-categories/${id}/`, category).then(r => r.data);
 
 // ✅ FIXED: Now points to the custom action endpoint to trigger the bin-card ledger
 export const adjustStock = (id: string, delta: number, reason: string, by: string): Promise<any> => {
@@ -764,7 +781,7 @@ export const getFixedAssets = (): Promise<any[]> => api.get('/mms/assets/').then
 export const addFixedAsset = (asset: any): Promise<any> => api.post('/mms/assets/', asset).then(r => r.data);
 export const getInterStoreTransfers = (): Promise<any[]> => api.get('/mms/transfers/').then(r => unwrapList(r.data));
 export const addInterStoreTransfer = (t: any): Promise<any> => api.post('/mms/transfers/', t).then(r => r.data);
-export const updateInterStoreTransferStatus = (id: string, status: string, by: string): Promise<any> => api.patch(`/mms/transfers/${id}/`, { status, receivedBy: by }).then(r => r.data);
+export const receiveInterStoreTransfer = (id: string): Promise<any> => api.post(`/mms/transfers/${id}/receive/`).then(r => r.data);
 export const getPropertyReturns = (): Promise<any[]> => api.get('/mms/returns/').then(r => unwrapList(r.data));
 export const addPropertyReturn = (r: any): Promise<any> => api.post('/mms/returns/', r).then(r => r.data);
 export const getCampusGatePasses = (): Promise<any[]> => api.get('/mms/gate-passes/').then(r => unwrapList(r.data));
@@ -774,9 +791,21 @@ export const getMaintenanceOrders = (): Promise<any[]> => api.get('/mms/maintena
 export const addMaintenanceOrder = (w: any): Promise<any> => api.post('/mms/maintenance/', w).then(r => r.data);
 export const updateMaintenanceOrderStatus = (id: string, s: string, n: string, c?: number): Promise<any> => api.patch(`/mms/maintenance/${id}/`, { status: s, technicianNotes: n, actualCostETB: c }).then(r => r.data);
 export const getPhysicalAudits = (): Promise<any[]> => api.get('/mms/audits/').then(r => unwrapList(r.data));
+export const getPhysicalAuditSessions = (): Promise<any[]> => api.get('/mms/audit-sessions/').then(r => unwrapList(r.data));
 // ✅ MOVED UP: must be declared before `CampusDatabase` reads it (avoids TDZ ReferenceError)
 export const generateAudit = (): Promise<any> => api.post('/mms/audits/generate_audit/').then(r => r.data);
-export const updatePhysicalAuditEntry = (e: any): Promise<any> => api.patch(`/mms/audits/${e.itemId}/`, e).then(r => r.data);
+export const closePhysicalAuditSession = (id: number): Promise<any> => api.post(`/mms/audit-sessions/${id}/close/`).then(r => r.data);
+export const updatePhysicalAuditEntry = (e: any): Promise<any> => {
+  const isApproval = e.physicalCount === undefined && Boolean(e.reconciliationStatus);
+  const payload = isApproval
+    ? { reconciliationStatus: e.reconciliationStatus, discrepancyReason: e.discrepancyReason }
+    : {
+        physicalCount: e.physicalCount,
+        discrepancyReason: e.discrepancyReason,
+        varianceReasonCode: e.varianceReasonCode,
+      };
+  return api.patch(`/mms/audits/${e.id ?? e.itemId}/`, payload).then(r => r.data);
+};
 export const getPurchaseOrders = (): Promise<any[]> => api.get('/mms/purchase-orders/').then(r => unwrapList(r.data));
 export const addPurchaseOrder = (p: any): Promise<any> => api.post('/mms/purchase-orders/', p).then(r => r.data);
 export const updatePurchaseOrderStatus = (id: string, s: string, b: string): Promise<any> => api.patch(`/mms/purchase-orders/${id}/`, { status: s, approvedBy: b }).then(r => r.data);
@@ -806,6 +835,9 @@ export const updateDepartmentBudget = (dept: string, college: string, hod: strin
 
 export const getDonationGrantAssets = (): Promise<any[]> => api.get('/mms/donations/').then(r => unwrapList(r.data));
 export const addDonationGrantAsset = (a: any): Promise<any> => api.post('/mms/donations/', a).then(r => r.data);
+export const getWarehouses = (): Promise<any[]> => api.get('/mms/warehouses/').then(r => unwrapList(r.data));
+export const addWarehouse = (warehouse: any): Promise<any> => api.post('/mms/warehouses/', warehouse).then(r => r.data);
+export const updateWarehouse = (id: number, patch: any): Promise<any> => api.patch(`/mms/warehouses/${id}/`, patch).then(r => r.data);
 
 // =====================================================================
 // ✅ REAL API CALLS FOR HARDWARE & IOT
@@ -1103,7 +1135,7 @@ export const CampusDatabase = {
   getZoomSessions, addZoomSession, updateZoomSession, deleteZoomSession,
 
   // 👇 MMS (Now using real Django API) 👇
-  getInventoryItems, addInventoryItem, adjustStock, getMaterialRequisitions, addMaterialRequisition, updateMaterialRequisitionStatus, getGoodsReceivingRecords, addGoodsReceivingRecord, getFixedAssets, addFixedAsset, getInterStoreTransfers, addInterStoreTransfer, updateInterStoreTransferStatus, getPropertyReturns, addPropertyReturn, getCampusGatePasses, addCampusGatePass, updateGatePassStatus, getMaintenanceOrders, addMaintenanceOrder, updateMaintenanceOrderStatus, getPhysicalAudits, generateAudit, updatePhysicalAuditEntry, getPurchaseOrders, addPurchaseOrder, updatePurchaseOrderStatus, getVendors, addVendor, getAssetDisposals, addAssetDisposal, updateDisposalStatus, getHazardousMaterials, addHazardousMaterial, getStockBinCards, getDepartmentBudgets, updateDepartmentBudget, getDonationGrantAssets, addDonationGrantAsset,
+  getInventoryItems, addInventoryItem, adjustStock, getMMSDepartments, addMMSDepartment, updateMMSDepartment, getMMSItemCategories, addMMSItemCategory, updateMMSItemCategory, getMaterialRequisitions, addMaterialRequisition, updateMaterialRequisitionStatus, getGoodsReceivingRecords, addGoodsReceivingRecord, getFixedAssets, addFixedAsset, getInterStoreTransfers, addInterStoreTransfer, receiveInterStoreTransfer, getPropertyReturns, addPropertyReturn, getCampusGatePasses, addCampusGatePass, updateGatePassStatus, getMaintenanceOrders, addMaintenanceOrder, updateMaintenanceOrderStatus, getPhysicalAudits, getPhysicalAuditSessions, generateAudit, closePhysicalAuditSession, updatePhysicalAuditEntry, getPurchaseOrders, addPurchaseOrder, updatePurchaseOrderStatus, getVendors, addVendor, getAssetDisposals, addAssetDisposal, updateDisposalStatus, getHazardousMaterials, addHazardousMaterial, getStockBinCards, getDepartmentBudgets, updateDepartmentBudget, getDonationGrantAssets, addDonationGrantAsset, getWarehouses, addWarehouse, updateWarehouse,
 
   // 👇 HARDWARE & IOT (Now using real Django API) 👇
   getCameraFeeds, getIoTDevices, getBiometricEvents, getHardwareAlerts, updateDeviceRelay, acknowledgeHardwareAlert, addBiometricEvent,

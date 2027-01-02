@@ -1,5 +1,6 @@
 export type UserRole =
   | "STUDENT"
+  | "TEACHER"
   | "INSTRUCTOR"
   | "REGISTRAR"
   | "DEPARTMENT_HEAD"
@@ -8,7 +9,11 @@ export type UserRole =
   | "AUDITOR"
   | "LIBRARY_STAFF"
   | "FINANCE_OFFICER"
-  | "MATERIAL_MANAGER";
+  | "MATERIAL_MANAGER"
+  | "STOREKEEPER"
+  | "PROCUREMENT_FINANCE"
+  | "SAFETY_OFFICER"
+  | "SECURITY_GUARD";
 
 export interface User {
   id: string;
@@ -35,6 +40,11 @@ export interface User {
   staffId?: string;
   librarySection?: string;
   officerId?: string;
+  mmsUnitId?: number | null;
+  mmsUnitCode?: string;
+  mmsUnitName?: string;
+  mmsDashboardTitle?: string;
+  mmsAllowedCategoryIds?: number[];
 }
 
 export interface Course {
@@ -608,15 +618,31 @@ export interface ReadingShelf {
 // MATERIAL MANAGEMENT SYSTEM (MMS) TYPES
 // -------------------------------------------------------------
 
-export type MaterialCategory =
-  | "ICT_ELECTRONICS"
-  | "LAB_APPARATUS"
-  | "CHEMICALS_REAGENTS"
-  | "OFFICE_STATIONERY"
-  | "FURNITURE"
-  | "ENGINEERING_TOOLS"
-  | "DORMITORY_SUPPLIES"
-  | "CLINICAL_MEDICAL";
+export type MaterialCategory = string;
+
+export interface MMSDepartment {
+  id: number;
+  code: string;
+  name: string;
+  parent: string;
+  dashboardTitle: string;
+  isShared: boolean;
+  isActive: boolean;
+  categories: number[];
+}
+
+export interface MMSItemCategory {
+  id: number;
+  code: string;
+  name: string;
+  isActive: boolean;
+  requiresChemicalControls: boolean;
+  requiresAssetControls: boolean;
+  requiresExpiryTracking: boolean;
+  requiresBatchTracking: boolean;
+  requiresStorageCondition: boolean;
+  requiresSpecification: boolean;
+}
 
 export interface MaterialInventoryItem {
   id: string;
@@ -624,6 +650,7 @@ export interface MaterialInventoryItem {
   name: string;
   amharicName?: string;
   category: MaterialCategory;
+  department: string;
   description: string;
   quantityInStock: number;
   unit: string;
@@ -636,6 +663,19 @@ export interface MaterialInventoryItem {
   lastRestocked: string;
   supplier?: string;
   specs?: string;
+  serialNumber?: string;
+  modelNumber?: string;
+  assetTag?: string;
+  calibrationDueDate?: string;
+  warrantyExpiry?: string;
+  roomLocation?: string;
+  expiryDate?: string;
+  msdsUrl?: string;
+  maxStorageQuantity?: number;
+  batchNumber?: string;
+  storageCondition?: string;
+  hazardClass?: string;
+  condition?: string;
 }
 
 export interface RequisitionItem {
@@ -737,6 +777,24 @@ export interface InterStoreTransferRecord {
   remarks?: string;
 }
 
+export interface WarehouseRegistry {
+  id: number;
+  code: string;
+  name: string;
+  campus: string;
+  location: string;
+  isActive: boolean;
+}
+
+export interface PhysicalAuditSession {
+  id: number;
+  sessionCode: string;
+  title: string;
+  status: "OPEN" | "CLOSED";
+  openedAt: string;
+  closedAt?: string | null;
+}
+
 export interface PropertyReturnItem {
   itemId?: string;
   itemCode: string;
@@ -805,6 +863,10 @@ export interface MaintenanceWorkOrder {
 }
 
 export interface PhysicalAuditEntry {
+  id?: number;
+  auditSession?: number | null;
+  sessionCode?: string | null;
+  sessionStatus?: "OPEN" | "CLOSED" | null;
   itemId: string;
   itemCode: string;
   itemName: string;
@@ -817,6 +879,10 @@ export interface PhysicalAuditEntry {
   auditDate: string;
   auditorName: string;
   discrepancyReason?: string;
+  varianceReasonCode?: string;
+  isCounted?: boolean;
+  countedBy?: string | number | null;
+  countedAt?: string | null;
   reconciliationStatus: "PENDING_REVIEW" | "RECONCILED" | "WRITE_OFF_APPROVED";
 }
 
@@ -894,6 +960,7 @@ export interface AssetDisposalRecord {
 export interface HazardousMaterialRecord {
   id: string;
   itemId?: string;
+  department: string;
   itemCode: string;
   chemicalName: string;
   amharicName?: string;

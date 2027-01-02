@@ -3,7 +3,7 @@ import type { User, UserRole } from "./types";
 import { CampusDatabase } from "./services/api";
 import StudentDashboard from "./components/StudentDashboard";
 import InstructorDashboard from "./components/InstructorDashboard";
-import { RegistrarDashboard, DepartmentHeadDashboard, DeanDashboard, AdminDashboard, AuditorDashboard } from "./components/OtherDashboards";
+import { RegistrarDashboard, DepartmentHeadDashboard, DeanDashboard, AdminDashboard } from "./components/OtherDashboards";
 import { LibraryStaffDashboard } from "./components/LibraryStaffDashboard";
 import { FinanceOfficerDashboard } from "./components/FinanceOfficerDashboard";
 import { MaterialManagerDashboard } from "./components/MaterialManagerDashboard"; // 👈 ADDED
@@ -133,6 +133,42 @@ const DEMO_USERS: User[] = [
     staffId: "MOE001",
     department: "Ministry of Education",
     avatarUrl: "https://images.unsplash.com/photo-1568602471122-7832951cc4c5?w=150"
+  },
+  {
+    id: "U_MMSK01",
+    username: "storekeeper",
+    fullName: "Demo Storekeeper",
+    email: "storekeeper@mau.edu.et",
+    role: "STOREKEEPER",
+    isActive: true,
+    staffId: "MMS-SK-01"
+  },
+  {
+    id: "U_MMPF01",
+    username: "procurement_finance",
+    fullName: "Demo Procurement Finance Officer",
+    email: "procurement.finance@mau.edu.et",
+    role: "PROCUREMENT_FINANCE",
+    isActive: true,
+    staffId: "MMS-PF-01"
+  },
+  {
+    id: "U_MMSO01",
+    username: "safety_officer",
+    fullName: "Demo Safety Officer",
+    email: "safety.officer@mau.edu.et",
+    role: "SAFETY_OFFICER",
+    isActive: true,
+    staffId: "MMS-SO-01"
+  },
+  {
+    id: "U_MMSG01",
+    username: "security_guard",
+    fullName: "Demo Security Guard",
+    email: "security.guard@mau.edu.et",
+    role: "SECURITY_GUARD",
+    isActive: true,
+    staffId: "MMS-SG-01"
   }
 ];
 
@@ -364,6 +400,7 @@ export default function App() {
       switch (currentUser.role) {
         case "STUDENT":
           return <StudentDashboard user={currentUser} onLogout={handleLogout} />;
+        case "TEACHER":
         case "INSTRUCTOR":
           return <InstructorDashboard user={currentUser} onLogout={handleLogout} />;
         case "REGISTRAR":
@@ -374,13 +411,16 @@ export default function App() {
           return <DeanDashboard user={currentUser} onLogout={handleLogout} />;
         case "ADMIN":
           return <AdminDashboard user={currentUser} onLogout={handleLogout} />;
-        case "AUDITOR":
-          return <AuditorDashboard user={currentUser} onLogout={handleLogout} />;
         case "LIBRARY_STAFF":
           return <LibraryStaffDashboard user={currentUser} onLogout={handleLogout} />;
         case "FINANCE_OFFICER":
           return <FinanceOfficerDashboard user={currentUser} onLogout={handleLogout} />;
-        case "MATERIAL_MANAGER": // 👈 ADDED
+        case "AUDITOR":
+        case "MATERIAL_MANAGER":
+        case "STOREKEEPER":
+        case "PROCUREMENT_FINANCE":
+        case "SAFETY_OFFICER":
+        case "SECURITY_GUARD":
           return <MaterialManagerDashboard user={currentUser} onLogout={handleLogout} />;
         default:
           return (
