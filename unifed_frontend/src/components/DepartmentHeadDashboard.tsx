@@ -63,6 +63,14 @@ const textField = (record: DataRecord, ...keys: string[]): string => {
   return value === undefined ? "" : String(value).trim();
 };
 
+const nonEmptyTextField = (record: DataRecord, ...keys: string[]): string => {
+  for (const key of keys) {
+    const value = record[key];
+    if (value !== undefined && value !== null && String(value).trim()) return String(value).trim();
+  }
+  return "";
+};
+
 const numberField = (
   record: DataRecord,
   ...keys: string[]
@@ -147,6 +155,8 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
   const [toasts, setToasts] = useState<ToastShape[]>([]);
   const [now, setNow] = useState<Date>(new Date());
   const [registrationSlips, setRegistrationSlips] = useState<RegistrationSlip[]>([]);
+  const [slipStatusSearch, setSlipStatusSearch] = useState("");
+  const [slipStatusFilter, setSlipStatusFilter] = useState("all");
   const [slipStudentIds, setSlipStudentIds] = useState<string[]>([]);
   const [slipCourseIds, setSlipCourseIds] = useState<string[]>([]);
   const [slipCourseEdits, setSlipCourseEdits] = useState<Record<string, {
@@ -318,6 +328,56 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
   );
   const selectedSlipCourses = slipAvailableCourseRows.filter((course) => slipCourseIds.includes(course.id));
   const selectedSlipTotalCredits = selectedSlipCourses.reduce((total, course) => total + course.credits, 0);
+  const normalizedRegistrationSlips = registrationSlips.map((slip, index) => {
+    const record = asDataRecord(slip);
+    const rawItems = firstField(record, "items", "slipItems", "slip_items");
+    const items = (Array.isArray(rawItems) ? rawItems : []).map((rawItem, itemIndex) => {
+      const item = asDataRecord(rawItem);
+      return {
+        key: nonEmptyTextField(item, "courseId", "course_id", "id") || nonEmptyTextField(item, "courseCode", "course_code") || `${index}-${itemIndex}`,
+        code: nonEmptyTextField(item, "courseCode", "course_code", "code"),
+        title: nonEmptyTextField(item, "courseTitle", "course_title", "title"),
+        category: nonEmptyTextField(item, "category", "courseCategory", "course_category"),
+        credits: numberField(item, "creditHours", "credit_hours", "credits")?.value ?? 0,
+      };
+    });
+    const year = numberField(record, "academicYear", "academic_year")?.value;
+    const semester = nonEmptyTextField(record, "semester");
+    const status = nonEmptyTextField(record, "status").toLowerCase().replace(/[\s-]+/g, "_") || "unknown";
+    const suppliedTotal = numberField(record, "totalCredits", "total_credits")?.value;
+    return {
+      id: nonEmptyTextField(record, "id", "pk") || `slip-${index}`,
+      studentName: nonEmptyTextField(record, "studentName", "student_name") || nonEmptyTextField(record, "studentIdentifier", "student_identifier") || "Unknown student",
+      yearLabel: year === undefined ? "—" : formatAcademicYearRange(year),
+      semester: semester ? `Semester ${semester}` : "—",
+      items,
+      totalCredits: suppliedTotal ?? items.reduce((total, item) => total + item.credits, 0),
+      status,
+    };
+  });
+  const filteredRegistrationSlips = normalizedRegistrationSlips.filter((slip) => {
+    if (slipStatusFilter !== "all" && slip.status !== slipStatusFilter) return false;
+    const query = slipStatusSearch.trim().toLowerCase();
+    return !query || [
+      slip.studentName,
+      ...slip.items.flatMap((item) => [item.code, item.title]),
+    ].some((value) => value.toLowerCase().includes(query));
+  });
+  const availableSlipStatuses = Array.from(new Set(normalizedRegistrationSlips.map((slip) => slip.status)));
+  const slipStatusLabel = (status: string) => {
+    const knownLabels: Record<string, string> = {
+      submitted_to_student: "Submitted to student",
+      submitted_to_registrar: "Submitted to registrar",
+    };
+    return knownLabels[status] || status.replace(/[_-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+  };
+  const slipStatusClass = (status: string) => {
+    if (status === "approved") return "bg-emerald-100 text-emerald-800";
+    if (status === "rejected") return "bg-rose-100 text-rose-800";
+    if (status === "submitted_to_student" || status === "submitted_to_registrar") return "bg-blue-100 text-blue-800";
+    if (status === "draft") return "bg-amber-100 text-amber-800";
+    return "bg-slate-100 text-slate-700";
+  };
 
   const updateSlipCourseEdit = (courseId: string, changes: {
     title?: string;
@@ -1118,7 +1178,7 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
     { id: "analytics", label: "Reports & Analytics", shortLabel: "Reports", Icon: BarChart3 },
     { id: "registration", label: "Registration Slip", shortLabel: "Registration", Icon: FileText },
     { id: "alerts", label: "Broadcast Circulars", shortLabel: "Alerts", Icon: Radio },
-    { id: "facilities", label: "Lab & Hall Bookings", shortLabel: "Facilities", Icon: Cpu },
+    { id: "facilities", label: "Lab & Hall Facilities", shortLabel: "Facilities", Icon: Cpu },
   ];
   const registrationBadge = registrationSlips.filter(
     (slip) => slip.status === "draft" || slip.status === "rejected"
@@ -2290,20 +2350,90 @@ export function DepartmentHeadDashboard({ user, onLogout }: { user: User; onLogo
                   </section>
 
                   <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-                    <h3 className="border-b border-slate-100 p-4 text-base font-bold text-slate-900">Slip status</h3>
-                    {registrationSlips.length === 0 ? (
-                      <p className="p-4 text-sm text-slate-500">No registration slips created yet.</p>
+                    <div className="flex flex-col gap-3 border-b border-slate-100 p-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <h3 className="text-base font-bold text-slate-900">Slip status</h3>
+                        <p className="mt-0.5 text-xs text-slate-500">{filteredRegistrationSlips.length} of {normalizedRegistrationSlips.length} slips</p>
+                      </div>
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <label className="relative block sm:w-64">
+                          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                          <input
+                            type="search"
+                            value={slipStatusSearch}
+                            onChange={(event) => setSlipStatusSearch(event.target.value)}
+                            placeholder="Search student or course"
+                            aria-label="Search registration slips by student or course"
+                            className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 text-sm text-slate-700 outline-none transition focus:border-slate-400 focus:bg-white"
+                          />
+                        </label>
+                        <select
+                          value={slipStatusFilter}
+                          onChange={(event) => setSlipStatusFilter(event.target.value)}
+                          aria-label="Filter registration slips by status"
+                          className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700 outline-none focus:border-slate-400"
+                        >
+                          <option value="all">All statuses</option>
+                          {availableSlipStatuses.map((status) => (
+                            <option key={status} value={status}>{slipStatusLabel(status)}</option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                    {normalizedRegistrationSlips.length === 0 ? (
+                      <p className="px-4 py-8 text-center text-sm text-slate-500">No registration slips created yet.</p>
+                    ) : filteredRegistrationSlips.length === 0 ? (
+                      <div className="px-4 py-10 text-center">
+                        <p className="text-sm font-semibold text-slate-700">No slips match your filters</p>
+                        <p className="mt-1 text-xs text-slate-500">Try another student, course, or status.</p>
+                      </div>
                     ) : (
-                      <div className="divide-y divide-slate-100">
-                        {registrationSlips.map((slip) => (
-                          <article key={slip.id} className="flex flex-wrap items-center justify-between gap-3 p-4">
-                            <div>
-                              <p className="font-semibold text-slate-800">{slip.studentName} · {formatAcademicYearRange(slip.academicYear)} · Semester {slip.semester}</p>
-                              <p className="text-xs text-slate-500">{slip.items.map((item) => item.courseCode).join(", ")} · {slip.totalCredits} credits</p>
-                            </div>
-                            <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold capitalize text-slate-700">{slip.status.replaceAll("_", " ")}</span>
-                          </article>
-                        ))}
+                      <div className="overflow-x-auto">
+                        <table className="w-full min-w-[860px] border-collapse text-left text-sm">
+                          <thead className="bg-slate-50 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                            <tr>
+                              <th scope="col" className="px-4 py-3">Student</th>
+                              <th scope="col" className="px-4 py-3">Term</th>
+                              <th scope="col" className="px-4 py-3">Courses</th>
+                              <th scope="col" className="px-4 py-3 text-right">Total Credits</th>
+                              <th scope="col" className="px-4 py-3">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {filteredRegistrationSlips.map((slip) => (
+                              <tr key={slip.id} className="align-top transition-colors hover:bg-slate-50/70">
+                                <td className="px-4 py-3.5 font-semibold text-slate-800">{slip.studentName}</td>
+                                <td className="whitespace-nowrap px-4 py-3.5 text-slate-600">
+                                  <span className="font-medium text-slate-700">{slip.yearLabel}</span>
+                                  <span className="ml-1.5 text-xs text-slate-500">{slip.semester}</span>
+                                </td>
+                                <td className="max-w-md px-4 py-3">
+                                  {slip.items.length ? (
+                                    <ul className="space-y-1.5">
+                                      {slip.items.map((item) => (
+                                        <li key={item.key} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                          <span className="font-semibold text-slate-700">{item.code || "Course"}</span>
+                                          {item.title && <span className="text-slate-600">{item.title}</span>}
+                                          {item.category && (
+                                            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                                              {item.category}
+                                            </span>
+                                          )}
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  ) : <span className="text-slate-400">—</span>}
+                                </td>
+                                <td className="whitespace-nowrap px-4 py-3.5 text-right font-semibold tabular-nums text-slate-700">{slip.totalCredits}</td>
+                                <td className="px-4 py-3.5">
+                                  <span className={`inline-flex whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-semibold ${slipStatusClass(slip.status)}`}>
+                                    {slipStatusLabel(slip.status)}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
                     )}
                   </section>

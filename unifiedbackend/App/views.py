@@ -2845,6 +2845,13 @@ class FacilityViewSet(BaseViewSet):
                             status=status.HTTP_403_FORBIDDEN)
         return super().create(request, *args, **kwargs)
 
+    def perform_create(self, serializer):
+        user = self.request.user
+        if user.role == 'DEPARTMENT_HEAD':
+            serializer.save(department=(getattr(user, 'department', None) or '').strip())
+            return
+        serializer.save()
+
     def update(self, request, *args, **kwargs):
         if not self._can_manage():
             return Response({'error': 'Only admins and department heads can edit facilities.'},

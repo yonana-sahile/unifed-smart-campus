@@ -571,6 +571,32 @@ export interface FacilityBooking {
   resourcesEquipped: string[];
 }
 
+export interface CampusFacility {
+  id: string;
+  facilityCode: string;
+  name: string;
+  campus: string;
+  facilityType: string;
+  blockNumber: string;
+  floorNumber: number | null;
+  capacity: number;
+  apparatus: string[];
+  isActive: boolean;
+  maintenanceUntil?: string;
+  maintenanceReason?: string;
+}
+
+export interface CreateCampusFacilityInput {
+  facilityCode: string;
+  name: string;
+  campus: string;
+  facilityType: "LAB" | "LECTURE_HALL";
+  blockNumber: string;
+  floorNumber: number;
+  capacity: number;
+  apparatus: string[];
+}
+
 export interface CampusAlert {
   id: string;
   title: string;

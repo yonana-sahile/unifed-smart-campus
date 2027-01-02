@@ -36,6 +36,7 @@ import type {
   AIRiskPrediction,
   StudentClearance,
   FacilityBooking,
+  CreateCampusFacilityInput,
   CampusAlert,
   MMSDepartment,
   MMSItemCategory,
@@ -1224,6 +1225,30 @@ export const addFacilityBooking = (booking: Omit<FacilityBooking, 'id'>): Promis
 export const updateFacilityBooking = (id: string, patch: any): Promise<FacilityBooking> => api.patch(`/facility-bookings/${numericId(id)}/`, patch).then(r => r.data);
 export const deleteFacilityBooking = (id: string): Promise<void> => api.delete(`/facility-bookings/${numericId(id)}/`).then(() => undefined);
 export const getFacilities = (): Promise<any[]> => api.get('/facilities/').then(r => unwrapList<any>(r.data));
+export const createFacility = (facility: CreateCampusFacilityInput): Promise<unknown> =>
+  api.post('/facilities/', {
+    facility_code: facility.facilityCode,
+    name: facility.name,
+    campus: facility.campus,
+    facility_type: facility.facilityType,
+    building: facility.blockNumber,
+    floor_number: facility.floorNumber,
+    capacity: facility.capacity,
+    apparatus: facility.apparatus,
+  }).then(r => r.data);
+export const updateFacility = (id: string, facility: CreateCampusFacilityInput): Promise<unknown> =>
+  api.patch(`/facilities/${encodeURIComponent(id)}/`, {
+    facility_code: facility.facilityCode,
+    name: facility.name,
+    campus: facility.campus,
+    facility_type: facility.facilityType,
+    building: facility.blockNumber,
+    floor_number: facility.floorNumber,
+    capacity: facility.capacity,
+    apparatus: facility.apparatus,
+  }).then(r => r.data);
+export const deleteFacility = (id: string): Promise<void> =>
+  api.delete(`/facilities/${encodeURIComponent(id)}/`).then(() => undefined);
 export const approveFacilityBooking = (id: string): Promise<any> => api.post(`/facility-bookings/${numericId(id)}/approve/`).then(r => r.data);
 export const rejectFacilityBooking = (id: string, reason: string): Promise<any> => api.post(`/facility-bookings/${numericId(id)}/reject/`, { reason }).then(r => r.data);
 export const cancelFacilityBooking = (id: string): Promise<any> => api.post(`/facility-bookings/${numericId(id)}/cancel/`).then(r => r.data);
@@ -1710,7 +1735,7 @@ export const CampusDatabase = {
   getClearances, saveClearances, addClearance, updateClearance, deleteClearance, updateClearanceStage,
 
   // Facility Bookings
-  getFacilityBookings, saveFacilityBookings, addFacilityBooking, updateFacilityBooking, deleteFacilityBooking, getFacilities, approveFacilityBooking, rejectFacilityBooking, cancelFacilityBooking,
+  getFacilityBookings, saveFacilityBookings, addFacilityBooking, updateFacilityBooking, deleteFacilityBooking, getFacilities, createFacility, updateFacility, deleteFacility, approveFacilityBooking, rejectFacilityBooking, cancelFacilityBooking,
 
   // Campus Alerts
   getCampusAlerts, saveCampusAlerts, addCampusAlert, updateCampusAlert, deleteCampusAlert,

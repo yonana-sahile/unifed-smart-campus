@@ -1,582 +1,579 @@
-// src/components/FacilitiesTab.tsx
-import { useEffect, useMemo, useState } from "react";
-import { motion, AnimatePresence } from "motion/react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { AnimatePresence, motion } from "motion/react";
 import {
-  Cpu, Calendar, Clock, Plus, X, Check, AlertTriangle, RefreshCw,
-  MapPin, Users as UsersIcon, Search,
+  AlertTriangle, Building2, Check, Layers, Loader2, MoreHorizontal, Plus, RefreshCw, Search, Trash2, X,
 } from "lucide-react";
 import type { User } from "../types";
-import {
-  listFacilities, listBookings, createBooking, cancelBooking,
-  mockNotice, isMock,
-  type Facility, type Booking,
-} from "../services/facilities";
+import { createFacility, deleteFacility, listFacilities, updateFacility, type Facility } from "../services/facilities";
 
-type Props = { user: User; pushToast: (t: any) => void };
+type Props = {
+  user: User;
+  pushToast: (toast: { type: "success" | "error"; title: string; message?: string }) => void;
+};
+type FacilityType = "LAB" | "LECTURE_HALL";
+type FacilityForm = {
+  name: string;
+  blockNumber: string;
+  floorNumber: string;
+  capacity: string;
+  apparatus: string;
+  campus: string;
+  facilityType: FacilityType;
+};
 
-function facilityKindLabel(kind: Facility["kind"]): string {
-  switch (kind) {
-    case "LAB": return "Lab";
-    case "LECTURE_HALL": return "Lecture Hall";
-    case "SEMINAR_ROOM": return "Seminar Room";
-  }
+const EMPTY_FORM: FacilityForm = {
+  name: "",
+  blockNumber: "",
+  floorNumber: "",
+  capacity: "",
+  apparatus: "",
+  campus: "Tulu Awulia (Main)",
+  facilityType: "LAB",
+};
+
+type MenuPosition = { facilityId: string; top: number; right: number };
+
+function facilityTypeLabel(type: string): string {
+  return type === "LECTURE_HALL" ? "Lecture Hall" : type === "LAB" ? "Laboratory" : type.replaceAll("_", " ");
 }
 
-function formatDateTime(iso: string): string {
-  return new Date(iso).toLocaleString("en-US", {
-    month: "short", day: "numeric",
-    hour: "numeric", minute: "2-digit",
-  });
+function statusFor(facility: Facility): "MAINTENANCE" | "ACTIVE" | "INACTIVE" {
+  if (facility.maintenanceUntil && new Date(facility.maintenanceUntil).getTime() > Date.now()) return "MAINTENANCE";
+  return facility.isActive ? "ACTIVE" : "INACTIVE";
 }
 
-function toLocalInputValue(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-export function FacilitiesTab({ user, pushToast }: Props) {
+export function FacilitiesTab({ pushToast }: Props) {
   const [facilities, setFacilities] = useState<Facility[]>([]);
-  const [bookings, setBookings] = useState<Booking[]>([]);
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState("");
-  const [bookingFacility, setBookingFacility] = useState<Facility | null>(null);
-  const [cancellingBooking, setCancellingBooking] = useState<Booking | null>(null);
+  const [showFacilityModal, setShowFacilityModal] = useState(false);
+  const [editingFacility, setEditingFacility] = useState<Facility | null>(null);
+  const [form, setForm] = useState<FacilityForm>(EMPTY_FORM);
   const [error, setError] = useState<string | null>(null);
+  const [openMenu, setOpenMenu] = useState<MenuPosition | null>(null);
+  const [confirmingDelete, setConfirmingDelete] = useState<Facility | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const menuAnchorRef = useRef<HTMLButtonElement | null>(null);
+  const menuElementRef = useRef<HTMLDivElement | null>(null);
 
   const refresh = async () => {
     setLoading(true);
     setError(null);
     try {
       setFacilities(await listFacilities());
-      setBookings(await listBookings());
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Could not load facilities. Browser storage may be unavailable."
-      );
+      const message = err instanceof Error ? err.message : "Could not load facilities.";
+      setError(message);
+      pushToast({ type: "error", title: "Facilities unavailable", message });
     } finally {
       setLoading(false);
     }
   };
 
-  useEffect(() => { refresh(); }, []);
-
-  // E: re-evaluate occupancy every 60s without a full reload.
-  // We don't re-fetch storage — just nudge React to recompute time-based
-  // derived state. The render-time checks in each card re-read Date.now().
-  const [, forceTick] = useState(0);
   useEffect(() => {
-    const id = setInterval(() => {
-      forceTick((n) => n + 1);
-    }, 60_000);
-    return () => clearInterval(id);
+    let mounted = true;
+    const loadInitialFacilities = async () => {
+      try {
+        const loadedFacilities = await listFacilities();
+        if (mounted) setFacilities(loadedFacilities);
+      } catch (err) {
+        if (mounted) setError(err instanceof Error ? err.message : "Could not load facilities.");
+      } finally {
+        if (mounted) setLoading(false);
+      }
+    };
+    void loadInitialFacilities();
+    return () => { mounted = false; };
   }, []);
 
-  const notice = mockNotice();
-
-  const confirmedBookings = useMemo(
-    () => bookings.filter((b) => b.status === "CONFIRMED"),
-    [bookings]
-  );
-
-  const upcomingBookings = useMemo(
-    () =>
-      [...confirmedBookings]
-        .filter((b) => new Date(b.endsAt).getTime() >= Date.now() - 60_000)
-        .sort((a, b) => new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime()),
-    [confirmedBookings]
-  );
-
-  const bookingsByFacility = useMemo(() => {
-    const map = new Map<string, Booking[]>();
-    upcomingBookings.forEach((b) => {
-      const list = map.get(b.facilityId) ?? [];
-      list.push(b);
-      map.set(b.facilityId, list);
-    });
-    return map;
-  }, [upcomingBookings]);
+  const openMenuId = openMenu?.facilityId;
+  useEffect(() => {
+    if (!openMenuId) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (menuElementRef.current?.contains(target) || menuAnchorRef.current?.contains(target)) return;
+      setOpenMenu(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpenMenu(null);
+    };
+    const updateMenuPosition = () => {
+      const anchor = menuAnchorRef.current;
+      if (!anchor) {
+        setOpenMenu(null);
+        return;
+      }
+      const rect = anchor.getBoundingClientRect();
+      const menuHeight = 94;
+      const top = rect.bottom + menuHeight <= window.innerHeight
+        ? rect.bottom + 6
+        : Math.max(8, rect.top - menuHeight - 6);
+      setOpenMenu((current) => current
+        ? { ...current, top, right: Math.max(8, window.innerWidth - rect.right) }
+        : current);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("resize", updateMenuPosition);
+    window.addEventListener("scroll", updateMenuPosition, true);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("resize", updateMenuPosition);
+      window.removeEventListener("scroll", updateMenuPosition, true);
+    };
+  }, [openMenuId]);
 
   const filteredFacilities = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return facilities;
-    return facilities.filter(
-      (f) =>
-        f.name.toLowerCase().includes(q) ||
-        f.location.toLowerCase().includes(q) ||
-        facilityKindLabel(f.kind).toLowerCase().includes(q)
-    );
+    const query = search.trim().toLowerCase();
+    if (!query) return facilities;
+    return facilities.filter((facility) => [
+      facility.name,
+      facility.blockNumber,
+      String(facility.floorNumber ?? ""),
+      ...facility.apparatus,
+    ].some((value) => value.toLowerCase().includes(query)));
   }, [facilities, search]);
 
-  const handleConfirm = async (input: {
-    facilityId: string; title: string; startsAt: string; endsAt: string;
-  }) => {
-    const result = await createBooking({
-      ...input,
-      requesterName: user.fullName,
+  const updateForm = <K extends keyof FacilityForm,>(key: K, value: FacilityForm[K]) => {
+    setForm((current) => ({ ...current, [key]: value }));
+  };
+
+  const openAddForm = () => {
+    setEditingFacility(null);
+    setForm(EMPTY_FORM);
+    setShowFacilityModal(true);
+  };
+
+  const openEditForm = (facility: Facility) => {
+    setEditingFacility(facility);
+    setForm({
+      name: facility.name,
+      blockNumber: facility.blockNumber,
+      floorNumber: facility.floorNumber === null ? "" : String(facility.floorNumber),
+      capacity: String(facility.capacity),
+      apparatus: facility.apparatus.join(", "),
+      campus: facility.campus || "Tulu Awulia (Main)",
+      facilityType: facility.facilityType === "LECTURE_HALL" ? "LECTURE_HALL" : "LAB",
     });
-    if (!result.ok) {
-      pushToast({ type: "error", title: "Booking rejected", message: result.error });
+    setShowFacilityModal(true);
+  };
+
+  const openRowMenu = (facility: Facility, button: HTMLButtonElement) => {
+    if (openMenu?.facilityId === facility.id) {
+      setOpenMenu(null);
       return;
     }
-    pushToast({
-      type: "success", title: "Booking confirmed",
-      message: `${input.title} · ${formatDateTime(input.startsAt)}`,
+    menuAnchorRef.current = button;
+    const rect = button.getBoundingClientRect();
+    const menuHeight = 94;
+    const top = rect.bottom + menuHeight <= window.innerHeight
+      ? rect.bottom + 6
+      : Math.max(8, rect.top - menuHeight - 6);
+    setOpenMenu({
+      facilityId: facility.id,
+      top,
+      right: Math.max(8, window.innerWidth - rect.right),
     });
-    setBookingFacility(null);
-    refresh();
   };
 
-  const handleCancel = (booking: Booking) => {
-    setCancellingBooking(booking);
+  const handleSave = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const capacity = Number(form.capacity);
+    const floorNumber = Number(form.floorNumber);
+    if (!form.name.trim() || !form.blockNumber.trim()
+      || !form.capacity.trim() || !form.floorNumber.trim()
+      || !Number.isInteger(capacity) || capacity < 1
+      || !Number.isInteger(floorNumber) || floorNumber < 0 || floorNumber > 32767) {
+      pushToast({ type: "error", title: "Check facility details", message: "Enter a name and block, a positive whole-number capacity, and a floor from 0 to 32767." });
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const input = {
+        facilityCode: editingFacility?.facilityCode
+          || `FAC-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`.slice(0, 20),
+        name: form.name.trim(),
+        campus: form.campus,
+        facilityType: form.facilityType,
+        blockNumber: form.blockNumber.trim(),
+        floorNumber,
+        capacity,
+        apparatus: form.apparatus.split(/[,\n;]/).map((item) => item.trim()).filter(Boolean),
+      };
+      if (editingFacility) await updateFacility(editingFacility.id, input);
+      else await createFacility(input);
+      setForm(EMPTY_FORM);
+      setShowFacilityModal(false);
+      pushToast({
+        type: "success",
+        title: editingFacility ? "Facility updated" : "Facility added",
+        message: `${form.name.trim()} ${editingFacility ? "was updated in" : "is now in"} the facility registry.`,
+      });
+      await refresh();
+    } catch (err) {
+      const responseData = (err as { response?: { data?: unknown } })?.response?.data;
+      const message = responseData
+        ? JSON.stringify(responseData)
+        : err instanceof Error ? err.message : "Could not add this facility.";
+      pushToast({
+        type: "error",
+        title: editingFacility ? "Facility could not be updated" : "Facility could not be added",
+        message,
+      });
+    } finally {
+      setSaving(false);
+    }
   };
 
-  const confirmCancel = async () => {
-    if (!cancellingBooking) return;
-    await cancelBooking(cancellingBooking.id);
-    pushToast({
-      type: "success", title: "Booking cancelled",
-      message: cancellingBooking.title,
-    });
-    setCancellingBooking(null);
-    refresh();
+  const handleDelete = async () => {
+    if (!confirmingDelete) return;
+    const facility = confirmingDelete;
+    setDeletingId(facility.id);
+    try {
+      await deleteFacility(facility.id);
+      setConfirmingDelete(null);
+      pushToast({ type: "success", title: "Facility deleted", message: `${facility.name} was removed from the registry.` });
+      await refresh();
+    } catch (err) {
+      const responseData = (err as { response?: { data?: unknown } })?.response?.data;
+      pushToast({
+        type: "error",
+        title: "Facility could not be deleted",
+        message: responseData ? JSON.stringify(responseData) : err instanceof Error ? err.message : "Could not delete this facility.",
+      });
+    } finally {
+      setDeletingId(null);
+    }
   };
+
   return (
     <motion.div
       key="facilities"
-      initial={{ opacity: 0, y: 15 }} animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -15 }} transition={{ duration: 0.35 }}
+      initial={{ opacity: 0, y: 15 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: -15 }}
+      transition={{ duration: 0.35 }}
       className="space-y-5"
     >
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h2 className="text-2xl font-display font-bold text-slate-900">Lab & Hall Bookings</h2>
-          <p className="text-sm text-slate-500">
-            {facilities.length} facilities · {upcomingBookings.length} upcoming booking{upcomingBookings.length !== 1 ? "s" : ""}
-          </p>
+          <h2 className="text-2xl font-display font-bold text-slate-900">Lab &amp; Hall Facilities</h2>
+          <p className="text-sm text-slate-500">{facilities.length} facilities in the department registry</p>
         </div>
-        <button
-          onClick={refresh}
-          disabled={loading}
-          className="inline-flex items-center space-x-2 px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:border-primary/40 hover:text-primary hover:shadow-sm transition disabled:opacity-50"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
-          <span>{loading ? "Loading…" : "Refresh"}</span>
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={openAddForm}
+            className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-primary-dark"
+          >
+            <Plus className="h-4 w-4" />
+            Add Lab / Hall
+          </button>
+          <button
+            type="button"
+            onClick={() => void refresh()}
+            disabled={loading}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-600 transition hover:border-primary/40 hover:text-primary disabled:opacity-50"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
-      {notice && (
-        <div className="rounded-2xl border border-amber-200 bg-amber-50/80 p-4 flex items-start space-x-3">
-          <div className="w-9 h-9 rounded-lg bg-amber-500/15 border border-amber-300/60 flex items-center justify-center shrink-0">
-            <AlertTriangle className="w-4 h-4 text-amber-600" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-xs font-bold text-amber-900">Local mode</p>
-            <p className="text-[11px] text-amber-700 mt-0.5">{notice}</p>
-          </div>
-        </div>
-      )}
-
       <div className="relative">
-        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+        <Search className="absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
         <input
+          type="search"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search by name, location, or type…"
-          className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
+          onChange={(event) => setSearch(event.target.value)}
+          placeholder="Search by name, block, floor, or apparatus…"
+          aria-label="Search facilities by name, block number, floor number, or apparatus"
+          className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-10 pr-4 text-sm text-slate-700 outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20"
         />
       </div>
 
-      {error ? (
-        <div className="rounded-2xl border border-red-200 bg-red-50/80 p-6 flex items-start space-x-3">
-          <div className="w-9 h-9 rounded-lg bg-red-500/15 border border-red-300/60 flex items-center justify-center shrink-0">
-            <AlertTriangle className="w-4 h-4 text-red-600" />
-          </div>
+      {error && (
+        <div className="flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/80 p-4">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
           <div className="min-w-0 flex-1">
             <p className="text-xs font-bold text-red-900">Could not load facilities</p>
-            <p className="text-[11px] text-red-700 mt-0.5">{error}</p>
-            <button
-              onClick={refresh}
-              className="mt-2 inline-flex items-center space-x-1 text-[11px] font-bold text-red-700 hover:underline"
-            >
-              <RefreshCw className="w-3 h-3" /><span>Try again</span>
+            <p className="mt-0.5 text-[11px] text-red-700">{error}</p>
+            <button type="button" onClick={() => void refresh()} className="mt-2 text-[11px] font-bold text-red-700 hover:underline">
+              Try again
             </button>
           </div>
         </div>
-      ) : loading ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {[0, 1, 2, 3, 4].map((i) => (
-            <div key={i} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
-              <div className="h-5 w-40 bg-slate-200/70 rounded-md animate-pulse" />
-              <div className="h-3 w-24 bg-slate-200/70 rounded-md animate-pulse" />
-              <div className="h-2.5 w-full bg-slate-200/70 rounded-md animate-pulse" />
-            </div>
-          ))}
-        </div>
-      ) : filteredFacilities.length === 0 ? (
-        <div className="text-center py-16 text-slate-400 text-sm">
-          No facilities match your search.
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {filteredFacilities.map((f) => {
-            const list = bookingsByFacility.get(f.id) ?? [];
-            const next = list[0];
-            const nowMs = Date.now();
-            const currentlyOccupied = list.some((b) => {
-              const start = new Date(b.startsAt).getTime();
-              const end = new Date(b.endsAt).getTime();
-              return start <= nowMs && end > nowMs;
-            });
-            const underMaintenance =
-              f.maintenanceUntil != null &&
-              new Date(f.maintenanceUntil).getTime() > Date.now();
-            const statusKind: "maintenance" | "in-use" | "booked" | "available" =
-              underMaintenance
-                ? "maintenance"
-                : currentlyOccupied
-                ? "in-use"
-                : list.length > 0
-                ? "booked"
-                : "available";
-            return (
-              <motion.div
-                key={f.id}
-                initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}
-                className="bg-white rounded-2xl border border-slate-200 hover:border-primary/40 hover:shadow-lg transition p-5 space-y-3"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center space-x-2">
-                      <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-violet-500 to-indigo-600 flex items-center justify-center shrink-0">
-                        <Cpu className="w-4 h-4 text-white" />
-                      </div>
-                      <div className="min-w-0">
-                        <h3 className="font-display font-bold text-slate-900 truncate">{f.name}</h3>
-                        <p className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                          {facilityKindLabel(f.kind)}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                  <span
-                    className={`shrink-0 text-[10px] font-mono font-bold px-2 py-1 rounded-lg border ${
-                      statusKind === "maintenance"
-                        ? "bg-slate-100 text-slate-700 border-slate-300"
-                        : statusKind === "in-use"
-                        ? "bg-red-50 text-red-700 border-red-200"
-                        : statusKind === "booked"
-                        ? "bg-amber-50 text-amber-700 border-amber-200"
-                        : "bg-emerald-50 text-emerald-700 border-emerald-200"
-                    }`}
-                  >
-                    {statusKind === "maintenance"
-                      ? "MAINTENANCE"
-                      : statusKind === "in-use"
-                      ? "IN USE"
-                      : statusKind === "booked"
-                      ? "BOOKED"
-                      : "AVAILABLE"}
-                  </span>
-                </div>
-
-                <div className="flex items-center space-x-4 text-[11px] text-slate-500 font-mono">
-                  <span className="flex items-center space-x-1">
-                    <MapPin className="w-3 h-3" /><span>{f.location}</span>
-                  </span>
-                  <span className="flex items-center space-x-1">
-                    <UsersIcon className="w-3 h-3" /><span>{f.capacity} seats</span>
-                  </span>
-                </div>
-
-                {next && (
-                  <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-100 text-[11px]">
-                    <p className="font-semibold text-slate-700 truncate">{next.title}</p>
-                    <p className="font-mono text-slate-400 mt-0.5">
-                      {formatDateTime(next.startsAt)} → {formatDateTime(next.endsAt)}
-                    </p>
-                  </div>
-                )}
-
-                {underMaintenance && f.maintenanceReason && (
-                  <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px]">
-                    <p className="font-semibold text-slate-700">Under maintenance</p>
-                    <p className="text-slate-500 mt-0.5">{f.maintenanceReason}</p>
-                    <p className="font-mono text-slate-400 mt-0.5">
-                      Until {new Date(f.maintenanceUntil!).toLocaleDateString()}
-                    </p>
-                  </div>
-                )}
-
-                <div className="flex items-center justify-between pt-1">
-                  <span className="text-[10px] font-mono text-slate-400">
-                    {list.length} upcoming
-                  </span>
-                  {underMaintenance ? (
-                    <span className="inline-flex items-center space-x-1 text-[11px] font-mono font-bold text-slate-400">
-                      <AlertTriangle className="w-3 h-3" /><span>Unavailable</span>
-                    </span>
-                  ) : (
-                    <button
-                      onClick={() => setBookingFacility(f)}
-                      className="inline-flex items-center space-x-1 text-[11px] font-bold text-primary hover:underline"
-                    >
-                      <Plus className="w-3 h-3" /><span>Book</span>
-                    </button>
-                  )}
-                </div>
-              </motion.div>
-            );
-          })}
-        </div>
       )}
 
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-3">
-        <div className="flex items-center space-x-2">
-          <Calendar className="w-5 h-5 text-primary" />
-          <h3 className="font-display font-bold text-slate-900">Upcoming bookings</h3>
-        </div>
-        {upcomingBookings.length === 0 ? (
-          <p className="text-sm text-slate-400 py-6 text-center">No upcoming bookings.</p>
+      <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+        {loading ? (
+          <div className="space-y-3 p-5">
+            {[0, 1, 2].map((row) => <div key={row} className="h-10 animate-pulse rounded-lg bg-slate-100" />)}
+          </div>
+        ) : filteredFacilities.length === 0 ? (
+          <div className="px-4 py-14 text-center">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-slate-100 text-slate-500">
+              <Building2 className="h-5 w-5" />
+            </div>
+            <p className="mt-3 text-sm font-semibold text-slate-700">
+              {facilities.length === 0 ? "No labs or halls registered yet" : "No facilities match your search"}
+            </p>
+            <p className="mt-1 text-xs text-slate-500">
+              {facilities.length === 0 ? "Add a facility to start your department registry." : "Try searching by a different name, block, floor, or apparatus."}
+            </p>
+          </div>
         ) : (
-          <div className="space-y-2">
-            {upcomingBookings.map((b) => {
-              const f = facilities.find((x) => x.id === b.facilityId);
-              return (
-                <div key={b.id} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-100">
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold text-slate-800 truncate">{b.title}</p>
-                    <p className="text-[11px] font-mono text-slate-400 mt-0.5">
-                      {f?.name ?? "Unknown facility"} · {formatDateTime(b.startsAt)} → {formatDateTime(b.endsAt)}
-                    </p>
-                    <p className="text-[10px] font-mono text-slate-400 mt-0.5">by {b.requesterName}</p>
-                  </div>
-                  {(() => {
-                    const isOwn = b.requesterName === user.fullName;
-                    const canCancel = isOwn || user.role === "DEPARTMENT_HEAD";
-                    return canCancel ? (
-                      <button
-                        onClick={() => handleCancel(b)}
-                        className="shrink-0 text-[11px] font-bold text-slate-400 hover:text-red-500 transition"
-                      >
-                        Cancel
-                      </button>
-                    ) : (
-                      <span
-                        className="shrink-0 text-[10px] font-mono text-slate-400"
-                        title="Only the requester or department head can cancel"
-                      >
-                        {b.requesterName.split(" ")[0]}
-                      </span>
-                    );
-                  })()}
-                </div>
-              );
-            })}
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[880px] border-collapse text-left text-sm">
+              <thead className="bg-slate-50 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                <tr>
+                  <th scope="col" className="px-4 py-3">Name</th>
+                  <th scope="col" className="px-4 py-3">Block No</th>
+                  <th scope="col" className="px-4 py-3">Floor Number</th>
+                  <th scope="col" className="px-4 py-3 text-right">Seat Number</th>
+                  <th scope="col" className="px-4 py-3">Apparatus</th>
+                  <th scope="col" className="px-4 py-3">Status</th>
+                  <th scope="col" className="px-4 py-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredFacilities.map((facility) => {
+                  const status = statusFor(facility);
+                  const statusClass = status === "ACTIVE"
+                    ? "bg-emerald-100 text-emerald-800"
+                    : status === "MAINTENANCE"
+                    ? "bg-amber-100 text-amber-800"
+                    : "bg-slate-100 text-slate-600";
+                  return (
+                    <tr key={facility.id} className="align-middle transition-colors hover:bg-slate-50/70">
+                      <td className="px-4 py-3.5">
+                        <div className="font-semibold text-slate-800">{facility.name || "Unnamed facility"}</div>
+                        <div className="mt-0.5 text-[10px] font-medium text-slate-400">
+                          {facilityTypeLabel(facility.kind)}{facility.campus ? ` · ${facility.campus}` : ""}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5 text-slate-700">{facility.blockNumber || "—"}</td>
+                      <td className="px-4 py-3.5 tabular-nums text-slate-700">{facility.floorNumber ?? "—"}</td>
+                      <td className="px-4 py-3.5 text-right font-semibold tabular-nums text-slate-700">{facility.capacity}</td>
+                      <td className="max-w-sm px-4 py-3">
+                        {facility.apparatus.length ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {facility.apparatus.map((item, index) => (
+                              <span key={`${item}-${index}`} className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                                {item}
+                              </span>
+                            ))}
+                          </div>
+                        ) : <span className="text-slate-400">—</span>}
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <span className={`inline-flex rounded-full px-2.5 py-1 text-[10px] font-bold ${statusClass}`}>{status}</span>
+                      </td>
+                      <td className="px-4 py-3.5 text-right">
+                        <button
+                          type="button"
+                          aria-label="Row actions"
+                          aria-haspopup="menu"
+                          aria-expanded={openMenu?.facilityId === facility.id}
+                          onClick={(event) => openRowMenu(facility, event.currentTarget)}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-slate-500 transition hover:border-slate-200 hover:bg-white hover:text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary/30"
+                        >
+                          <MoreHorizontal className="h-5 w-5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
-      </div>
+      </section>
+
+      {openMenu && typeof document !== "undefined" && createPortal(
+        <div
+          ref={menuElementRef}
+          role="menu"
+          aria-label="Facility row actions"
+          style={{ position: "fixed", top: openMenu.top, right: openMenu.right, zIndex: 80 }}
+          className="w-40 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl shadow-slate-900/10"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const facility = facilities.find((item) => item.id === openMenu.facilityId);
+              setOpenMenu(null);
+              if (facility) openEditForm(facility);
+            }}
+            className="flex w-full items-center rounded-lg px-3 py-2 text-left text-xs font-semibold text-slate-700 transition hover:bg-slate-50 hover:text-slate-950"
+          >
+            Edit
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const facility = facilities.find((item) => item.id === openMenu.facilityId);
+              setOpenMenu(null);
+              if (facility) setConfirmingDelete(facility);
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Delete
+          </button>
+        </div>,
+        document.body,
+      )}
 
       <AnimatePresence>
-        {bookingFacility && (
-          <BookingModal
-            facility={bookingFacility}
-            onClose={() => setBookingFacility(null)}
-            onConfirm={handleConfirm}
-          />
+        {showFacilityModal && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+            <motion.button
+              type="button"
+              aria-label="Close add facility form"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowFacilityModal(false)}
+              className="fixed inset-0 cursor-default bg-slate-950/60 backdrop-blur-sm"
+            />
+            <motion.section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="add-facility-title"
+              initial={{ opacity: 0, y: 12, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 12, scale: 0.98 }}
+              className="relative max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl"
+            >
+              <div className="flex items-start justify-between border-b border-slate-100 p-5 sm:p-6">
+                <div>
+                  <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-primary">Department facility registry</p>
+                  <h3 id="add-facility-title" className="mt-1 text-lg font-bold text-slate-900">
+                    {editingFacility ? "Edit Lab / Hall" : "Add Lab / Hall"}
+                  </h3>
+                  <p className="mt-1 text-xs text-slate-500">
+                    {editingFacility ? "Update the facility details in the live registry." : "Enter facility details to save them to the live registry."}
+                  </p>
+                </div>
+                <button type="button" onClick={() => setShowFacilityModal(false)} aria-label="Close" className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <form onSubmit={handleSave} className="space-y-4 p-5 sm:p-6">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Lab / Hall Name <span className="text-rose-600">*</span>
+                  <input required maxLength={100} value={form.name} onChange={(event) => updateForm("name", event.target.value)}
+                    placeholder="e.g. Software Engineering Lab"
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm font-normal text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20" />
+                </label>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Block No <span className="text-rose-600">*</span>
+                    <input required maxLength={100} value={form.blockNumber} onChange={(event) => updateForm("blockNumber", event.target.value)}
+                      placeholder="e.g. Block A"
+                      className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm font-normal text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20" />
+                  </label>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Floor Number <span className="text-rose-600">*</span>
+                    <input required type="number" min={0} max={32767} step={1} value={form.floorNumber} onChange={(event) => updateForm("floorNumber", event.target.value)}
+                      className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm font-normal text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20" />
+                  </label>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Seat Number / Capacity <span className="text-rose-600">*</span>
+                    <input required type="number" min={1} step={1} value={form.capacity} onChange={(event) => updateForm("capacity", event.target.value)}
+                      className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm font-normal text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20" />
+                  </label>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Campus <span className="text-rose-600">*</span>
+                    <select required value={form.campus} onChange={(event) => updateForm("campus", event.target.value)}
+                      className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm font-normal text-slate-800 outline-none focus:border-primary">
+                      <option value="Tulu Awulia (Main)">Tulu Awulia (Main)</option>
+                      <option value="Masha Campus">Masha Campus</option>
+                    </select>
+                  </label>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Facility Type <span className="text-rose-600">*</span>
+                    <select required value={form.facilityType} onChange={(event) => updateForm("facilityType", event.target.value === "LECTURE_HALL" ? "LECTURE_HALL" : "LAB")}
+                      className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm font-normal text-slate-800 outline-none focus:border-primary">
+                      <option value="LAB">Lab</option>
+                      <option value="LECTURE_HALL">Hall</option>
+                    </select>
+                  </label>
+                  <div className="flex items-end gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+                    <Layers className="h-4 w-4 shrink-0 text-slate-400" />
+                    <span>Block and floor details are searchable from the registry.</span>
+                  </div>
+                </div>
+                <label className="block text-xs font-semibold text-slate-700">
+                  Apparatus / Equipment
+                  <textarea rows={3} value={form.apparatus} onChange={(event) => updateForm("apparatus", event.target.value)}
+                    placeholder="PCs, Projector, Oscilloscopes"
+                    className="mt-1.5 w-full resize-y rounded-lg border border-slate-200 px-3 py-2.5 text-sm font-normal text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20" />
+                  <span className="mt-1 block text-[10px] font-normal text-slate-500">Separate items with commas or new lines.</span>
+                </label>
+                <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
+                  <button type="button" onClick={() => setShowFacilityModal(false)} disabled={saving}
+                    className="rounded-lg border border-slate-200 px-4 py-2.5 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50">
+                    Cancel
+                  </button>
+                  <button type="submit" disabled={saving}
+                    className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-xs font-bold text-white transition hover:bg-primary-dark disabled:opacity-60">
+                    {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+                    {saving ? "Saving…" : editingFacility ? "Save Changes" : "Save Facility"}
+                  </button>
+                </div>
+              </form>
+            </motion.section>
+          </div>
         )}
-        {cancellingBooking && (
-          <CancelConfirmModal
-            booking={cancellingBooking}
-            onClose={() => setCancellingBooking(null)}
-            onConfirm={confirmCancel}
-          />
+        {confirmingDelete && (
+          <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
+            <motion.button
+              type="button"
+              aria-label="Close delete confirmation"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setConfirmingDelete(null)}
+              className="fixed inset-0 cursor-default bg-slate-950/60 backdrop-blur-sm"
+            />
+            <motion.section
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="delete-facility-title"
+              initial={{ opacity: 0, y: 12, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 12, scale: 0.98 }}
+              className="relative w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl"
+            >
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-rose-50 text-rose-600">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <h3 id="delete-facility-title" className="mt-4 text-base font-bold text-slate-900">Delete this facility?</h3>
+              <p className="mt-1 text-sm text-slate-600">{confirmingDelete.name} will be removed from the facility registry.</p>
+              <div className="mt-5 flex justify-end gap-2">
+                <button type="button" disabled={Boolean(deletingId)} onClick={() => setConfirmingDelete(null)}
+                  className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50">
+                  Cancel
+                </button>
+                <button type="button" disabled={Boolean(deletingId)} onClick={() => void handleDelete()}
+                  className="inline-flex items-center gap-2 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-rose-700 disabled:opacity-60">
+                  {deletingId ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                  {deletingId ? "Deleting…" : "Delete facility"}
+                </button>
+              </div>
+            </motion.section>
+          </div>
         )}
       </AnimatePresence>
     </motion.div>
-  );
-}
-
-function BookingModal({
-  facility, onClose, onConfirm,
-}: {
-  facility: Facility;
-  onClose: () => void;
-  onConfirm: (input: { facilityId: string; title: string; startsAt: string; endsAt: string }) => void;
-}) {
-  const now = new Date();
-  const defaultStart = new Date(now.getTime() + 60 * 60 * 1000);
-  defaultStart.setMinutes(0, 0, 0);
-  const defaultEnd = new Date(defaultStart.getTime() + 60 * 60 * 1000);
-
-  const [title, setTitle] = useState("");
-  const [startsAt, setStartsAt] = useState(toLocalInputValue(defaultStart));
-  const [endsAt, setEndsAt] = useState(toLocalInputValue(defaultEnd));
-
-  const startTime = new Date(startsAt).getTime();
-  const endTime = new Date(endsAt).getTime();
-
-  const startValid = Number.isFinite(startTime) && startTime > Date.now();
-  const endValid = Number.isFinite(endTime) && endTime > startTime;
-  const ready =
-    title.trim().length > 0 &&
-    Boolean(startsAt) &&
-    Boolean(endsAt) &&
-    startValid &&
-    endValid;
-
-  return (
-    <div className="fixed inset-0 z-[58] flex items-center justify-center p-4">
-      <motion.div
-        initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-        onClick={onClose}
-        className="fixed inset-0 bg-slate-950/70 backdrop-blur-md"
-      />
-      <motion.div
-        initial={{ opacity: 0, scale: 0.94, y: 20 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.94, y: 20 }}
-        transition={{ type: "spring", damping: 26, stiffness: 320 }}
-        className="relative bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden"
-      >
-        <div className="p-5 border-b border-slate-100 flex items-start justify-between gap-3">
-          <div>
-            <span className="text-[10px] font-mono font-bold text-primary tracking-wider">NEW BOOKING</span>
-            <h3 className="font-display font-bold text-lg mt-1 text-slate-900 truncate">{facility.name}</h3>
-            <p className="text-[11px] font-mono text-slate-400">{facility.location}</p>
-          </div>
-          <button
-            onClick={onClose}
-            className="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-500"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <div className="p-5 space-y-4">
-          <div className="space-y-1.5">
-            <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Purpose</label>
-            <input
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. SE-301 lecture, team demo…"
-              className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-            />
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center space-x-1">
-                <Clock className="w-3 h-3" /><span>Start</span>
-              </label>
-              <input
-                type="datetime-local"
-                value={startsAt}
-                onChange={(e) => setStartsAt(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center space-x-1">
-                <Clock className="w-3 h-3" /><span>End</span>
-              </label>
-              <input
-                type="datetime-local"
-                value={endsAt}
-                onChange={(e) => setEndsAt(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-              />
-            </div>
-          </div>
-
-          {startsAt && endsAt && !startValid && (
-            <p className="text-[11px] text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
-              Start time must be in the future.
-            </p>
-          )}
-          {startsAt && endsAt && startValid && !endValid && (
-            <p className="text-[11px] text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
-              End time must be after the start time.
-            </p>
-          )}
-        </div>
-
-        <div className="p-5 border-t border-slate-100 flex space-x-3">
-          <button
-            onClick={onClose}
-            className="flex-1 py-2.5 rounded-xl border border-slate-200 text-sm font-bold text-slate-600 hover:bg-slate-50 transition"
-          >
-            Cancel
-          </button>
-          <button
-            disabled={!ready}
-            onClick={() => onConfirm({
-              facilityId: facility.id,
-              title,
-              startsAt: new Date(startsAt).toISOString(),
-              endsAt: new Date(endsAt).toISOString(),
-            })}
-            className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-primary to-indigo-600 text-white text-sm font-bold shadow-lg shadow-primary/30 disabled:opacity-50 disabled:shadow-none flex items-center justify-center space-x-2"
-          >
-            <Check className="w-4 h-4" /><span>Confirm</span>
-          </button>
-        </div>
-      </motion.div>
-    </div>
-  );
-}
-function CancelConfirmModal({
-  booking, onClose, onConfirm,
-}: {
-  booking: Booking;
-  onClose: () => void;
-  onConfirm: () => void;
-}) {
-  return (
-    <div className="fixed inset-0 z-[58] flex items-center justify-center p-4">
-      <motion.div
-        initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-        onClick={onClose}
-        className="fixed inset-0 bg-slate-950/70 backdrop-blur-md"
-      />
-      <motion.div
-        initial={{ opacity: 0, scale: 0.94, y: 20 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.94, y: 20 }}
-        transition={{ type: "spring", damping: 26, stiffness: 320 }}
-        className="relative bg-white w-full max-w-sm rounded-3xl shadow-2xl overflow-hidden"
-      >
-        <div className="p-6 space-y-3">
-          <div className="w-11 h-11 rounded-xl bg-red-50 border border-red-200 flex items-center justify-center">
-            <AlertTriangle className="w-5 h-5 text-red-600" />
-          </div>
-          <div>
-            <h3 className="font-display font-bold text-slate-900">Cancel this booking?</h3>
-            <p className="text-sm text-slate-500 mt-1 truncate">{booking.title}</p>
-            <p className="text-[11px] font-mono text-slate-400 mt-0.5">
-              {formatDateTime(booking.startsAt)} → {formatDateTime(booking.endsAt)}
-            </p>
-          </div>
-          <p className="text-[11px] text-slate-500">
-            This cannot be undone. The facility will be released for other bookings.
-          </p>
-        </div>
-        <div className="p-5 border-t border-slate-100 flex space-x-3">
-          <button
-            onClick={onClose}
-            className="flex-1 py-2.5 rounded-xl border border-slate-200 text-sm font-bold text-slate-600 hover:bg-slate-50 transition"
-          >
-            Keep booking
-          </button>
-          <button
-            onClick={onConfirm}
-            className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-red-500 to-rose-600 text-white text-sm font-bold shadow-lg shadow-red-500/30"
-          >
-            Cancel booking
-          </button>
-        </div>
-      </motion.div>
-    </div>
   );
 }

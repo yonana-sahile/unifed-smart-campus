@@ -6,16 +6,15 @@ import {
   getFacilityBookings,
   addFacilityBooking,
   cancelFacilityBooking,
+  createFacility as createFacilityRequest,
+  updateFacility as updateFacilityRequest,
+  deleteFacility as deleteFacilityRequest,
 } from './api';
+import type { CampusFacility, CreateCampusFacilityInput } from '../types';
 
-export type Facility = {
-  id: string;
-  name: string;
+export type Facility = CampusFacility & {
   kind: "LAB" | "LECTURE_HALL" | "SEMINAR_ROOM";
   location: string;
-  capacity: number;
-  maintenanceUntil?: string;
-  maintenanceReason?: string;
 };
 
 export type Booking = {
@@ -48,15 +47,35 @@ const KIND_MAP: Record<string, Facility["kind"]> = {
 };
 
 function toFacility(raw: any): Facility {
-  const loc = [raw.building, raw.room_number].filter(Boolean).join(" \u00b7 ") || raw.campus || "";
+  const blockNumber = String(raw.block_number ?? raw.blockNumber ?? raw.building ?? "").trim();
+  const capacity = Number(raw.capacity ?? 0);
+  const rawFloorNumber = raw.floor_number ?? raw.floorNumber;
+  const floorNumber = rawFloorNumber === null || rawFloorNumber === undefined
+    ? null
+    : Number(rawFloorNumber);
+  const apparatus = Array.isArray(raw.apparatus)
+    ? raw.apparatus.map((item: unknown) => String(item).trim()).filter(Boolean)
+    : typeof raw.apparatus === "string"
+    ? raw.apparatus.split(",").map((item: string) => item.trim()).filter(Boolean)
+    : [];
+  const loc = [blockNumber, raw.room_number].filter(Boolean).join(" · ") || raw.campus || "";
+  const facilityType = raw.facility_type ?? raw.facilityType;
+  const active = raw.is_active ?? raw.isActive;
   return {
     id: String(raw.id),
+    facilityCode: String(raw.facility_code ?? raw.facilityCode ?? ""),
     name: raw.name || raw.facility_code || "Unknown",
-    kind: KIND_MAP[raw.facility_type] ?? "LAB",
+    facilityType: String(facilityType ?? ""),
+    kind: KIND_MAP[facilityType] ?? "LAB",
     location: loc,
-    capacity: raw.capacity ?? 0,
-    maintenanceUntil: raw.maintenance_until ?? undefined,
-    maintenanceReason: raw.maintenance_reason || undefined,
+    campus: String(raw.campus ?? ""),
+    blockNumber,
+    floorNumber: floorNumber === null || Number.isFinite(floorNumber) ? floorNumber : null,
+    capacity: Number.isFinite(capacity) ? capacity : 0,
+    apparatus,
+    isActive: active !== false && String(active).toLowerCase() !== "false",
+    maintenanceUntil: raw.maintenance_until ?? raw.maintenanceUntil ?? undefined,
+    maintenanceReason: raw.maintenance_reason ?? raw.maintenanceReason ?? undefined,
   };
 }
 
@@ -85,6 +104,20 @@ function toBooking(raw: any): Booking {
 export async function listFacilities(): Promise<Facility[]> {
   const raw = await getFacilities();
   return raw.map(toFacility);
+}
+
+export async function createFacility(input: CreateCampusFacilityInput): Promise<Facility> {
+  const raw = await createFacilityRequest(input);
+  return toFacility(raw);
+}
+
+export async function updateFacility(id: string, input: CreateCampusFacilityInput): Promise<Facility> {
+  const raw = await updateFacilityRequest(id, input);
+  return toFacility(raw);
+}
+
+export async function deleteFacility(id: string): Promise<void> {
+  await deleteFacilityRequest(id);
 }
 
 export async function listBookings(): Promise<Booking[]> {

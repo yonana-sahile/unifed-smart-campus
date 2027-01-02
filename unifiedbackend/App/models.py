@@ -887,6 +887,8 @@ class Facility(models.Model):
     room_number = models.CharField(max_length=20, blank=True)
     facility_type = models.CharField(max_length=20, choices=ROOM_TYPE_CHOICES)
     capacity = models.PositiveIntegerField(default=0)
+    floor_number = models.PositiveSmallIntegerField(null=True, blank=True)
+    apparatus = models.JSONField(default=list, blank=True)
     is_active = models.BooleanField(default=True)
     maintenance_until = models.DateTimeField(null=True, blank=True)
     maintenance_reason = models.CharField(max_length=255, blank=True)
