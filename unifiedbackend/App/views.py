@@ -9,7 +9,8 @@ from django.db.models import Avg, Count, Q, F, Sum
 from django.forms.models import model_to_dict
 from django.core.serializers.json import DjangoJSONEncoder
 from django.core.exceptions import PermissionDenied
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from django.core.mail import send_mail
 from django.conf import settings
@@ -4351,8 +4352,32 @@ class MMSDepartmentViewSet(MMSViewSet):
     queryset = MMSDepartment.objects.all()
     serializer_class = MMSDepartmentSerializer
 
+    def update(self, request, *args, **kwargs):
+        try:
+            with transaction.atomic():
+                return super().update(request, *args, **kwargs)
+        except ProtectedError:
+            return Response(
+                {'detail': 'This operational unit is still referenced by protected records. Reassign or remove those references before changing it.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        except IntegrityError:
+            return Response(
+                {'detail': 'This operational unit cannot be changed while related records still reference it.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
     def perform_update(self, serializer):
         department = serializer.instance
+        if (
+            department.isActive
+            and serializer.validated_data.get('isActive') is False
+            and User.objects.filter(mmsUnit=department).exists()
+        ):
+            raise DRFValidationError({
+                'isActive': 'Reassign users from this operational unit before deactivating it.'
+            })
+
         code = serializer.validated_data.get('code', department.code)
         name = serializer.validated_data.get('name', department.name)
         if (code != department.code or name != department.name) and (

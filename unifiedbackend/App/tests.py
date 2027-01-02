@@ -659,6 +659,52 @@ class StaffRegistrationApiTests(APITestCase):
         self.assertEqual(public_registration.status_code, 400)
 
 
+class MMSDepartmentApiTests(APITestCase):
+    def setUp(self):
+        self.admin = get_user_model().objects.create_user(
+            username='mms-department-admin',
+            password='test-password',
+            role='ADMIN',
+        )
+        self.department = MMSDepartment.objects.create(
+            code='CIVIL',
+            name='Civil',
+        )
+        self.client.force_authenticate(self.admin)
+
+    def test_deactivating_unassigned_unit_succeeds(self):
+        response = self.client.patch(
+            reverse('mms-departments-detail', args=[self.department.pk]),
+            {'isActive': False},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response['Content-Type'].startswith('application/json'))
+        self.department.refresh_from_db()
+        self.assertFalse(self.department.isActive)
+
+    def test_deactivating_unit_with_assigned_users_returns_clear_json_error(self):
+        get_user_model().objects.create_user(
+            username='civil-storekeeper',
+            password='test-password',
+            role='STOREKEEPER',
+            mmsUnit=self.department,
+        )
+
+        response = self.client.patch(
+            reverse('mms-departments-detail', args=[self.department.pk]),
+            {'isActive': False},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertTrue(response['Content-Type'].startswith('application/json'))
+        self.assertIn('isActive', response.data)
+        self.department.refresh_from_db()
+        self.assertTrue(self.department.isActive)
+
+
 class RegistrarAddDropApiTests(APITestCase):
     def setUp(self):
         user_model = get_user_model()
