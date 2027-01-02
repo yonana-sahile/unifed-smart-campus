@@ -1,4 +1,7 @@
+from decimal import Decimal
+import uuid
 from django.db import models
+from django.core.validators import MinValueValidator
 from django.contrib.auth.models import AbstractUser
 from django.utils import timezone
 
@@ -10,6 +13,7 @@ class User(AbstractUser):
         ('INSTRUCTOR', 'Instructor'),
         ('REGISTRAR', 'Registrar'),
         ('DEPARTMENT_HEAD', 'Department Head'),
+        ('IT_ADMIN', 'IT System Administrator'),
         ('ADMIN', 'Admin'),
         ('DEAN', 'Dean'),
         ('AUDITOR', 'Auditor'),
@@ -25,6 +29,7 @@ class User(AbstractUser):
 
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='STUDENT')
     is_active = models.BooleanField(default=True)
+    is_active_registrar = models.BooleanField(default=False)
 
     avatar_url = models.TextField(blank=True, null=True)
     avatar_updated_at = models.DateTimeField(blank=True, null=True)
@@ -35,6 +40,9 @@ class User(AbstractUser):
     student_id = models.CharField(max_length=20, blank=True, null=True, unique=True)
     academic_year = models.IntegerField(blank=True, null=True)
     semester = models.IntegerField(blank=True, null=True)
+    semester_registration_locked = models.BooleanField(default=False)
+    locked_academic_year = models.PositiveIntegerField(blank=True, null=True)
+    locked_semester = models.PositiveSmallIntegerField(blank=True, null=True)
     program = models.CharField(max_length=100, blank=True, null=True)
     gpa = models.FloatField(blank=True, null=True)
     cgpa = models.FloatField(blank=True, null=True)
@@ -89,6 +97,38 @@ class Course(models.Model):
         return f"{self.course_code} - {self.course_title}"
 
 
+class CourseSchedule(models.Model):
+    DAY_CHOICES = (
+        ('MONDAY', 'Monday'),
+        ('TUESDAY', 'Tuesday'),
+        ('WEDNESDAY', 'Wednesday'),
+        ('THURSDAY', 'Thursday'),
+        ('FRIDAY', 'Friday'),
+        ('SATURDAY', 'Saturday'),
+        ('SUNDAY', 'Sunday'),
+    )
+    SEMESTER_CHOICES = (
+        (1, 'Semester 1'),
+        (2, 'Semester 2'),
+    )
+
+    course = models.ForeignKey(Course, on_delete=models.CASCADE, related_name='schedule_entries')
+    room = models.CharField(max_length=100)
+    day_of_week = models.CharField(max_length=10, choices=DAY_CHOICES)
+    start_time = models.TimeField()
+    end_time = models.TimeField()
+    academic_year = models.PositiveIntegerField()
+    semester = models.PositiveSmallIntegerField(choices=SEMESTER_CHOICES)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ('day_of_week', 'start_time', 'course__course_code')
+
+    def __str__(self):
+        return f"{self.course.course_code} · {self.day_of_week} {self.start_time}-{self.end_time}"
+
+
 # ---------- COURSE MATERIAL ----------
 class CourseMaterial(models.Model):
     FILE_TYPE_CHOICES = (
@@ -117,6 +157,13 @@ class CourseMaterial(models.Model):
 
 # ---------- ANNOUNCEMENT ----------
 class Announcement(models.Model):
+    TARGET_ROLE_CHOICES = (
+        ('ALL', 'All authenticated users'),
+        ('STUDENT', 'Students'),
+        ('INSTRUCTOR', 'Instructors'),
+        ('DEPARTMENT_HEAD', 'Department Heads'),
+    )
+
     course = models.ForeignKey(
         Course,
         on_delete=models.CASCADE,
@@ -129,6 +176,58 @@ class Announcement(models.Model):
     content = models.TextField()
     posted_by = models.CharField(max_length=100)
     posted_at = models.DateTimeField(auto_now_add=True)
+    target_role = models.CharField(max_length=20, choices=TARGET_ROLE_CHOICES, default='ALL')
+    recipient = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='targeted_announcements',
+        null=True,
+        blank=True,
+    )
+    calendar_event = models.ForeignKey(
+        'AcademicCalendarEvent',
+        on_delete=models.CASCADE,
+        related_name='announcements',
+        null=True,
+        blank=True,
+    )
+
+    def __str__(self):
+        return self.title
+
+
+class AcademicCalendarEvent(models.Model):
+    EVENT_TYPE_CHOICES = (
+        ('SEMESTER', 'Semester'),
+        ('REGISTRATION', 'Registration'),
+        ('EXAM', 'Examination'),
+        ('HOLIDAY', 'Holiday'),
+        ('OTHER', 'Other'),
+    )
+    SEMESTER_CHOICES = (
+        (1, 'Semester 1'),
+        (2, 'Semester 2'),
+    )
+
+    title = models.CharField(max_length=200)
+    event_type = models.CharField(max_length=20, choices=EVENT_TYPE_CHOICES)
+    start_date = models.DateField()
+    end_date = models.DateField()
+    academic_year = models.PositiveIntegerField()
+    semester = models.PositiveSmallIntegerField(choices=SEMESTER_CHOICES)
+    is_published = models.BooleanField(default=False)
+    published_at = models.DateTimeField(null=True, blank=True)
+    published_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        related_name='published_academic_calendar_events',
+        null=True,
+        blank=True,
+        limit_choices_to={'role': 'REGISTRAR'},
+    )
+
+    class Meta:
+        ordering = ('start_date', 'id')
 
     def __str__(self):
         return self.title
@@ -307,13 +406,22 @@ class Grade(models.Model):
 class Transcript(models.Model):
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name='transcripts',
                                 limit_choices_to={'role': 'STUDENT'})
-    student_name = models.CharField(max_length=100)
+    student_name = models.CharField(max_length=100, blank=True)
     generated_date = models.DateTimeField(auto_now_add=True)
-    cgpa = models.FloatField()
-    total_credits = models.IntegerField()
-    verification_code = models.CharField(max_length=50, unique=True)
-    grades = models.ManyToManyField(Grade, related_name='transcripts')
+    cgpa = models.FloatField(default=0.0)
+    total_credits = models.IntegerField(default=0)
+    verification_code = models.CharField(max_length=50, unique=True, blank=True)
+    document_hash = models.CharField(max_length=64, blank=True, default='')
+    issued_by = models.CharField(max_length=120, blank=True, default='')
+    grades = models.ManyToManyField(Grade, related_name='transcripts', blank=True)
     is_approved = models.BooleanField(default=False)
+
+    def save(self, *args, **kwargs):
+        if not self.verification_code:
+            self.verification_code = f"MAU-{uuid.uuid4().hex[:10].upper()}"
+        if not self.student_name and self.student_id:
+            self.student_name = self.student.full_name or self.student.username
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.student_name} - {self.verification_code}"
@@ -473,6 +581,7 @@ class LibraryResource(models.Model):
     RESOURCE_TYPE_CHOICES = (
         ('BOOK', 'Book'),
         ('VIDEO', 'Video'),
+        ('AUDIO', 'Audio'),
         ('ARTICLE', 'Article'),
         ('LECTURE_NOTE', 'Lecture Note'),
     )
@@ -488,6 +597,7 @@ class LibraryResource(models.Model):
     category = models.CharField(max_length=50, choices=CATEGORY_CHOICES)
     resource_type = models.CharField(max_length=20, choices=RESOURCE_TYPE_CHOICES)
     file_url = models.URLField(max_length=500, blank=True, null=True)
+    file = models.FileField(upload_to='library_resources/%Y/%m/%d/', blank=True, null=True)
     file_size = models.CharField(max_length=50)
     downloads_count = models.IntegerField(default=0)
     access_level = models.CharField(max_length=20, choices=ACCESS_LEVEL_CHOICES, default='PUBLIC')
@@ -534,6 +644,52 @@ class PaymentTransaction(models.Model):
 
     def __str__(self):
         return f"{self.student_name} - {self.amount} ETB"
+
+
+# ---------- MANUAL PAYMENT SUBMISSION ----------
+class ManualPayment(models.Model):
+    FEE_TYPE_CHOICES = (
+        ('Course Fee', 'Course Fee'),
+        ('Due Date Fee', 'Due Date Fee'),
+        ('Lost ID Card', 'Lost ID Card'),
+        ('Other', 'Other'),
+    )
+    STATUS_CHOICES = (
+        ('Pending', 'Pending'),
+        ('Approved', 'Approved'),
+        ('Rejected', 'Rejected'),
+    )
+
+    student = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='manual_payments',
+        limit_choices_to={'role': 'STUDENT'},
+    )
+    fee_type = models.CharField(max_length=30, choices=FEE_TYPE_CHOICES)
+    amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal('0.01'))],
+    )
+    transaction_reference = models.CharField(max_length=100)
+    receipt = models.FileField(upload_to='manual_payment_receipts/%Y/%m/%d/')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='Pending')
+    rejection_reason = models.TextField(blank=True, null=True)
+    reviewed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        related_name='manual_payments_reviewed',
+        limit_choices_to={'role': 'FINANCE_OFFICER'},
+        null=True,
+        blank=True,
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.student.full_name} - {self.amount} ETB ({self.status})"
 
 
 # ---------- SCHOLARSHIP ----------
@@ -624,6 +780,42 @@ class AuditLog(models.Model):
 
     def __str__(self):
         return f"{self.user_name} - {self.action}"
+
+
+class RegistrationSlip(models.Model):
+    STATUS_CHOICES = (
+        ('draft', 'Draft'),
+        ('submitted_to_student', 'Submitted to student'),
+        ('submitted_to_registrar', 'Submitted to registrar'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+    )
+
+    student = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name='registration_slips',
+        limit_choices_to={'role': 'STUDENT'},
+    )
+    dept_head = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name='registration_slips_created',
+        limit_choices_to={'role': 'DEPARTMENT_HEAD'},
+    )
+    academic_year = models.PositiveIntegerField()
+    semester = models.PositiveSmallIntegerField()
+    items = models.JSONField(default=list)
+    total_credits = models.PositiveSmallIntegerField(default=0)
+    status = models.CharField(max_length=32, choices=STATUS_CHOICES, default='draft')
+    rejection_reason = models.TextField(blank=True)
+    reviewed_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='registration_slips_reviewed',
+        limit_choices_to={'role': 'REGISTRAR'},
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Registration slip {self.pk} for {self.student}"
 
 
 # ---------- SYSTEM SETTINGS ----------

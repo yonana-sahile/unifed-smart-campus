@@ -30,3 +30,10 @@ wheel==0.42.0
 whitenoise==6.6.0
 groq
 requests
+cryptography
+paho-mqtt
+pypdf
+cloudinary
+python-decouple
+google-genai
+reportlab>=4.0

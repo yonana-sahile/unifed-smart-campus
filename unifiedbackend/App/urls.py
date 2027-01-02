@@ -2,15 +2,20 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from . import views
+from .clinic_sso import clinic_sso_token
 from iot.demo_views import DemoDeviceListView, DemoTelemetryView
 
 router = DefaultRouter()
 router.register(r'auth', views.AuthViewSet, basename='auth')
+router.register(r'staff-registration', views.StaffRegistrationViewSet, basename='staff-registration')
 router.register(r'users', views.UserViewSet)
 router.register(r'courses', views.CourseViewSet, basename='course')
+router.register(r'course-schedules', views.CourseScheduleViewSet, basename='course-schedule')
+router.register(r'registrar-enrollments', views.RegistrarEnrollmentManagementViewSet, basename='registrar-enrollment')
+router.register(r'academic-analytics', views.AcademicAnalyticsViewSet, basename='academic-analytics')
 router.register(r'materials', views.CourseMaterialViewSet, basename='coursematerial')
 router.register(r'questions', views.QuestionViewSet)
-router.register(r'announcements', views.AnnouncementViewSet)
+router.register(r'academic-calendar-events', views.AcademicCalendarEventViewSet, basename='academic-calendar-event')
 router.register(r'assignments', views.AssignmentViewSet, basename='assignment')
 router.register(r'submissions', views.SubmissionViewSet, basename='submission')
 router.register(r'exams', views.ExamViewSet, basename='exam')
@@ -20,7 +25,8 @@ router.register(r'transcripts', views.TranscriptViewSet, basename='transcript')
 router.register(r'attendance', views.AttendanceRecordViewSet, basename='attendance')
 router.register(r'attendance-sessions', views.AttendanceSessionViewSet, basename='attendance-session')
 router.register(r'library-resources', views.LibraryResourceViewSet)
-router.register(r'payments', views.PaymentTransactionViewSet)
+router.register(r'payments', views.PaymentTransactionViewSet, basename='payment')
+router.register(r'manual-payments', views.ManualPaymentViewSet, basename='manual-payment')
 router.register(r'scholarships', views.ScholarshipViewSet)
 router.register(r'course-outlines', views.CourseOutlineFormViewSet)
 router.register(r'evaluations', views.InstructorEvaluationViewSet)
@@ -29,6 +35,7 @@ router.register(r'certificates', views.CertificateRecordViewSet)
 router.register(r'audit-logs', views.AuditLogViewSet)
 router.register(r'settings', views.SystemSettingsViewSet)
 router.register(r'clearances', views.StudentClearanceViewSet)
+router.register(r'registration-slips', views.RegistrationSlipViewSet, basename='registration-slip')
 router.register(r'facilities', views.FacilityViewSet, basename='facility')
 router.register(r'facility-bookings', views.FacilityBookingViewSet, basename='facility-booking')
 router.register(r'campus-alerts', views.CampusAlertViewSet)
@@ -77,6 +84,7 @@ router.register(r'iot/biometrics', views.BiometricAttendanceEventViewSet, basena
 router.register(r'iot/alerts', views.IoTHardwareAlertViewSet, basename='iot-alerts')
 
 urlpatterns = [
+      path('clinic-sso/', clinic_sso_token, name='clinic-sso'),
     path('ai/chat/', views.ai_chat, name='ai-chat'),
     path('ai/transcribe/', views.ai_transcribe, name='ai-transcribe'),
     path('ai/speak/', views.ai_speak, name='ai-speak'),

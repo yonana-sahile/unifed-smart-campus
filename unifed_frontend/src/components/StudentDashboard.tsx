@@ -1,9 +1,13 @@
-import { useState, useEffect, useRef, DragEvent, ChangeEvent } from "react";
-import type { User, Course, CourseMaterial, Announcement, Assignment, Submission, Exam, ExamAttempt, Grade, LibraryResource } from "../types";
-import { CampusDatabase } from "../services/api";
+import { useState, useEffect, useRef, useCallback, DragEvent, ChangeEvent, FormEvent } from "react";
+import type { User, Course, CourseMaterial, CourseSchedule, Announcement, AcademicCalendarEvent, Assignment, Submission, Exam, ExamAttempt, Grade, LibraryResource, OfficialSemesterGradeReport, OfficialAcademicTranscript } from "../types";
+import {
+  CampusDatabase,
+  type ManualPayment,
+  type ManualPaymentFeeType,
+  type RegistrationSlip,
+} from "../services/api";
 import { UniversityTopBar, AcademicFooter, UniversitySeal } from "./UniversityHeader";
 import { SmartAICopilot } from "./SmartAICopilot";
-import { SmartCampusFacilities } from "./SmartCampusFacilities";
 import { SmartCampusAlerts } from "./SmartCampusAlerts";
 import { ExamResultsModal } from "./ExamResultsModal";
 // ===== CLINIC IMPORT (ADDED) =====
@@ -42,6 +46,9 @@ interface StudentDashboardProps {
 // The full University Clearance System frontend (embedded in the Clearance tab)
 const CLEARANCE_PORTAL_URL = "https://university-clearance-system-lake.vercel.app";
 
+// CareSync Student Clinic Portal (deployed)
+const CARESYNC_PORTAL_URL = "https://frontend-kappa-lime-39.vercel.app";
+
 // Compare ids regardless of format ("U_5", "5", 5)
 const digits = (v: unknown) => String(v ?? "").replace(/\D/g, "");
 
@@ -49,24 +56,44 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   // ===== CLINIC TAB (ADDED "clinic" to union) =====
   const [activeTab, setActiveTab] = useState<
     "dashboard" | "courses" | "materials" | "library" | "exams" | "zoom" | "grades" |
-    "attendance" | "transcript" | "fees" | "dormitory" | "copilot" | "facilities" | "alerts" | "clearance" | "clinic"
+    "attendance" | "transcript" | "fees" | "dormitory" | "copilot" | "facilities" | "alerts" | "clearance" | "clinic" | "registration"
   >("dashboard");
 
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [courses, setCourses] = useState<Course[]>([]);
   const [materials, setMaterials] = useState<CourseMaterial[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [calendarEvents, setCalendarEvents] = useState<AcademicCalendarEvent[]>([]);
+  const [courseSchedules, setCourseSchedules] = useState<CourseSchedule[]>([]);
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
   const [examAttempts, setExamAttempts] = useState<ExamAttempt[]>([]);
   const [grades, setGrades] = useState<Grade[]>([]);
+  const [transcripts, setTranscripts] = useState<any[]>([]);
+  const [officialSemesterReport, setOfficialSemesterReport] = useState<OfficialSemesterGradeReport | null>(null);
+  const [officialTranscriptReport, setOfficialTranscriptReport] = useState<OfficialAcademicTranscript | null>(null);
+  const [officialReportError, setOfficialReportError] = useState<string | null>(null);
   const [settings, setSettings] = useState<any>(null);
+  const [registrationSlips, setRegistrationSlips] = useState<RegistrationSlip[]>([]);
+  const [loadingRegistrationSlips, setLoadingRegistrationSlips] = useState(false);
+  const [submittingSlipId, setSubmittingSlipId] = useState<string | null>(null);
+
+  const [studentFacilities, setStudentFacilities] = useState<any[]>([]);
+  const [studentFacilityBookings, setStudentFacilityBookings] = useState<any[]>([]);
+  const [loadingStudentFacilities, setLoadingStudentFacilities] = useState(false);
+  const [facilityInstructorFilter, setFacilityInstructorFilter] = useState("ALL");
+  const [facilityCourseFilter, setFacilityCourseFilter] = useState("ALL");
+  const [facilityRoomFilter, setFacilityRoomFilter] = useState("ALL");
+  const [facilityDateFilter, setFacilityDateFilter] = useState("");
 
   // Library resources
   const [libraryResources, setLibraryResources] = useState<LibraryResource[]>([]);
   const [librarySearch, setLibrarySearch] = useState("");
   const [libraryType, setLibraryType] = useState<string>("ALL");
+  const [downloadingLibraryResourceId, setDownloadingLibraryResourceId] = useState<string | null>(null);
+  const [confirmDeleteLibraryResourceId, setConfirmDeleteLibraryResourceId] = useState<string | null>(null);
+  const [deletingLibraryResourceId, setDeletingLibraryResourceId] = useState<string | null>(null);
 
   const [instructors, setInstructors] = useState<User[]>([]);
   const [evaluationCourseId, setEvaluationCourseId] = useState<string>("");
@@ -98,6 +125,14 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   const [payAmount, setPayAmount] = useState<number>(0);
   const [cardNumber, setCardNumber] = useState("");
   const [showPayModal, setShowPayModal] = useState(false);
+  const [manualFeeType, setManualFeeType] = useState<ManualPaymentFeeType | "">("");
+  const [manualPaymentAmount, setManualPaymentAmount] = useState("");
+  const [manualTransactionReference, setManualTransactionReference] = useState("");
+  const [manualPaymentReceipt, setManualPaymentReceipt] = useState<File | null>(null);
+  const [manualPayments, setManualPayments] = useState<ManualPayment[]>([]);
+  const [loadingManualPayments, setLoadingManualPayments] = useState(false);
+  const [submittingManualPayment, setSubmittingManualPayment] = useState(false);
+  const manualPaymentReceiptInputRef = useRef<HTMLInputElement>(null);
 
   const [draggingAssignmentId, setDraggingAssignmentId] = useState<string | null>(null);
   const [uploadedFiles, setUploadedFiles] = useState<{ [assignmentId: string]: string }>({});
@@ -115,6 +150,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   const [catalogDept, setCatalogDept] = useState("ALL");
   const [readIds, setReadIds] = useState<Set<string>>(getReadIds());
   const [loading, setLoading] = useState(true);
+    const [clinicSsoToken, setClinicSsoToken] = useState<string | null>(null);
   const readingList = useReadingList(user.id);
   const [libraryView, setLibraryView] = useState<"CATALOG" | "MY_LIST">("CATALOG");  // Clearance iframe layout
     const [openReaderResource, setOpenReaderResource] = useState<LibraryResource | null>(null);
@@ -148,10 +184,122 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
   // True when an id from the API ("5") refers to the logged-in user ("U_5")
   const isMe = (id: unknown) => digits(id) !== "" && digits(id) === digits(user.id);
 
-  useEffect(() => {
+  const handleDownloadTranscriptPdf = async () => {
+    const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
+    let token = localStorage.getItem("access_token");
+    if (!token) {
+      toast.error("Sign in required", {
+        description: "Please log in again to download your transcript.",
+      });
+      return;
+    }
+
+    const requestPdf = (accessToken: string) =>
+      fetch(`${API}/transcripts/download/`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+
+    try {
+      let res = await requestPdf(token);
+
+      if (res.status === 401) {
+        const refresh = localStorage.getItem("refresh_token");
+        if (refresh) {
+          const refreshRes = await fetch(`${API}/auth/token/refresh/`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ refresh }),
+          });
+          if (refreshRes.ok) {
+            const refreshed = await refreshRes.json().catch(() => ({}));
+            if (refreshed?.access) {
+              token = refreshed.access;
+              localStorage.setItem("access_token", token);
+              res = await requestPdf(token);
+            }
+          }
+        }
+      }
+
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const msg =
+          res.status === 401
+            ? data?.detail || "Session expired (401). Please log out and sign in again."
+            : data?.error || data?.detail || `Request failed (${res.status}).`;
+        toast.error("Cannot download transcript", {
+          description: msg,
+        });
+        return;
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `transcript-${(user as any).student_id || user.studentId || user.id}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success("Transcript downloaded");
+    } catch (err: any) {
+      toast.error("Download failed", {
+        description: err?.message || "Network error.",
+      });
+    }
+  };
+
+  const handlePrintSemesterReport = async () => {
+    if (!officialSemesterReport || officialSemesterReport.locked || !officialSemesterReport.signature) return;
+    try {
+      await CampusDatabase.auditOfficialSemesterReportExport({
+        academicYear: officialSemesterReport.academicYear,
+        semester: officialSemesterReport.semester,
+      });
+      document.body.classList.add("print-official-semester-report");
+      window.addEventListener("afterprint", () => {
+        document.body.classList.remove("print-official-semester-report");
+      }, { once: true });
+      window.print();
+      document.body.classList.remove("print-official-semester-report");
+    } catch (error: any) {
+      toast.error("Could not print the official semester report", {
+        description: error?.response?.data?.reason || error?.message || "Export audit failed.",
+      });
+    }
+  };
+useEffect(() => {
     loadData();
   }, []);
 
+useEffect(() => {
+    if (activeTab !== "clinic" || clinicSsoToken) return;
+    const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
+    const token = localStorage.getItem("access_token");
+    if (!token) return;
+
+void (async () => {
+      try {
+        const r = await fetch(`${API}/clinic-sso/`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({}),
+        });
+        if (!r.ok) {
+          setClinicSsoToken(null);
+          return;
+        }
+        const data = await r.json();
+        setClinicSsoToken(data?.token ?? null);
+      } catch {
+        setClinicSsoToken(null);
+      }
+    })();
+  }, [activeTab, clinicSsoToken]);
   // Fit the Clearance iframe exactly to the visible screen (no overlap, no double scroll)
   useEffect(() => {
     if (activeTab !== "clearance" || clearanceFullscreen) return;
@@ -215,6 +363,10 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
         CampusDatabase.getSettings(),
         CampusDatabase.getUsers(),
         (CampusDatabase as any).getLibraryResources?.(),
+        (CampusDatabase as any).getTranscripts?.(),
+        CampusDatabase.getAcademicCalendarEvents(),
+        CampusDatabase.getCourseSchedules(),
+        CampusDatabase.getRegistrationSlips(),
       ]);
 
       const getSafe = (index: number, defaultVal: any) => {
@@ -224,16 +376,95 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
           : defaultVal;
       };
 
+      if (results[12].status === "rejected") {
+        console.error("Failed to load academic calendar events:", results[12].reason);
+      }
+      if (results[13].status === "rejected") {
+        console.error("Failed to load course schedules:", results[13].reason);
+      }
       setCourses(Array.isArray(getSafe(0, [])) ? getSafe(0, []) : []);
       setMaterials(Array.isArray(getSafe(1, [])) ? getSafe(1, []) : []);
       setAnnouncements(Array.isArray(getSafe(2, [])) ? getSafe(2, []) : []);
+      setCalendarEvents(Array.isArray(getSafe(12, [])) ? getSafe(12, []) : []);
+      setCourseSchedules(Array.isArray(getSafe(13, [])) ? getSafe(13, []) : []);
       setAssignments(Array.isArray(getSafe(3, [])) ? getSafe(3, []) : []);
       setSubmissions(Array.isArray(getSafe(4, [])) ? getSafe(4, []) : []);
       setExams(Array.isArray(getSafe(5, [])) ? getSafe(5, []) : []);
       setExamAttempts(Array.isArray(getSafe(6, [])) ? getSafe(6, []) : []);
       setGrades(Array.isArray(getSafe(7, [])) ? getSafe(7, []) : []);
       setSettings(getSafe(8, null));
-      setLibraryResources(Array.isArray(getSafe(10, [])) ? getSafe(10, []) : []);
+      const libraryData = (Array.isArray(getSafe(10, [])) ? getSafe(10, []) : []) as Array<LibraryResource & {
+        resource_type?: string;
+        file_url?: string;
+        extension?: string;
+        file_size?: string;
+        downloads_count?: number;
+        access_level?: LibraryResource["accessLevel"];
+        uploaded_by?: string;
+        uploaded_at?: string;
+      }>;
+      setLibraryResources(libraryData.map((resource) => ({
+        ...resource,
+        id: String(resource.id),
+        resourceType: resource.resource_type ?? resource.resourceType,
+        fileUrl: resource.file_url ?? resource.fileUrl ?? "",
+        extension: resource.extension ?? "",
+        fileSize: resource.file_size ?? resource.fileSize ?? "",
+        downloadsCount: resource.downloads_count ?? resource.downloadsCount ?? 0,
+        accessLevel: resource.access_level ?? resource.accessLevel,
+        uploadedBy: resource.uploaded_by ?? resource.uploadedBy ?? "",
+        uploadedAt: resource.uploaded_at ?? resource.uploadedAt ?? "",
+      })) as LibraryResource[]);
+      setTranscripts(Array.isArray(getSafe(11, [])) ? getSafe(11, []) : []);
+      const loadedCourses = Array.isArray(getSafe(0, [])) ? getSafe(0, []) as Course[] : [];
+      const loadedSettings = getSafe(8, null);
+      const loadedSchedules = Array.isArray(getSafe(13, [])) ? getSafe(13, []) as CourseSchedule[] : [];
+      const loadedSlips = Array.isArray(getSafe(14, [])) ? getSafe(14, []) as RegistrationSlip[] : [];
+      setRegistrationSlips(loadedSlips);
+
+      const academicYearCandidates = [
+        Number(user.academicYear),
+        Number((loadedSettings as any)?.academicYear),
+        Number((loadedSettings as any)?.academic_year),
+        ...loadedSlips.map((slip) => Number(slip.academicYear)),
+        ...loadedCourses.map((course) => Number(course.academicYear)),
+        ...loadedSchedules.map((schedule) => Number(schedule.academicYear)),
+      ];
+      const academicYear = academicYearCandidates.find((value) => Number.isInteger(value) && value > 0)
+        ?? new Date().getFullYear();
+      const semesterCandidates = [
+        Number(user.semester),
+        ...loadedSlips.map((slip) => Number(slip.semester)),
+        ...loadedSchedules.map((schedule) => Number(schedule.semester)),
+      ];
+      const semester = semesterCandidates.find((value) => value === 1 || value === 2) ?? 1;
+
+      const officialRecordResults = await Promise.allSettled([
+        CampusDatabase.getOfficialSemesterGradeReport({
+          studentId: user.studentId,
+          academicYear,
+          semester,
+        }),
+        CampusDatabase.getOfficialAcademicTranscript({
+          studentId: user.studentId,
+          academicYear,
+        }),
+      ]);
+      if (officialRecordResults[0].status === "fulfilled") {
+        setOfficialSemesterReport(officialRecordResults[0].value);
+      }
+      if (officialRecordResults[1].status === "fulfilled") {
+        setOfficialTranscriptReport(officialRecordResults[1].value);
+      }
+      if (officialRecordResults[0].status === "rejected" || officialRecordResults[1].status === "rejected") {
+        const reason = officialRecordResults[0].status === "rejected"
+          ? officialRecordResults[0].reason
+          : officialRecordResults[1].reason;
+        console.error("Failed to load official academic record status:", reason);
+        setOfficialReportError("Unable to load the official academic record lock status.");
+      } else {
+        setOfficialReportError(null);
+      }
 
       const allUsers: User[] = Array.isArray(getSafe(9, [])) ? getSafe(9, []) : [];
       setInstructors(
@@ -248,6 +479,128 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
       console.error("Critical failure loading student data:", error);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const refreshManualPayments = useCallback(async () => {
+    setLoadingManualPayments(true);
+    try {
+      setManualPayments(await CampusDatabase.getManualPayments());
+    } catch (error: any) {
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      toast.error("Couldn't load payment submissions", { description: detail });
+    } finally {
+      setLoadingManualPayments(false);
+    }
+  }, []);
+
+  const refreshRegistrationSlips = useCallback(async () => {
+    setLoadingRegistrationSlips(true);
+    try {
+      setRegistrationSlips(await CampusDatabase.getRegistrationSlips());
+    } catch (error: any) {
+      console.error("Could not load registration slips:", error);
+      toast.error("Couldn't load registration slips", {
+        description: error?.response?.data
+          ? JSON.stringify(error.response.data)
+          : error?.message || "Unknown error",
+      });
+    } finally {
+      setLoadingRegistrationSlips(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "registration") void refreshRegistrationSlips();
+  }, [activeTab, refreshRegistrationSlips]);
+
+  const submitSlipToRegistrar = async (slip: RegistrationSlip) => {
+    setSubmittingSlipId(slip.id);
+    try {
+      const submitted = await CampusDatabase.submitRegistrationSlipToRegistrar(slip.id);
+      setRegistrationSlips((current) => current.map((item) => item.id === submitted.id ? submitted : item));
+      toast.success("Registration slip submitted to the Registrar.");
+    } catch (error: any) {
+      console.error("Could not submit registration slip:", error);
+      toast.error("Couldn't submit registration slip", {
+        description: error?.response?.data
+          ? JSON.stringify(error.response.data)
+          : error?.message || "Unknown error",
+      });
+    } finally {
+      setSubmittingSlipId(null);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === "fees") void refreshManualPayments();
+  }, [activeTab, refreshManualPayments, user.id]);
+
+  useEffect(() => {
+    if (activeTab !== "facilities") return;
+
+    let mounted = true;
+    setLoadingStudentFacilities(true);
+    Promise.all([
+      CampusDatabase.getFacilities(),
+      CampusDatabase.getFacilityBookings(),
+    ])
+      .then(([facilities, bookings]) => {
+        if (!mounted) return;
+        setStudentFacilities(Array.isArray(facilities) ? facilities : []);
+        setStudentFacilityBookings(Array.isArray(bookings) ? bookings : []);
+      })
+      .catch((error) => {
+        if (!mounted) return;
+        console.warn("[student facilities] Failed to load real facility data:", error);
+        setStudentFacilities([]);
+        setStudentFacilityBookings([]);
+      })
+      .finally(() => {
+        if (mounted) setLoadingStudentFacilities(false);
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [activeTab]);
+
+  const handleManualPaymentSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const amount = Number(manualPaymentAmount);
+    if (!manualFeeType || !Number.isFinite(amount) || amount <= 0 || !manualPaymentReceipt) {
+      toast.error("Enter a fee type and positive amount, and attach a receipt.");
+      return;
+    }
+
+    setSubmittingManualPayment(true);
+    try {
+      const created = await CampusDatabase.submitManualPayment({
+        feeType: manualFeeType,
+        amount: manualPaymentAmount,
+        transactionReference: manualTransactionReference.trim(),
+        receipt: manualPaymentReceipt,
+      });
+      setManualPayments((previous) => [created, ...previous]);
+      setManualFeeType("");
+      setManualPaymentAmount("");
+      setManualTransactionReference("");
+      setManualPaymentReceipt(null);
+      if (manualPaymentReceiptInputRef.current) {
+        manualPaymentReceiptInputRef.current.value = "";
+      }
+      toast.success("Payment submitted", {
+        description: "Your receipt and payment details were submitted for review.",
+      });
+    } catch (error: any) {
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      toast.error("Payment submission failed", { description: detail });
+    } finally {
+      setSubmittingManualPayment(false);
     }
   };
 
@@ -519,37 +872,13 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
       const formData = new FormData();
       formData.append("assignment", String(parseInt(String(assignmentId).replace(/\D/g, "")) || assignmentId));
       formData.append("assignment_title", matchedAssignment?.title || "Assignment");
-      formData.append("course", String(matchedAssignment?.courseId || 1));
-      formData.append("student", String(parseInt(String(user.id).replace(/\D/g, "")) || user.id));
-      formData.append("student_name", user.fullName);
+      formData.append("course", String(matchedAssignment?.courseId || "").trim());
       formData.append("status", "PENDING");
       formData.append("file", file);
 
-      const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
-      const token = localStorage.getItem("access_token");
-
-      const created: any = await new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open("POST", `${API}/submissions/`);
-        if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable) {
-            const pct = Math.round((e.loaded / e.total) * 100);
-            setUploadProgress((prev) => ({ ...prev, [assignmentId]: pct }));
-          }
-        };
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            try { resolve(JSON.parse(xhr.responseText)); } catch { resolve({}); }
-          } else {
-            reject(new Error(`Upload failed (${xhr.status}): ${xhr.responseText || "Unknown"}`));
-          }
-        };
-        xhr.onerror = () => reject(new Error("Network error during upload."));
-        xhr.onabort = () => reject(new Error("Upload cancelled."));
-        controller.signal.addEventListener("abort", () => xhr.abort());
-        xhr.send(formData);
-      });
+      const created = await CampusDatabase.uploadSubmission(formData, (pct) => {
+        setUploadProgress((prev) => ({ ...prev, [assignmentId]: pct }));
+      }, controller.signal);
 
       const normalized: Submission = {
         id: String(created?.id ?? "SUB_" + Date.now()),
@@ -873,41 +1202,70 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
       toast.error("Evaluation failed", { description: detail });
     }
   };
-  const handlePayment = async () => {
-    if (!cardNumber || payAmount <= 0) {
-      toast.warning("Invalid payment details", {
-        description: "Please enter a valid amount and card number.",
-      });
-      return;
-    }
-
+  const handleDownloadTranscript = async () => {
     try {
-      await CampusDatabase.updateUser({
-        ...user,
-        outstandingFees: Math.max(0, (user.outstandingFees || 0) - payAmount),
-      } as any);
+      const API = import.meta.env.VITE_API_URL || "https://unifed-smart-campus.onrender.com/api";
+      const token = localStorage.getItem("access_token");
+      if (!token) {
+        toast.error("Not signed in", { description: "Please log in again." });
+        return;
+      }
+
+      const res = await fetch(`${API}/transcripts/download/`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (res.status === 403) {
+        toast.error("Transcript locked", {
+          description: "Clear your outstanding fees first (BR-05).",
+        });
+        return;
+      }
+      if (res.status === 404) {
+        toast.warning("No transcript yet", {
+          description: "No approved grades on record. Contact your registrar.",
+        });
+        return;
+      }
+      if (!res.ok) {
+        const text = await res.text();
+        toast.error("Download failed", { description: text || "Unknown error" });
+        return;
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+    a.download = `transcript-${(user as any).student_id || user.studentId || user.id}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
 
       await CampusDatabase.addAuditLog(
-        user.id, user.fullName, "STUDENT", "Pay Fees", "User", user.id,
-        `Paid ${payAmount} ETB online. Card digits: ****${cardNumber.slice(-4)}`
+        user.id, user.fullName, "STUDENT", "Download Transcript",
+        "Transcript", transcripts[0]?.id || "", "Downloaded official transcript PDF."
       );
 
-      toast.success("Payment successful", {
-        description: `${payAmount.toLocaleString()} ETB has been credited to your account.`,
+      toast.success("Transcript downloaded", {
+        description: "Your official academic transcript PDF is ready.",
       });
-      setPayAmount(0);
-      setCardNumber("");
-      setShowPayModal(false);
-      await loadData();
     } catch (err: any) {
-      console.error(err);
-      toast.error("Payment failed", {
-        description: err?.message || "Unknown error. Please try again.",
+      console.error("[transcript] download failed:", err);
+      toast.error("Download failed", {
+        description: err?.message || "Unknown error.",
       });
     }
   };
 
-  const getMyGrades = () => grades.filter((g) => isMe(g.studentId));
+  const getMyGrades = () =>
+    grades.filter(
+      (g) =>
+        isMe(g.studentId) &&
+        (g.status === "SUBMITTED" || g.status === "APPROVED")
+    );
 
   const hasSubmitted = (assignmentId: string) =>
     submissions.some((s) => String(s.assignmentId) === String(assignmentId) && isMe(s.studentId));
@@ -1151,13 +1509,41 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
         (r.isbn && r.isbn.includes(librarySearch))
     );
 
+  const getLibraryFileExtension = (resource: LibraryResource) =>
+    String((resource as LibraryResource & { extension?: string }).extension ?? resource.fileUrl ?? "")
+      .split("?")[0].split(".").pop()?.toUpperCase() ?? "";
+
+  const canDeleteLibraryResource = (resource: LibraryResource) =>
+    user.role === "ADMIN" ||
+    user.role === "LIBRARY_STAFF" ||
+    String(resource.uploadedBy ?? "").trim().toLowerCase() === user.fullName.trim().toLowerCase();
+
+  const getLibraryPrimaryAction = (resource: LibraryResource) => {
+    if (resource.resourceType === "VIDEO") return "Watch";
+    if (String(resource.resourceType) === "AUDIO") return "Listen";
+    if (getLibraryFileExtension(resource) === "PDF") return "Study";
+    return "Open";
+  };
+
+  const stopLibraryMedia = () => {
+    document.querySelectorAll<HTMLMediaElement>("[data-library-media]").forEach((media) => media.pause());
+  };
+
+  const openLibraryReader = (resource: LibraryResource) => {
+    stopLibraryMedia();
+    setOpenReaderResource(resource);
+  };
+
+  const closeLibraryReader = () => {
+    stopLibraryMedia();
+    setOpenReaderResource(null);
+  };
+
   const handleLibraryDownload = async (res: LibraryResource) => {
+    setDownloadingLibraryResourceId(res.id);
     try {
       const nextCount = (res.downloadsCount ?? 0) + 1;
-      const numericId = String(res.id).replace(/^LIB_/, "");
-      await (CampusDatabase as any).updateLibraryResource?.(numericId, {
-        downloads_count: nextCount,
-      });
+      await CampusDatabase.downloadLibraryResource(res.id);
       setLibraryResources((prev) =>
         prev.map((r) => (r.id === res.id ? { ...r, downloadsCount: nextCount } : r))
       );
@@ -1178,6 +1564,26 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
         ? JSON.stringify(err.response.data)
         : err?.message || "Unknown error";
       toast.error("Download failed", { description: detail });
+    } finally {
+      setDownloadingLibraryResourceId(null);
+    }
+  };
+
+  const handleLibraryDelete = async (resource: LibraryResource) => {
+    if (!canDeleteLibraryResource(resource)) return;
+    setDeletingLibraryResourceId(resource.id);
+    try {
+      await CampusDatabase.deleteLibraryResource(resource.id);
+      setLibraryResources((previous) => previous.filter((item) => item.id !== resource.id));
+      setConfirmDeleteLibraryResourceId(null);
+      toast.success("Resource deleted", { description: `"${resource.title}" was removed from the library.` });
+    } catch (error: any) {
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      toast.error("Delete failed", { description: detail });
+    } finally {
+      setDeletingLibraryResourceId(null);
     }
   };
 
@@ -1191,18 +1597,75 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
     { id: "attendance", label: "Live Attendance", shortLabel: "Attendance", Icon: CheckCircle2 },
     { id: "grades", label: "Grades & Assessments", shortLabel: "Grades", Icon: CheckCircle2 },
     { id: "transcript", label: "Official Transcript", shortLabel: "Transcript", Icon: Award },
-    { id: "dormitory", label: "Dormitory Management", shortLabel: "Dormitory", Icon: Home },
     { id: "fees", label: "Finance & Tuition", shortLabel: "Tuition", Icon: CreditCard, isFees: true },
   ] as const;
+
+  const facilityInstructorOptions = Array.from(new Set(
+    studentFacilityBookings
+      .map((booking: any) => String(booking.requester_name ?? booking.requested_by_name ?? booking.bookedBy ?? "").trim())
+      .filter(Boolean)
+  )).sort();
+  const facilityCourseOptions = Array.from(new Set(
+    studentFacilityBookings
+      .map((booking: any) => String(booking.department ?? booking.course ?? booking.purpose ?? "").trim())
+      .filter(Boolean)
+  )).sort();
+  const getBookingRoomName = (booking: any): string => {
+    const directName = String(
+      booking.facility_name ??
+      booking.facilityName ??
+      ""
+    ).trim();
+    if (directName) return directName;
+
+    const facilityId = String(
+      booking.facility ??
+      booking.facility_id ??
+      ""
+    ).trim();
+    const matchedFacility = studentFacilities.find((facility: any) =>
+      String(facility.id ?? "") === facilityId
+      || String(facility.facility_code ?? "") === facilityId
+    );
+    if (!matchedFacility) return "Room name unavailable";
+
+    return String(
+      matchedFacility.name ??
+      matchedFacility.facility_code ??
+      ""
+    ).trim() || "Room name unavailable";
+  };
+
+  const facilityRoomOptions = Array.from(new Set(
+    studentFacilityBookings
+      .map((booking: any) => getBookingRoomName(booking))
+      .filter((room: string) => room && room !== "Room name unavailable")
+  )).sort();
+  const filteredStudentFacilityBookings = studentFacilityBookings.filter((booking: any) => {
+    const status = String(booking.status ?? "").toUpperCase();
+    if (["CANCELLED", "REJECTED"].includes(status)) return false;
+    const instructor = String(booking.requester_name ?? booking.requested_by_name ?? booking.bookedBy ?? "").trim();
+    const course = String(booking.department ?? booking.course ?? booking.purpose ?? "").trim();
+    const room = getBookingRoomName(booking);
+    const date = String(booking.date ?? "");
+
+    return (facilityInstructorFilter === "ALL" || instructor === facilityInstructorFilter)
+      && (facilityCourseFilter === "ALL" || course === facilityCourseFilter)
+      && (facilityRoomFilter === "ALL" || room === facilityRoomFilter)
+      && (!facilityDateFilter || date === facilityDateFilter);
+  });
 
   // ===== CLINIC ENTRY ADDED to smartItems (auto-wires sidebar + drawer + mobile quick-nav) =====
   const smartItems = [
     { id: "copilot", label: "Smart AI Copilot", shortLabel: "AI Copilot", Icon: Sparkles, isCopilot: true },
-    { id: "clinic", label: "Student Clinic", shortLabel: "Clinic", Icon: HeartPulse },
+    { id: "registration", label: "Registration Slip", shortLabel: "Registration", Icon: FileText },
     { id: "clearance", label: "Digital Clearance", shortLabel: "Clearance", Icon: ShieldCheck },
     { id: "facilities", label: "Smart Labs & Facilities", shortLabel: "Facilities", Icon: Cpu },
     { id: "alerts", label: "Campus Alerts", shortLabel: "Alerts", Icon: Radio },
   ] as const;
+  const registrationBadge = registrationSlips.filter(
+    (slip) => slip.status === "submitted_to_student"
+  ).length;
 
   const clearancePortalSrc = user.studentId
     ? `${CLEARANCE_PORTAL_URL}?studentId=${encodeURIComponent(user.studentId)}`
@@ -1335,7 +1798,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
               </div>
 
               <nav className="p-3 flex-1 overflow-y-auto space-y-1">
-                {navItems.map(({ id, label, Icon }) => (
+                {navItems.map(({ id, label, Icon, isFees }: any) => (
                   <button
                     key={id}
                     onClick={() => goToTab(id)}
@@ -1346,6 +1809,9 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                   >
                     <Icon className={`w-4 h-4 ${id === "zoom" ? "text-blue-400" : "text-amber-400"}`} />
                     <span>{label}</span>
+                    {isFees && Number(user.outstandingFees ?? 0) > 0 && (
+                      <span className="ml-auto rounded-full bg-red-500 px-1.5 py-0.5 text-[10px] font-bold text-white">!</span>
+                    )}
                   </button>
                 ))}
 
@@ -1367,6 +1833,9 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                   >
                     <Icon className="w-4 h-4 text-amber-400" />
                     <span>{label}</span>
+                    {id === "registration" && registrationBadge > 0 && (
+                      <span className="ml-auto min-w-5 rounded-full bg-rose-500 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">{registrationBadge}</span>
+                    )}
                   </button>
                 ))}
               </nav>
@@ -1400,6 +1869,9 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
           >
             <Icon className={`w-3.5 h-3.5 ${activeTab === id ? "text-amber-300" : "text-amber-400/80"}`} />
             <span>{shortLabel}</span>
+            {id === "registration" && registrationBadge > 0 && (
+              <span className="rounded-full bg-rose-500 px-1.5 text-[9px] font-bold text-white">{registrationBadge}</span>
+            )}
           </button>
         ))}
       </div>
@@ -1427,7 +1899,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                     <span>LIVE</span>
                   </span>
                 )}
-                {isFees && user.outstandingFees && user.outstandingFees > 0 && (
+                {isFees && Number(user.outstandingFees ?? 0) > 0 && (
                   <span className="bg-red-500 text-white text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full">!</span>
                 )}
               </button>
@@ -1453,6 +1925,9 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
               >
                 <Icon className={`w-4 h-4 ${isCopilot ? "text-cyan-400" : "text-amber-400"}`} />
                 <span>{label}</span>
+                {id === "registration" && registrationBadge > 0 && (
+                  <span className="ml-auto rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white">{registrationBadge}</span>
+                )}
                 {isCopilot && (
                   <span className="ml-auto px-1.5 py-0.5 rounded text-[9px] font-bold bg-cyan-500/20 text-cyan-300">AI</span>
                 )}
@@ -1876,7 +2351,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                         <span>Bulletin Board</span>
                       </h3>
                       <div className="space-y-4">
-                        {announcements.map((an) => (
+                        {announcements.filter((an) => an.courseTitle !== "Academic Calendar").map((an) => (
                           <div key={an.id} className="border-l-4 border-primary pl-4 py-2 space-y-1">
                             <span className="text-[10px] font-mono text-slate-400">
                             {new Date(an.postedAt).toLocaleDateString()} · {an.postedBy}
@@ -1885,7 +2360,39 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                             <p className="text-xs text-slate-500 line-clamp-2">{an.content}</p>
                           </div>
                         ))}
+                        {calendarEvents.map((event) => (
+                          <div key={`calendar-${event.id}`} className="border-l-4 border-amber-400 pl-4 py-2 space-y-1">
+                            <span className="text-[10px] font-mono text-slate-400">
+                              Academic calendar · Year {event.academicYear}, Semester {event.semester}
+                            </span>
+                            <h4 className="font-semibold text-slate-800 text-xs md:text-sm line-clamp-1">{event.title}</h4>
+                            <p className="text-xs text-slate-500">
+                              {event.eventType.replaceAll("_", " ")} · {new Date(`${event.startDate}T00:00:00`).toLocaleDateString()} – {new Date(`${event.endDate}T00:00:00`).toLocaleDateString()}
+                            </p>
+                          </div>
+                        ))}
                       </div>
+                    </div>
+                    <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 shadow-sm">
+                      <h3 className="text-lg font-display font-bold text-slate-800 mb-4 flex items-center space-x-2">
+                        <Calendar className="w-5 h-5 text-primary" />
+                        <span>My Course Schedule</span>
+                      </h3>
+                      {courseSchedules.length === 0 ? (
+                        <p className="text-xs text-slate-500">No course meetings are scheduled for your enrolled courses.</p>
+                      ) : (
+                        <div className="space-y-3">
+                          {courseSchedules.map((schedule) => (
+                            <article key={schedule.id} className="rounded-lg border border-slate-100 bg-slate-50 p-3">
+                              <div className="flex flex-wrap justify-between gap-2">
+                                <h4 className="text-sm font-semibold text-slate-800">{schedule.courseCode} · {schedule.courseTitle}</h4>
+                                <span className="text-xs font-mono text-primary">{schedule.dayOfWeek} {schedule.startTime.slice(0, 5)}–{schedule.endTime.slice(0, 5)}</span>
+                              </div>
+                              <p className="mt-1 text-xs text-slate-500">{schedule.room} · {schedule.instructorName} · Year {schedule.academicYear}, Semester {schedule.semester}</p>
+                            </article>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     {user.outstandingFees && user.outstandingFees > 0 && (
@@ -2357,16 +2864,25 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                         <option value="ALL">All Media Types</option>
                         <option value="BOOK">Digital Books (PDF / ePub)</option>
                         <option value="VIDEO">Video Lectures (MP4)</option>
+                        <option value="AUDIO">Audio Files</option>
                         <option value="ARTICLE">Articles & Papers</option>
                         <option value="LECTURE_NOTE">Lecture Slides</option>
                       </select>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                      {visibleLibraryResources.map((res) => (
+                      {loading ? Array.from({ length: 6 }, (_, index) => (
+                        <div key={`library-skeleton-${index}`} className="rounded-2xl border border-slate-200 bg-white p-5 animate-pulse">
+                          <div className="h-5 w-28 rounded bg-slate-200 mb-5" />
+                          <div className="h-4 w-3/4 rounded bg-slate-200 mb-2" />
+                          <div className="h-3 w-1/2 rounded bg-slate-100 mb-5" />
+                          <div className="h-20 rounded-xl bg-slate-100 mb-5" />
+                          <div className="h-9 rounded-lg bg-slate-100" />
+                        </div>
+                      )) : visibleLibraryResources.map((res) => (
                         <div
                           key={res.id}
-                          className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm hover:shadow-md hover:border-primary/40 transition flex flex-col justify-between"
+                          className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-md hover:border-primary/40 transition flex flex-col justify-between focus-within:ring-2 focus-within:ring-primary/30"
                         >
                           <div className="space-y-3">
                             <div className="flex justify-between items-start gap-2">
@@ -2376,10 +2892,12 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                                     ? "bg-blue-50 text-blue-700 border border-blue-200"
                                     : res.resourceType === "VIDEO"
                                     ? "bg-purple-50 text-purple-700 border border-purple-200"
+                                    : String(res.resourceType) === "AUDIO"
+                                    ? "bg-amber-50 text-amber-700 border border-amber-200"
                                     : "bg-emerald-50 text-emerald-700 border border-emerald-200"
                                 }`}
                               >
-                                {res.resourceType} • {res.fileSize ?? "—"}
+                                {res.resourceType} • {getLibraryFileExtension(res) || "FILE"} • {res.fileSize ?? "—"}
                               </span>
 
                               <div className="flex items-center gap-1.5 shrink-0">
@@ -2411,6 +2929,35 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                               {res.description}
                             </p>
 
+                            {res.fileUrl && res.resourceType === "VIDEO" && (
+                              <video
+                                className="w-full max-h-56 rounded-lg bg-black"
+                                src={res.fileUrl}
+                                controls
+                                preload="metadata"
+                                playsInline
+                                data-library-media
+                              >
+                                Your browser does not support video playback.
+                              </video>
+                            )}
+                            {res.fileUrl && String(res.resourceType) === "AUDIO" && (
+                              <div className="rounded-xl border border-amber-100 bg-amber-50/60 p-3 space-y-2">
+                                <div className="flex items-center justify-between text-[10px] font-semibold text-amber-800">
+                                  <span>Audio preview</span>
+                                  <span>{getLibraryFileExtension(res)}</span>
+                                </div>
+                                <div className="flex items-center justify-center gap-1 h-5" aria-hidden="true">
+                                  {Array.from({ length: 24 }, (_, index) => (
+                                    <span key={index} className="w-1 rounded-full bg-amber-400/80" style={{ height: `${6 + ((index * 7) % 15)}px` }} />
+                                  ))}
+                                </div>
+                                <audio className="w-full" src={res.fileUrl} controls preload="metadata" data-library-media>
+                                  Your browser does not support audio playback.
+                                </audio>
+                              </div>
+                            )}
+
                             <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
                               <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600">
                                 {res.category}
@@ -2423,22 +2970,81 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                             </div>
                           </div>
 
-                          <div className="pt-4 mt-4 border-t border-slate-100 flex items-center justify-between">
-                            <span className="text-[10px] font-mono text-slate-400">
-                              {res.accessLevel === "PUBLIC" ? "🌐 Public" : "🎓 Students Only"}
+                          <div className="pt-4 mt-4 border-t border-slate-100 space-y-3">
+                            <span className="block text-[10px] font-mono text-slate-400">
+                              {res.accessLevel === "PUBLIC" ? "Public" : "Students Only"} · {res.category}
                             </span>
-                            <button
-                              onClick={() => handleLibraryDownload(res)}
-                              className="bg-primary hover:bg-primary-600 text-white px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1 transition"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>Download</span>
-                            </button>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openLibraryReader(res)}
+                                disabled={!res.fileUrl}
+                                className="flex-1 min-w-[100px] bg-primary hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-2 rounded-lg text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2"
+                              >
+                                {getLibraryPrimaryAction(res)}
+                              </button>
+                              {getLibraryFileExtension(res) === "PDF" && res.fileUrl && (
+                                <a
+                                  href={res.fileUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-3 py-2 rounded-lg border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                                >
+                                  New tab
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleLibraryDownload(res)}
+                                disabled={!res.fileUrl || downloadingLibraryResourceId === res.id}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50 disabled:cursor-wait focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                              >
+                                {downloadingLibraryResourceId === res.id ? "Downloading…" : <><Download className="w-3.5 h-3.5" />Download</>}
+                              </button>
+                              {canDeleteLibraryResource(res) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteLibraryResourceId(res.id)}
+                                  disabled={deletingLibraryResourceId === res.id}
+                                  className="px-3 py-2 rounded-lg border border-rose-200 text-rose-700 text-xs font-semibold hover:bg-rose-50 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                                >
+                                  Delete
+                                </button>
+                              )}
+                            </div>
+                            {confirmDeleteLibraryResourceId === res.id && canDeleteLibraryResource(res) && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3" role="group" aria-label={`Confirm deletion of ${res.title}`}>
+                                <span className="text-xs text-rose-800">Remove this resource?</span>
+                                {deletingLibraryResourceId === res.id ? (
+                                  <div className="flex items-center gap-2 animate-pulse" role="status" aria-label="Deleting resource">
+                                    <span className="h-2 w-14 rounded bg-rose-200" />
+                                    <span className="text-xs text-rose-700">Deleting…</span>
+                                  </div>
+                                ) : (
+                                  <div className="flex gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteLibraryResourceId(null)}
+                                      className="rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleLibraryDelete(res)}
+                                      className="rounded-md bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                                    >
+                                      Confirm delete
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
                         </div>
                       ))}
 
-                      {visibleLibraryResources.length === 0 && (
+                      {!loading && visibleLibraryResources.length === 0 && (
                         <div className="col-span-full text-center py-16 bg-white border border-slate-200 rounded-xl">
                           <div className="w-16 h-16 mx-auto rounded-full bg-slate-100 flex items-center justify-center mb-4">
                             <BookOpen className="w-8 h-8 text-slate-400" />
@@ -2462,7 +3068,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                     readingList={readingList}
                     resources={libraryResources}
                     onOpen={(res) => {
-                      setOpenReaderResource(res);
+                      openLibraryReader(res);
                     }}
                     onGoToCatalog={() => setLibraryView("CATALOG")}
                   />
@@ -2606,8 +3212,18 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                 initial={{ opacity: 0, y: 15 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -15 }}
-                className="space-y-6"
+                className="official-semester-grade-screen space-y-6"
               >
+                <style>{`
+                  @media print {
+                    body.print-official-semester-report * { visibility: hidden !important; }
+                    body.print-official-semester-report .official-semester-grade-report,
+                    body.print-official-semester-report .official-semester-grade-report * { visibility: visible !important; }
+                    body.print-official-semester-report .official-semester-grade-report {
+                      position: absolute; inset: 0; width: 100%; padding: 1.5rem; background: white;
+                    }
+                  }
+                `}</style>
                 <div>
                   <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900">
                     Continuous Assessment & Grades
@@ -2616,6 +3232,58 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                     View your academic score sheets, continuous assessment component breakdowns, and verified letter grades.
                   </p>
                 </div>
+
+                {officialReportError ? (
+                  <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+                    {officialReportError}
+                  </div>
+                ) : officialSemesterReport?.locked ? (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+                    <span className="font-bold">Semester results locked.</span> {officialSemesterReport.reason}
+                  </div>
+                ) : officialSemesterReport?.signature ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 print:border-emerald-500">
+                    <span><span className="font-bold">Official semester report · Digitally signed by </span>
+                      {officialSemesterReport.signature.registrarName} · {new Date(officialSemesterReport.signature.signedAt).toLocaleString()}</span>
+                    <button type="button" onClick={() => void handlePrintSemesterReport()}
+                      className="print:hidden rounded-lg border border-emerald-300 px-3 py-1.5 text-xs font-bold">
+                      Print signed report
+                    </button>
+                  </div>
+                ) : null}
+
+                {officialSemesterReport && !officialSemesterReport.locked && (
+                  <section className="official-semester-grade-report rounded-xl border border-slate-300 bg-white p-5 shadow-sm print:shadow-none">
+                    <header className="mb-4 border-b border-slate-200 pb-3">
+                      <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Mekdela Amba University · Official Semester Grade Report</p>
+                      <h3 className="mt-1 text-lg font-bold text-slate-900">
+                        Academic Year {officialSemesterReport.academicYear} · Semester {officialSemesterReport.semester}
+                      </h3>
+                      <p className="text-sm text-slate-600">{user.fullName} · Student ID {user.studentId || "—"}</p>
+                    </header>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-100 text-slate-600 uppercase">
+                          <tr><th className="p-2">Course code</th><th className="p-2">Course</th><th className="p-2">Credits</th><th className="p-2">Score</th><th className="p-2">Grade</th></tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {officialSemesterReport.grades.map((grade) => (
+                            <tr key={grade.id}>
+                              <td className="p-2 font-mono">{grade.courseCode}</td><td className="p-2">{grade.courseTitle}</td>
+                              <td className="p-2">{grade.creditHours}</td><td className="p-2">{grade.totalGrade}%</td><td className="p-2 font-bold">{grade.letterGrade}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {officialSemesterReport.signature && (
+                      <footer className="mt-5 border-t border-slate-200 pt-3 text-sm text-slate-800">
+                        Digitally signed by <strong>{officialSemesterReport.signature.registrarName}</strong>
+                        <span className="block text-xs text-slate-500">Active Registrar · {new Date(officialSemesterReport.signature.signedAt).toLocaleString()}</span>
+                      </footer>
+                    )}
+                  </section>
+                )}
 
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                   <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
@@ -2772,208 +3440,195 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
               </motion.div>
             )}
 
-            {activeTab === "transcript" && (
-              <motion.div
-                key="student-transcript-tab"
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -15 }}
-                className="space-y-6"
-              >
-                <div>
-                  <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900">
-                    Official Academic Transcript
-                  </h2>
-                  <p className="text-slate-500 text-xs sm:text-sm">
-                    Download your generated digital transcript verified with a QR-verification signature.
-                  </p>
-                </div>
+{activeTab === "transcript" && (
+  <motion.div
+    key="student-transcript-tab"
+    initial={{ opacity: 0, y: 15 }}
+    animate={{ opacity: 1, y: 0 }}
+    exit={{ opacity: 0, y: -15 }}
+    className="space-y-6"
+  >
+    <div>
+      <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900">
+        Official Academic Transcript {officialTranscriptReport?.academicYear ? `(Academic Year ${officialTranscriptReport.academicYear})` : ""}
+      </h2>
+      <p className="text-slate-500 text-xs sm:text-sm">
+        Download your official transcript as a signed PDF. Locked if you have an
+        outstanding balance (BR-05).
+      </p>
+    </div>
 
-                {user.outstandingFees && user.outstandingFees > 0 ? (
-                  <div className="bg-red-50 border border-red-200 text-red-950 p-6 rounded-xl flex items-start space-x-4 max-w-2xl">
-                    <AlertCircle className="w-6 h-6 text-danger mt-1 flex-shrink-0" />
-                    <div className="space-y-2">
-                      <h4 className="font-display font-bold text-danger text-base">
-                        Transcript Locked (UC-S-13 / BR-05)
-                      </h4>
-                      <p className="text-xs md:text-sm">
-                        Academic regulations state that transcripts cannot be generated or released for students with outstanding financial balances. Your current outstanding fee balance is{" "}
-                        <strong>{user.outstandingFees} ETB</strong>.
-                      </p>
-                      <button
-                        onClick={() => setActiveTab("fees")}
-                        className="bg-danger hover:bg-red-700 text-white px-5 py-2.5 rounded-lg text-xs font-semibold transition mt-2"
-                      >
-                        Clear Fees to Unlock
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-6">
-                    <div
-                      className="bg-white border-2 border-slate-200 rounded-2xl p-4 sm:p-8 max-w-3xl shadow-xl border-t-8 border-t-amber-500 relative overflow-hidden print:shadow-none print:border-0"
-                      id="printable-transcript-view"
+    {(() => {
+      const t = transcripts[0];
+      const approvedGrades = officialTranscriptReport?.grades ?? [];
+      const blocked = (user.outstandingFees ?? 0) > 0;
+      const recordLocked = !officialTranscriptReport || officialTranscriptReport.locked;
+
+      return (
+<div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-sm space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${
+                        t?.is_approved
+                          ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                          : "bg-amber-50 text-amber-800 border border-amber-200"
+                      }`}
                     >
-                      <div className="absolute inset-0 flex items-center justify-center opacity-[0.03] pointer-events-none">
-                        <UniversitySeal className="w-96 h-96 text-primary" />
-                      </div>
-                      <div className="relative z-10">
-                        <div className="text-center border-b-2 border-slate-200/80 pb-6 space-y-2">
-                          <div className="flex justify-center mb-2">
-                            <UniversitySeal className="w-16 h-16 sm:w-18 sm:h-18 drop-shadow-md" />
-                          </div>
-                          <h3 className="font-serif font-bold text-xl sm:text-2xl tracking-tight text-slate-950 uppercase">
-                            Mekdela Amba University
-                          </h3>
-                          <p className="text-[10px] sm:text-xs uppercase tracking-widest text-slate-600 font-mono font-bold">
-                          Office of the University Registrar · የሪጅስትራር ጽሕፈት ቤት
-                          </p>
-                          <p className="text-[11px] text-slate-500 italic font-serif">
-                           "Veritas, Scientia et Virtus" · South Wollo, Amhara Region, Ethiopia
-                          </p>
-                          <div className="pt-1 flex items-center justify-center gap-2">
-                            <span className="inline-block text-[10px] bg-emerald-50 text-emerald-800 px-3 py-0.5 rounded-full font-mono font-bold border border-emerald-200 shadow-2xs">
-                             OFFICIAL DIGITAL RECORD · CRYPTOGRAPHICALLY VERIFIED
-                            </span>
-                          </div>
-                        </div>
+                      {t?.is_approved ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Official / Issued
+                        </>
+                      ) : (
+                        <>
+                          <Clock className="w-3.5 h-3.5" />
+                          Pending Registrar Sign-Off
+                        </>
+                      )}
+                    </span>
+                    <span className="text-xs text-slate-500 font-mono">
+                      {officialTranscriptReport?.signature
+                        ? `Digitally signed by: ${officialTranscriptReport.signature.registrarName}`
+                        : t?.issued_by ? `Issued by: ${t.issued_by}` : "Awaiting official annual release"}
+                    </span>
+                  </div>
 
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 py-5 text-xs border-b border-slate-100 font-sans">
-                          <div className="space-y-1.5 bg-slate-50/70 p-4 rounded-xl border border-slate-200/60">
-                            <p>
-                              <span className="text-slate-500">Student Name:</span>{" "}
-                              <strong className="text-slate-900 font-serif text-sm">{user.fullName}</strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Student ID / Matr.:</span>{" "}
-                              <strong className="text-slate-900 font-mono font-bold">{user.studentId}</strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Academic College:</span>{" "}
-                              <strong className="text-slate-800">{user.department}</strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Major Program:</span>{" "}
-                              <strong className="text-slate-800">{user.program}</strong>
-                            </p>
-                          </div>
-                          <div className="space-y-1.5 bg-slate-50/70 p-4 rounded-xl border border-slate-200/60 md:text-right">
-                            <p>
-                              <span className="text-slate-500">Issue Date:</span>{" "}
-                              <strong className="text-slate-800">
-                                {new Date().toLocaleDateString("en-US", {
-                                  year: "numeric",
-                                  month: "long",
-                                  day: "numeric",
-                                })}
-                              </strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Academic Standing:</span>{" "}
-                              <strong className="text-emerald-700 font-bold">Good Standing (Dean's Honor)</strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Cumulative GPA:</span>{" "}
-                              <strong className="text-primary-700 font-serif text-base font-bold">
-                                {user.cgpa?.toFixed(2)} / 4.00
-                              </strong>
-                            </p>
-                            <p>
-                              <span className="text-slate-500">Graduation Status:</span>{" "}
-                              <strong className="text-slate-800">In Progress (Year 4, Term II)</strong>
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="py-6 space-y-4">
-                          <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-1">
-                            <h4 className="font-serif font-bold text-slate-900 text-sm tracking-wide uppercase">
-                              Course Credits & Verified Grade Ledger
-                            </h4>
-                            <span className="text-[10px] font-mono text-slate-500">
-                              Curriculum Code: B.Sc.-SE-2023
-                            </span>
-                          </div>
-                          <div className="overflow-x-auto">
-                            <table className="w-full text-left border-collapse text-xs min-w-[600px]">
-                              <thead>
-                                <tr className="border-b-2 border-slate-200 bg-slate-100/70 text-slate-600 font-mono text-[11px]">
-                                  <th className="py-2.5 px-3">Course Code</th>
-                                  <th className="py-2.5 px-3">Course Title</th>
-                                  <th className="py-2.5 px-3 text-center">Credit Hours (ECTS)</th>
-                                  <th className="py-2.5 px-3 text-center">Letter Grade</th>
-                                  <th className="py-2.5 px-3 text-center">Grade Point</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-slate-100 text-slate-800 font-sans">
-                                {getMyGrades().map((g) => (
-                                  <tr key={g.id} className="hover:bg-slate-50/50">
-                                    <td className="py-3 px-3 font-mono font-bold text-primary-900">{g.courseCode}</td>
-                                    <td className="py-3 px-3 font-medium">{g.courseTitle}</td>
-                                    <td className="py-3 px-3 text-center font-mono">
-                                      {g.creditHours} ({Math.round(g.creditHours * 1.6)} ECTS)
-                                    </td>
-                                    <td className="py-3 px-3 text-center">
-                                      <span className="inline-block font-mono font-bold px-2 py-0.5 rounded bg-blue-50 text-primary-800 border border-blue-100">
-                                        {g.letterGrade}
-                                      </span>
-                                    </td>
-                                    <td className="py-3 px-3 text-center font-mono font-bold">
-                                      {(g.gradePoint ?? 0).toFixed(2)}
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        </div>
-
-                        <div className="border-t-2 border-slate-200 pt-6 mt-4 grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
-                          <div className="text-center space-y-1">
-                            <div className="h-10 border-b border-slate-300 flex items-end justify-center pb-1">
-                              <span className="font-serif italic text-xs text-slate-600">Dr. Befekadu Mengistu</span>
-                            </div>
-                            <p className="text-[10px] font-mono text-slate-500 uppercase">Head, Dept. of Software Eng.</p>
-                          </div>
-                          <div className="text-center flex flex-col items-center justify-center">
-                            <div className="w-16 h-16 rounded-full border-2 border-dashed border-amber-500/80 bg-amber-50/40 flex flex-col items-center justify-center p-1 shadow-inner">
-                              <span className="text-[8px] font-mono font-bold text-amber-800 leading-tight text-center">
-                                MAU OFFICIAL REGISTRAR SEAL
-                              </span>
-                            </div>
-                            <span className="text-[9px] font-mono text-slate-400 mt-1">
-                              Doc Ref: MAU-TR-{Date.now().toString().slice(-6)}
-                            </span>
-                          </div>
-                          <div className="text-center space-y-1">
-                            <div className="h-10 border-b border-slate-300 flex items-end justify-center pb-1">
-                              <span className="font-serif italic text-xs text-slate-600">Abebech Tadesse, M.Sc.</span>
-                            </div>
-                            <p className="text-[10px] font-mono text-slate-500 uppercase">University Registrar Director</p>
-                          </div>
-                        </div>
-
-                        <div className="border-t border-slate-100 mt-6 pt-4 flex flex-col sm:flex-row sm:justify-between items-center gap-2 text-[10px] font-mono text-slate-400">
-                         <p>© Mekdela Amba University Registrar's Directorate · All Rights Reserved</p>
-<p>Verification Code: VERIFY-MAU-771 · Tulu Awlia, Ethiopia</p>
-                        </div>
-                      </div>
+                  {officialTranscriptReport?.signature && (
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 print:border-emerald-600">
+                      Official transcript digitally signed by <strong>{officialTranscriptReport.signature.registrarName}</strong>
+                      <span className="block text-[11px]">Active Registrar · {new Date(officialTranscriptReport.signature.signedAt).toLocaleString()}</span>
                     </div>
+                  )}
 
-                    <div className="flex gap-3">
-                      <button
-                        onClick={() => window.print()}
-                        className="university-gradient hover:opacity-95 text-white px-6 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition flex items-center space-x-2 shadow-md border border-amber-400/20"
-                      >
-                        <Download className="w-4 h-4" />
-                        <span>Print Official Certificate PDF</span>
-                      </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 block">
+                        Student
+                      </span>
+                      <p className="text-sm font-bold text-slate-800">{user.fullName}</p>
+                      <p className="text-xs text-slate-500 font-mono">{user.studentId || "—"}</p>
+                    </div>
+                    <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 block">
+                        CGPA
+                      </span>
+                      <p className="text-2xl font-display font-black text-slate-900">
+                        {Number(t?.cgpa ?? user.cgpa ?? 0).toFixed(2)}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        Earned credits: {t?.total_credits ?? 0} · Attempted:{" "}
+                        {approvedGrades.reduce((s, g) => s + (g.creditHours || 0), 0)}
+                      </p>
                     </div>
                   </div>
-                )}
-              </motion.div>
-            )}
 
+{t?.verification_code && (
+                    <div className="p-3 rounded-xl bg-cyan-50 border border-cyan-200 flex items-start space-x-3 text-xs">
+                      <ShieldCheck className="w-4 h-4 text-cyan-600 mt-0.5 shrink-0" />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <span className="font-bold text-cyan-900">Verification Code</span>
+                        <p className="font-mono text-cyan-800 break-all">
+                          {t.verification_code}
+                        </p>
+                        {t?.document_hash && (
+                          <p className="font-mono text-[11px] text-cyan-700 break-all">
+                            SHA-256: {t.document_hash}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {t?.is_approved && (
+                    <div className="p-5 rounded-xl bg-gradient-to-br from-amber-50 via-white to-emerald-50 border-2 border-amber-300/80 shadow-sm space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider font-bold text-amber-800">
+                          <Award className="w-4 h-4 text-amber-600" />
+                          Certificate of Academic Record
+                        </span>
+                        <span className="text-[11px] font-mono text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded-full">
+                          Verified
+                        </span>
+                      </div>
+                      <p className="text-sm text-slate-700">
+                        This certifies that <strong className="text-slate-900">{user.fullName}</strong>{" "}
+                        ({user.studentId || "—"}) holds an official transcript record with CGPA{" "}
+                        <strong className="text-slate-900">
+                          {Number(t?.cgpa ?? user.cgpa ?? 0).toFixed(2)}
+                        </strong>{" "}
+                        and <strong className="text-slate-900">{t?.total_credits ?? 0}</strong> earned
+                        credits, issued by{" "}
+                        <strong className="text-slate-900">{t?.issued_by || "Registrar"}</strong>.
+                      </p>
+                      <div className="text-[11px] font-mono text-slate-500 flex flex-wrap gap-x-6 gap-y-1 pt-1 border-t border-amber-200/60">
+                        <span>Code: {t.verification_code || "—"}</span>
+                        {t?.document_hash && (
+                          <span className="break-all">SHA-256: {t.document_hash}</span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+          {blocked ? (
+            <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-start space-x-3">
+              <Lock className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold block mb-1">Transcript locked (BR-05)</span>
+                Outstanding balance:{" "}
+                <strong>{(user.outstandingFees ?? 0).toLocaleString()} ETB</strong>.
+                Clear your fees via the Finance tab first.
+              </div>
+            </div>
+          ) : recordLocked ? (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              <span className="font-bold block mb-1">Academic-year transcript locked.</span>
+              {officialTranscriptReport?.reason || "Transcript lock status is unavailable. Refresh before exporting."}
+            </div>
+          ) : approvedGrades.length === 0 ? (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              No finalized grades are available for this academic year.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-100 text-slate-600 font-mono uppercase text-[10px] tracking-wider">
+                  <tr>
+                    <th className="text-left p-2">Code</th>
+                    <th className="text-left p-2">Course</th>
+                    <th className="text-right p-2">Cr</th>
+                    <th className="text-right p-2">Grade</th>
+                    <th className="text-right p-2">GP</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {approvedGrades.map((g) => (
+                    <tr key={g.id} className="border-t border-slate-100">
+                      <td className="p-2 font-mono font-bold text-primary">
+                        {g.courseCode}
+                      </td>
+                      <td className="p-2">{g.courseTitle}</td>
+                      <td className="p-2 text-right">{g.creditHours}</td>
+                      <td className="p-2 text-right font-bold">{g.letterGrade}</td>
+                      <td className="p-2 text-right">{g.gradePoint?.toFixed(2)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+<button
+                    onClick={handleDownloadTranscriptPdf}
+                    disabled={blocked || recordLocked || approvedGrades.length === 0}
+                    className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-primary hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-sm flex items-center justify-center space-x-2 transition"
+                  >
+            <Download className="w-4 h-4" />
+            <span>Download Official Transcript (PDF)</span>
+          </button>
+        </div>
+      );
+    })()}
+  </motion.div>
+)}
             {activeTab === "fees" && (
               <motion.div
                 key="student-fees-tab"
@@ -2987,66 +3642,173 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                     Outstanding Semester Fees
                   </h2>
                   <p className="text-slate-500 text-xs sm:text-sm">
-                    Review your tuition balance and verify online card payments directly.
+                    Review your tuition balance and verify manual payments directly.
                   </p>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                  <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-4">
-                    <span className="text-xs uppercase text-slate-400 font-mono tracking-widest font-bold">
-                      Tuition Fee Due
-                    </span>
-                    <h3 className="text-3xl font-display font-bold text-slate-900">
-                      {user.outstandingFees ? `${user.outstandingFees} ETB` : "0.00 ETB"}
-                    </h3>
-                    {user.outstandingFees && user.outstandingFees > 0 ? (
-                      <div className="bg-red-50 text-danger border border-red-100 p-3.5 rounded-lg text-xs flex items-start space-x-2">
-                        <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
-                        <span>Outstanding tuition balance blocks course enrollment and transcript download.</span>
-                      </div>
-                    ) : (
-                      <div className="bg-emerald-50 text-success border border-emerald-100 p-3.5 rounded-lg text-xs flex items-start space-x-2">
-                        <CheckCircle2 className="w-4 h-4 flex-shrink-0 mt-0.5" />
-                        <span>All fees cleared! You have no outstanding balance.</span>
-                      </div>
-                    )}
-                    {user.outstandingFees && user.outstandingFees > 0 && (
-                      <button
-                        onClick={() => {
-                          setPayAmount(user.outstandingFees || 0);
-                          setShowPayModal(true);
-                        }}
-                        className="w-full bg-primary hover:bg-primary-600 text-white py-2.5 rounded-lg text-xs font-semibold transition"
-                      >
-                        Clear Fees
-                      </button>
-                    )}
-                  </div>
-
                   <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-3 md:col-span-2 text-xs">
                     <h4 className="font-display font-bold text-slate-800 text-sm">Payment Methods & Instructions</h4>
                     <p className="text-slate-500 leading-relaxed">
-                      You can pay your tuition online safely using credit card or Telebirr integrations. Verification of payments is completed instantly.
+                      Pay your tuition via Commercial Bank of Ethiopia (CBE), then submit the transaction reference and receipt below for Finance Officer verification.
                     </p>
                     <div className="border-t border-slate-100 pt-3 space-y-2">
                       <div className="flex justify-between py-1">
                         <span className="text-slate-400 font-mono">Account Bank</span>
-                        <strong className="text-slate-800">Commercial Bank of Ethiopia</strong>
+                        <strong className="text-slate-800">Commercial Bank of Ethiopia (CBE)</strong>
                       </div>
                       <div className="flex justify-between py-1">
                         <span className="text-slate-400 font-mono">Account Name</span>
                         <strong className="text-slate-800">Mekdela Amba University</strong>
                       </div>
                       <div className="flex justify-between py-1">
-                        <span className="text-slate-400 font-mono">Routing Number (ABA)</span>
-                        <strong className="text-slate-800 font-mono">CBETETAA</strong>
-                      </div>
-                      <div className="flex justify-between py-1">
                         <span className="text-slate-400 font-mono">Account Number</span>
-                        <strong className="text-slate-800 font-mono">1000-2345-6789-01</strong>
+                        <strong className="text-slate-800 font-mono">1000625351132</strong>
                       </div>
                     </div>
                   </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  <form
+                    onSubmit={handleManualPaymentSubmit}
+                    className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-sm space-y-4"
+                  >
+                    <div>
+                      <h3 className="font-display font-bold text-slate-900">Submit a Manual Payment</h3>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Enter your payment details and attach the receipt for review.
+                      </p>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label htmlFor="manual-payment-fee-type" className="block text-xs font-semibold text-slate-600">
+                        Fee type
+                      </label>
+                      <select
+                        id="manual-payment-fee-type"
+                        required
+                        value={manualFeeType}
+                        onChange={(event) => setManualFeeType(event.target.value as ManualPaymentFeeType | "")}
+                        className="w-full border border-slate-200 rounded-lg px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-primary/30"
+                      >
+                        <option value="">Select fee type</option>
+                        <option value="Course Fee">Course Fee</option>
+                        <option value="Due Date Fee">Due Date Fee</option>
+                        <option value="Lost ID Card">Lost ID Card</option>
+                        <option value="Other">Other</option>
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label htmlFor="manual-payment-amount" className="block text-xs font-semibold text-slate-600">
+                          Amount (ETB)
+                        </label>
+                        <input
+                          id="manual-payment-amount"
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          required
+                          value={manualPaymentAmount}
+                          onChange={(event) => setManualPaymentAmount(event.target.value)}
+                          className="w-full border border-slate-200 rounded-lg px-3 py-2.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/30"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label htmlFor="manual-payment-reference" className="block text-xs font-semibold text-slate-600">
+                          Transaction reference
+                        </label>
+                        <input
+                          id="manual-payment-reference"
+                          type="text"
+                          maxLength={100}
+                          required
+                          value={manualTransactionReference}
+                          onChange={(event) => setManualTransactionReference(event.target.value)}
+                          className="w-full border border-slate-200 rounded-lg px-3 py-2.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/30"
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label htmlFor="manual-payment-receipt" className="block text-xs font-semibold text-slate-600">
+                        Receipt (PDF, JPG, PNG, or WEBP; max 10 MB)
+                      </label>
+                      <input
+                        ref={manualPaymentReceiptInputRef}
+                        id="manual-payment-receipt"
+                        type="file"
+                        accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp"
+                        required
+                        onChange={(event) => setManualPaymentReceipt(event.target.files?.[0] ?? null)}
+                        className="w-full text-xs text-slate-600 file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-200"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={submittingManualPayment}
+                      className="w-full rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-primary-600 disabled:cursor-wait disabled:opacity-60"
+                    >
+                      {submittingManualPayment ? "Submitting…" : "Submit Payment"}
+                    </button>
+                  </form>
+
+                  <section className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-sm space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h3 className="font-display font-bold text-slate-900">My Payment Submissions</h3>
+                        <p className="text-xs text-slate-500 mt-1">Track the status of receipts you have submitted.</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void refreshManualPayments()}
+                        disabled={loadingManualPayments}
+                        className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-wait disabled:opacity-50"
+                      >
+                        Refresh
+                      </button>
+                    </div>
+                    {loadingManualPayments ? (
+                      <p className="text-xs text-slate-500 py-3" role="status">Loading submissions…</p>
+                    ) : manualPayments.length === 0 ? (
+                      <p className="text-xs text-slate-500 py-3">No manual payments submitted yet.</p>
+                    ) : (
+                      <ul className="divide-y divide-slate-100">
+                        {manualPayments.map((payment) => (
+                          <li key={payment.id} className="flex items-start justify-between gap-3 py-3 first:pt-1">
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-slate-800">
+                                {payment.feeType} · {Number(payment.amount).toLocaleString()} ETB
+                              </p>
+                              <p className="mt-1 text-[11px] text-slate-500">
+                                Ref: {payment.transactionReference} · {new Date(payment.createdAt).toLocaleDateString()}
+                              </p>
+                              {payment.status === "Rejected" && payment.rejectionReason && (
+                                <p className="mt-1 text-[11px] text-rose-700">
+                                  Reason: {payment.rejectionReason}
+                                </p>
+                              )}
+                              {payment.reviewedAt && (
+                                <p className="mt-1 text-[11px] text-slate-500">
+                                  Reviewed by {payment.reviewedByName || "Finance Officer"} · {new Date(payment.reviewedAt).toLocaleDateString()}
+                                </p>
+                              )}
+                            </div>
+                            <span
+                              className={`shrink-0 rounded-full border px-2 py-1 text-[10px] font-semibold ${
+                                payment.status === "Approved"
+                                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                  : payment.status === "Rejected"
+                                  ? "border-rose-200 bg-rose-50 text-rose-700"
+                                  : "border-amber-200 bg-amber-50 text-amber-700"
+                              }`}
+                            >
+                              {payment.status}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
                 </div>
 
                 {showPayModal && (
@@ -3117,6 +3879,215 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
               </motion.div>
             )}
 
+          {activeTab === "registration" && (
+  <motion.div
+    key="student-registration-slips"
+    initial={{ opacity: 0, y: 12 }}
+    animate={{ opacity: 1, y: 0 }}
+    exit={{ opacity: 0, y: -12 }}
+    className="space-y-6"
+  >
+    {/* Top Action Bar (hidden when printing) */}
+    <div className="flex flex-wrap items-start justify-between gap-3 print:hidden">
+      <div>
+        <h2 className="text-xl font-display font-bold text-slate-900 sm:text-2xl">
+          Registration Slip
+        </h2>
+        <p className="mt-1 text-sm text-slate-500">
+          Review your courses and credit hours before submitting to the Registrar.
+        </p>
+      </div>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => void refreshRegistrationSlips()}
+          disabled={loadingRegistrationSlips}
+          className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:opacity-50"
+        >
+          {loadingRegistrationSlips ? "Refreshing..." : "Refresh"}
+        </button>
+        {registrationSlips.length > 0 && (
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="rounded-xl bg-slate-900 px-3.5 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-slate-800"
+          >
+            Print / Download PDF
+          </button>
+        )}
+      </div>
+    </div>
+
+    {(user as User & { semesterRegistrationLocked?: boolean }).semesterRegistrationLocked && (
+      <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-sm text-amber-900 print:hidden">
+        Registration for this semester is currently locked. An approved slip will unlock the matching semester.
+      </div>
+    )}
+
+    {loadingRegistrationSlips && registrationSlips.length === 0 ? (
+      <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500 shadow-sm">
+        Loading registration slips...
+      </div>
+    ) : registrationSlips.length === 0 ? (
+      <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
+        Your department head has not sent a registration slip yet.
+      </div>
+    ) : (
+      <div className="space-y-6">
+        {registrationSlips.map((slip) => {
+          const statusClasses =
+            slip.status === "approved"
+              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+              : slip.status === "rejected"
+                ? "bg-rose-50 text-rose-700 border-rose-200"
+                : "bg-amber-50 text-amber-700 border-amber-200";
+
+          return (
+            <article
+              key={slip.id}
+className="w-full overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm print:mx-auto print:max-w-4xl print:border-slate-300 print:shadow-none"
+            >
+              {/* Official University Letterhead */}
+              <div className="border-b-2 border-slate-900 bg-slate-50/70 px-6 py-5 sm:px-8">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-slate-500">
+                      Mekdela Amba University
+                    </p>
+                    <h3 className="mt-1 text-lg font-display font-bold text-slate-900 sm:text-xl">
+                      Official Course Registration Slip
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Office of the Registrar · Student Information System
+                    </p>
+                  </div>
+                  <div className="flex flex-col items-end gap-1.5">
+                    <span
+                      className={`inline-flex items-center rounded-full border px-3 py-1 text-xs font-bold capitalize ${statusClasses}`}
+                    >
+                      {slip.status.replace(/_/g, " ")}
+                    </span>
+                    <span className="text-[11px] font-medium text-slate-500">
+                      Academic Year {slip.academicYear} · Semester {slip.semester}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-6 p-6 sm:p-8">
+                {/* Student & Term Metadata Grid */}
+                <div className="grid grid-cols-1 gap-4 rounded-lg border border-slate-100 bg-slate-50/80 p-4 sm:grid-cols-3">
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      Academic Term
+                    </p>
+                    <p className="mt-0.5 text-sm font-semibold text-slate-900">
+                      {slip.academicYear} · Semester {slip.semester}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      Prepared By
+                    </p>
+                    <p className="mt-0.5 text-sm font-semibold capitalize text-slate-900">
+                      {slip.deptHeadName || "Department Head"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      Student Name
+                    </p>
+                    <p className="mt-0.5 text-sm font-semibold text-slate-900">
+                      {user?.fullName || user?.name || user?.username || "Student"}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Courses Table */}
+                <div className="overflow-x-auto rounded-lg border border-slate-200">
+                  <table className="w-full border-collapse text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                        <th className="w-12 px-4 py-3">#</th>
+                        <th className="w-36 px-4 py-3">Course Code</th>
+                        <th className="px-4 py-3">Course Title</th>
+                        <th className="w-32 px-4 py-3 text-right">Credit Hours</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {slip.items.map((item, idx) => (
+                        <tr key={`${slip.id}-${item.courseId}`} className="hover:bg-slate-50/50">
+                          <td className="px-4 py-3 text-slate-500">{idx + 1}</td>
+                          <td className="px-4 py-3 font-mono text-xs font-bold uppercase text-slate-800">
+                            {item.courseCode}
+                          </td>
+                          <td className="px-4 py-3 font-medium capitalize text-slate-800">
+                            {item.courseTitle}
+                          </td>
+                          <td className="px-4 py-3 text-right font-semibold text-slate-800">
+                            {item.creditHours}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="border-t-2 border-slate-200 bg-slate-50/90 font-bold text-slate-900">
+                        <td colSpan={3} className="px-4 py-3 text-right text-xs uppercase tracking-wider text-slate-600">
+                          Total Credit Hours
+                        </td>
+                        <td className="px-4 py-3 text-right text-sm">
+                          {slip.totalCredits}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+
+                {/* Rejection Feedback */}
+                {slip.status === "rejected" && slip.rejectionReason && (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+                    <b>Registrar feedback:</b> {slip.rejectionReason}
+                  </div>
+                )}
+
+                {/* Official Verification / Action Footer */}
+                <div className="flex flex-wrap items-end justify-between gap-4 border-t border-slate-200 pt-5">
+                  <div className="text-xs text-slate-500">
+                    {slip.status === "approved" ? (
+                      <p className="font-medium text-emerald-700">
+                        ✓ Electronically approved and verified via MAU Smart Campus.
+                      </p>
+                    ) : (
+                      <p>Student Signature: _________________________</p>
+                    )}
+                    <p className="mt-1">
+                      Department Head: <span className="font-medium capitalize text-slate-700">{slip.deptHeadName || "Department Head"}</span>
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-3 print:hidden">
+                    {slip.status === "submitted_to_student" && (
+                      <button
+                        type="button"
+                        onClick={() => void submitSlipToRegistrar(slip)}
+                        disabled={submittingSlipId === slip.id}
+                        className="rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:opacity-95 disabled:opacity-50"
+                      >
+                        {submittingSlipId === slip.id
+                          ? "Submitting..."
+                          : "Verify and submit to Registrar"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    )}
+  </motion.div>
+)}
             {/* DIGITAL CLEARANCE: the full Clearance System embedded edge-to-edge */}
             {activeTab === "clearance" && (
               <motion.div
@@ -3231,7 +4202,182 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -15 }}
               >
-                <SmartCampusFacilities user={user} />
+                <div className="space-y-6">
+                  <h2 className="font-serif font-bold text-xl text-slate-900 flex items-center space-x-2">
+                    <Cpu className="w-5 h-5 text-primary" />
+                    <span>Lab Availability &amp; Timetable</span>
+                  </h2>
+
+                  {loadingStudentFacilities ? (
+                    <div className="text-center py-8 text-xs text-slate-400 bg-white rounded-2xl border border-slate-200">
+                      Loading facilities…
+                    </div>
+                  ) : studentFacilities.length === 0 ? (
+                    <div className="text-center py-8 text-xs text-slate-400 bg-white rounded-2xl border border-slate-200">
+                      No facilities are available.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      {studentFacilities.map((facility: any) => (
+                        <div
+                          key={facility.id ?? facility.facility_code}
+                          className="p-5 rounded-2xl bg-white border border-slate-200 shadow-xs space-y-3"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="px-2.5 py-0.5 rounded-md text-[10px] font-mono font-bold bg-cyan-50 text-cyan-700 border border-cyan-200">
+                              {facility.facility_code ?? "—"}
+                            </span>
+                            {facility.is_active === false ? (
+                              <span className="text-[11px] font-bold text-rose-600">Inactive</span>
+                            ) : (
+                              <span className="text-[11px] font-bold text-emerald-600">Active</span>
+                            )}
+                          </div>
+                          <div>
+                            <h4 className="font-serif font-bold text-sm text-slate-900">
+                              {facility.name ?? "Unnamed facility"}
+                            </h4>
+                            <p className="text-xs text-slate-500 mt-1">
+                              {[facility.building, facility.room_number].filter(Boolean).join(" · ") || "Room details unavailable"}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 pt-2 border-t border-slate-100">
+                            <span>{facility.facility_type ?? "Facility"}</span>
+                            <span className="font-semibold text-primary">{facility.campus ?? "Campus unavailable"}</span>
+                          </div>
+                          {Number(facility.capacity ?? 0) > 0 && (
+                            <p className="text-xs text-slate-500">Capacity: {facility.capacity}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="space-y-3">
+                    <h4 className="font-serif font-bold text-base text-slate-900 flex items-center space-x-2">
+                      <Calendar className="w-5 h-5 text-primary" />
+                      <span>Confirmed Facility Schedules &amp; Passes</span>
+                    </h4>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 bg-white p-3 rounded-2xl border border-slate-200">
+                      <label className="text-xs text-slate-600">
+                        <span className="block mb-1 font-bold">Instructor</span>
+                        <select
+                          value={facilityInstructorFilter}
+                          onChange={(event) => setFacilityInstructorFilter(event.target.value)}
+                          className="w-full rounded-lg border border-slate-200 px-2.5 py-2 text-xs"
+                        >
+                          <option value="ALL">All instructors</option>
+                          {facilityInstructorOptions.map((name) => (
+                            <option key={name} value={name}>{name}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="text-xs text-slate-600">
+                        <span className="block mb-1 font-bold">Course</span>
+                        <select
+                          value={facilityCourseFilter}
+                          onChange={(event) => setFacilityCourseFilter(event.target.value)}
+                          className="w-full rounded-lg border border-slate-200 px-2.5 py-2 text-xs"
+                        >
+                          <option value="ALL">All courses</option>
+                          {facilityCourseOptions.map((course) => (
+                            <option key={course} value={course}>{course}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="text-xs text-slate-600">
+                        <span className="block mb-1 font-bold">Lab / Room</span>
+                        <select
+                          value={facilityRoomFilter}
+                          onChange={(event) => setFacilityRoomFilter(event.target.value)}
+                          className="w-full rounded-lg border border-slate-200 px-2.5 py-2 text-xs"
+                        >
+                          <option value="ALL">All labs & rooms</option>
+                          {facilityRoomOptions.map((room) => (
+                            <option key={room} value={room}>{room}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="text-xs text-slate-600">
+                        <span className="block mb-1 font-bold">Day / Date</span>
+                        <input
+                          type="date"
+                          value={facilityDateFilter}
+                          onChange={(event) => setFacilityDateFilter(event.target.value)}
+                          className="w-full rounded-lg border border-slate-200 px-2.5 py-2 text-xs"
+                        />
+                      </label>
+                      <div className="flex items-end">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFacilityInstructorFilter("ALL");
+                            setFacilityCourseFilter("ALL");
+                            setFacilityRoomFilter("ALL");
+                            setFacilityDateFilter("");
+                          }}
+                          className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                        >
+                          Reset filters
+                        </button>
+                      </div>
+                    </div>
+
+                    {loadingStudentFacilities ? (
+                      <div className="text-center py-8 text-xs text-slate-400 bg-white rounded-2xl border border-slate-200">
+                        Loading reservations…
+                      </div>
+                    ) : filteredStudentFacilityBookings.length === 0 ? (
+                      <div className="text-center py-8 text-xs text-slate-400 bg-white rounded-2xl border border-slate-200">
+                        No reservations match the current filters.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-3">
+                        {filteredStudentFacilityBookings.map((booking: any) => (
+                          <div
+                            key={booking.id}
+                            className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                              <div className="space-y-1.5">
+                                <p className="font-bold text-sm text-slate-900">
+                                  {getBookingRoomName(booking)}
+                                </p>
+                                <p className="text-xs text-slate-600">
+                                  <span className="font-bold">Purpose / Course:</span>{" "}
+                                  {booking.department || booking.purpose
+                                    ? [booking.department, booking.purpose].filter(Boolean).join(" · ")
+                                    : "Not specified"}
+                                </p>
+                                <p className="text-xs text-slate-600">
+                                  <span className="font-bold">Booked by:</span>{" "}
+                                  {booking.requester_name ?? booking.requested_by_name ?? booking.bookedBy ?? "Instructor"}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                                <span className="flex items-center space-x-1">
+                                  <Calendar className="w-3.5 h-3.5 text-primary" />
+                                  <span>{booking.date ?? "Date unavailable"}</span>
+                                </span>
+                                {(booking.start_time || booking.startTime) && (
+                                  <span className="flex items-center space-x-1">
+                                    <Clock className="w-3.5 h-3.5 text-cyan-600" />
+                                    <span>
+                                      {booking.start_time ?? booking.startTime}
+                                      {" - "}
+                                      {booking.end_time ?? booking.endTime ?? "—"}
+                                    </span>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
               </motion.div>
             )}
 
@@ -3254,7 +4400,34 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -15 }}
               >
-                <StudentClinicDashboard user={user} />
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between bg-white border border-slate-200 rounded-xl p-4">
+                    <div>
+                      <h3 className="font-bold text-slate-800 flex items-center gap-2">
+                        <HeartPulse className="w-5 h-5 text-teal-700" />
+                        MAU CareSync — Student Clinic Portal
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Digital health pass, queue status, exam excuses, and self-service.
+                      </p>
+                    </div>
+                    <a
+                      href={`${CARESYNC_PORTAL_URL}/?studentId=${encodeURIComponent(user.studentId || "")}${clinicSsoToken ? `&token=${encodeURIComponent(clinicSsoToken)}` : ""}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg"
+                    >
+                      Open in new tab
+                    </a>
+                  </div>
+
+                  <iframe
+                    src={`${CARESYNC_PORTAL_URL}/?studentId=${encodeURIComponent(user.studentId || "")}${clinicSsoToken ? `&token=${encodeURIComponent(clinicSsoToken)}` : ""}`}
+                    title="MAU CareSync Student Portal"
+                    className="w-full rounded-xl border border-slate-200 bg-white"
+                    style={{ height: "calc(100vh - 220px)", minHeight: 600, border: "none" }}
+                  />
+                </div>
               </motion.div>
             )}
           </AnimatePresence>
@@ -3607,7 +4780,7 @@ export default function StudentDashboard({ user, onLogout }: StudentDashboardPro
           initialLocation={
             readingList.findItem(openReaderResource.id)?.lastLocation
           }
-          onClose={() => setOpenReaderResource(null)}
+          onClose={closeLibraryReader}
           onProgress={(percent, location) => {
             readingList.updateProgress(
               openReaderResource.id,

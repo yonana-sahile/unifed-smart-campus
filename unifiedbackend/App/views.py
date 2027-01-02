@@ -1,22 +1,24 @@
-from rest_framework import viewsets, status, permissions
+from rest_framework import mixins, viewsets, status, permissions
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import authenticate
-from django.db.models import Avg, Count, Q, F
+from django.db.models import Avg, Count, Q, F, Sum
 from django.forms.models import model_to_dict
 from django.core.serializers.json import DjangoJSONEncoder
 from django.core.exceptions import PermissionDenied
+from django.db import transaction
 from django.utils import timezone
 from django.core.mail import send_mail
 from django.conf import settings
+import math
 from .models import *
 from .serializers import *
 from .permissions import *
 import requests
-from django.http import HttpResponse, StreamingHttpResponse
+from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from rest_framework.exceptions import NotFound
 from .camera_utils import encrypt, decrypt, is_private_ip, camera_get, camera_stream
 
@@ -54,7 +56,6 @@ class QueryStringJWTAuth(BaseAuthentication):
             raise AuthenticationFailed(f"Invalid stream token: {exc}")
 
 
-from django.db import transaction
 import json
 import random
 import secrets
@@ -258,6 +259,83 @@ def _student_course_ids(user):
     return set(list(sub) + list(grd) + list(at))
 
 
+def _semester_result_state(student, academic_year, semester):
+    grades = list(
+        Grade.objects.filter(
+            student=student,
+            course__academic_year=academic_year,
+            course__semester=str(semester),
+        ).select_related('course__instructor').order_by('course_code')
+    )
+    if not grades:
+        return {
+            'complete': False,
+            'reason': f'No course registrations were found for semester {semester} of academic year {academic_year}.',
+            'grades': grades,
+        }
+
+    pending = [
+        grade for grade in grades
+        if grade.status not in ('SUBMITTED', 'APPROVED')
+    ]
+    if pending:
+        instructors = sorted({
+            grade.course.instructor.full_name or grade.course.instructor.username
+            for grade in pending
+        })
+        names = ', '.join(instructors)
+        return {
+            'complete': False,
+            'reason': f'Waiting for finalized results from {names}.',
+            'grades': grades,
+        }
+    return {'complete': True, 'reason': '', 'grades': grades}
+
+
+def _academic_year_result_state(student, academic_year):
+    for semester in (1, 2):
+        state = _semester_result_state(student, academic_year, semester)
+        if not state['complete']:
+            return {
+                'complete': False,
+                'reason': f'Semester {semester} is not complete: {state["reason"]}',
+                'grades': [],
+            }
+    grades = list(
+        Grade.objects.filter(
+            student=student,
+            course__academic_year=academic_year,
+            course__semester__in=('1', '2'),
+            status__in=('SUBMITTED', 'APPROVED'),
+        ).select_related('course').order_by('course__semester', 'course_code')
+    )
+    return {'complete': True, 'reason': '', 'grades': grades}
+
+
+def _active_registrar():
+    active_registrars = list(User.objects.filter(
+        role='REGISTRAR',
+        is_active=True,
+        is_active_registrar=True,
+    ).order_by('pk'))
+    if len(active_registrars) != 1 or not (active_registrars[0].full_name or '').strip():
+        return None
+    return active_registrars[0]
+
+
+def _audit_academic_record(request, action, entity_type, entity_id, description):
+    AuditLog.objects.create(
+        user=request.user,
+        user_name=request.user.full_name or request.user.username,
+        user_role=request.user.role,
+        action=action,
+        entity_type=entity_type,
+        entity_id=str(entity_id),
+        ip_address=request.META.get('REMOTE_ADDR'),
+        description=description,
+    )
+
+
 # ---------- USER ----------
 class UserViewSet(BaseViewSet):
     queryset = User.objects.all()
@@ -270,8 +348,27 @@ class UserViewSet(BaseViewSet):
 
     @action(detail=True, methods=['put'], permission_classes=[permissions.IsAuthenticated])
     def update_user(self, request, pk=None):
-        user = self.get_object()
-        serializer = UserSerializer(user, data=request.data, partial=True)
+        target = self.get_object()
+
+        # Only the user themselves, or staff, may edit the record
+        if request.user.id != target.id and request.user.role not in (
+            "ADMIN", "REGISTRAR", "DEPARTMENT_HEAD", "DEAN",
+        ):
+            return Response(
+                {"error": "You can only edit your own profile."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        # Sensitive fields — staff only
+        staff_only = {"role", "outstanding_fees", "cgpa", "student_id", "department", "program"}
+        for key in staff_only:
+            if key in request.data and request.user.role not in ("ADMIN", "REGISTRAR"):
+                return Response(
+                    {"error": f"Only an admin or registrar can change '{key}'."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        serializer = UserSerializer(target, data=request.data, partial=True)
         if serializer.is_valid():
             serializer.save()
             return Response(serializer.data)
@@ -367,6 +464,72 @@ class UserViewSet(BaseViewSet):
         reset_record.delete()
 
         return Response({"message": "Password reset successful."})
+
+
+# ---------- STAFF REGISTRATION ----------
+class StaffRegistrationViewSet(
+    mixins.ListModelMixin,
+    mixins.CreateModelMixin,
+    viewsets.GenericViewSet,
+):
+    serializer_class = StaffRegistrationSerializer
+    permission_classes = [IsITAdmin]
+    queryset = User.objects.none()
+
+    def get_queryset(self):
+        return User.objects.filter(role__in=STAFF_REGISTRATION_ROLES).order_by(
+            'last_name', 'first_name', 'username',
+        )
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        staff_user = serializer.save()
+        AuditLog.objects.create(
+            user=self.request.user,
+            user_name=self.request.user.full_name or self.request.user.username,
+            user_role=self.request.user.role,
+            action='CREATE_STAFF_ACCOUNT',
+            entity_type='User',
+            entity_id=str(staff_user.pk),
+            ip_address=self.request.META.get('REMOTE_ADDR'),
+            description=(
+                f"Created staff account {staff_user.full_name} "
+                f"({staff_user.role}) in {staff_user.department}."
+            ),
+        )
+
+    @action(detail=True, methods=['patch'], url_path='registrar-status')
+    @transaction.atomic
+    def set_registrar_status(self, request, pk=None):
+        staff_user = self.get_object()
+        if staff_user.role != 'REGISTRAR':
+            return Response(
+                {'error': 'Only Registrar accounts can be designated as active Registrar.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        is_active_registrar = request.data.get('is_active_registrar')
+        if not isinstance(is_active_registrar, bool):
+            return Response(
+                {'is_active_registrar': 'A boolean value is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        staff_user.is_active_registrar = is_active_registrar
+        staff_user.save(update_fields=['is_active_registrar'])
+        AuditLog.objects.create(
+            user=request.user,
+            user_name=request.user.full_name or request.user.username,
+            user_role=request.user.role,
+            action='SET_ACTIVE_REGISTRAR',
+            entity_type='User',
+            entity_id=str(staff_user.pk),
+            ip_address=request.META.get('REMOTE_ADDR'),
+            description=(
+                f"Set {staff_user.full_name} active Registrar designation "
+                f"to {is_active_registrar}."
+            ),
+        )
+        return Response(self.get_serializer(staff_user).data)
 
 
 # ---------- COURSE ----------
@@ -469,8 +632,436 @@ class CourseViewSet(BaseViewSet):
 
 
 # ---------- COURSE MATERIAL ----------
+class CourseScheduleViewSet(BaseViewSet):
+    serializer_class = CourseScheduleSerializer
+
+    def get_permissions(self):
+        if self.action in ('list', 'retrieve'):
+            return [permissions.IsAuthenticated()]
+        return [IsDeptHead()]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = CourseSchedule.objects.select_related(
+            'course', 'course__instructor',
+        )
+        if user.role == 'DEPARTMENT_HEAD':
+            department = (user.department or '').strip()
+            return queryset.filter(course__department__iexact=department) if department else queryset.none()
+        if user.role == 'INSTRUCTOR':
+            return queryset.filter(course__instructor=user)
+        if user.role == 'STUDENT':
+            department = (user.department or '').strip()
+            return queryset.filter(course__department__iexact=department) if department else queryset
+        return queryset.none()
+
+
+    @staticmethod
+    def _audit(request, schedule, action):
+        user_name = request.user.full_name or request.user.username
+        AuditLog.objects.create(
+            user=request.user,
+            user_name=user_name,
+            user_role=request.user.role,
+            action=action,
+            entity_type='CourseSchedule',
+            entity_id=str(schedule.pk),
+            ip_address=request.META.get('REMOTE_ADDR'),
+            description=(
+                f"{action} schedule for {schedule.course.course_code} in "
+                f"{schedule.room} on {schedule.day_of_week} "
+                f"{schedule.start_time:%H:%M}-{schedule.end_time:%H:%M}."
+            ),
+        )
+
+    @staticmethod
+    def _validate_no_overlap(course, room, day_of_week, start_time, end_time,
+                             academic_year, semester, exclude_id=None):
+        conflicts = CourseSchedule.objects.filter(
+            academic_year=academic_year,
+            semester=semester,
+            day_of_week=day_of_week,
+            start_time__lt=end_time,
+            end_time__gt=start_time,
+        ).filter(
+            Q(room__iexact=room)
+            | Q(course__instructor_id=course.instructor_id)
+        )
+        if exclude_id is not None:
+            conflicts = conflicts.exclude(pk=exclude_id)
+        conflict = conflicts.select_related('course').first()
+        if conflict:
+            raise DRFValidationError({
+                'schedule': (
+                    f"Time overlaps with {conflict.course.course_code} "
+                    f"in {conflict.room} on {conflict.day_of_week}."
+                )
+            })
+
+    def _validate_department_course(self, course):
+        department = (self.request.user.department or '').strip().casefold()
+        if not department or (course.department or '').strip().casefold() != department:
+            raise DRFValidationError({
+                'course': 'You may only schedule courses in your department.'
+            })
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        values = serializer.validated_data
+        self._validate_department_course(values['course'])
+        self._validate_no_overlap(
+            values['course'], values['room'], values['day_of_week'],
+            values['start_time'], values['end_time'],
+            values['academic_year'], values['semester'],
+        )
+        schedule = serializer.save()
+        self._audit(self.request, schedule, 'CREATE')
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        values = serializer.validated_data
+        instance = serializer.instance
+        course = values.get('course', instance.course)
+        room = values.get('room', instance.room)
+        day_of_week = values.get('day_of_week', instance.day_of_week)
+        start_time = values.get('start_time', instance.start_time)
+        end_time = values.get('end_time', instance.end_time)
+        academic_year = values.get('academic_year', instance.academic_year)
+        semester = values.get('semester', instance.semester)
+        self._validate_department_course(course)
+        self._validate_no_overlap(
+            course, room, day_of_week, start_time, end_time,
+            academic_year, semester, exclude_id=instance.pk,
+        )
+        schedule = serializer.save()
+        self._audit(self.request, schedule, 'UPDATE')
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        self._audit(self.request, instance, 'DELETE')
+        instance.delete()
+
+
+class RegistrarEnrollmentManagementViewSet(viewsets.GenericViewSet):
+    serializer_class = GradeSerializer
+    permission_classes = [IsRegistrar]
+    queryset = Grade.objects.none()
+
+    @staticmethod
+    def _student_and_course(request):
+        try:
+            student_id = int(request.data.get('student_id'))
+            course_id = int(request.data.get('course_id'))
+        except (TypeError, ValueError):
+            raise DRFValidationError({
+                'detail': 'Valid student_id and course_id values are required.',
+            })
+
+        try:
+            student = User.objects.get(pk=student_id, role='STUDENT')
+        except User.DoesNotExist:
+            raise DRFValidationError({'student_id': 'The specified student was not found.'})
+        try:
+            course = Course.objects.select_for_update().get(pk=course_id)
+        except Course.DoesNotExist:
+            raise DRFValidationError({'course_id': 'The specified course was not found.'})
+        return student, course
+
+    @staticmethod
+    def _notify_participants(request, student, course, action):
+        action_label = 'added to' if action == 'ADD' else 'dropped from'
+        title_verb = 'added' if action == 'ADD' else 'dropped'
+        title = f"Course enrollment {title_verb}: {course.course_code}"
+        content = (
+            f"{student.full_name} was {action_label} {course.course_code} — "
+            f"{course.course_title} by the Registrar."
+        )
+        recipients = [
+            student,
+            course.instructor,
+            *User.objects.filter(
+                role='DEPARTMENT_HEAD',
+                department__iexact=course.department,
+            ),
+        ]
+        registrar_name = request.user.full_name or request.user.username
+        for recipient in recipients:
+            Announcement.objects.create(
+                course=course,
+                course_title=course.course_title,
+                title=title,
+                content=content,
+                posted_by=registrar_name,
+                target_role=recipient.role,
+                recipient=recipient,
+            )
+
+    @staticmethod
+    def _audit(request, student, course, action):
+        verb = 'added' if action == 'ADD' else 'dropped'
+        direction = 'to' if action == 'ADD' else 'from'
+        AuditLog.objects.create(
+            user=request.user,
+            user_name=request.user.full_name or request.user.username,
+            user_role=request.user.role,
+            action=f'REGISTRAR_COURSE_{action}',
+            entity_type='CourseEnrollment',
+            entity_id=f'{student.pk}:{course.pk}',
+            ip_address=request.META.get('REMOTE_ADDR'),
+            description=(
+                f"Registrar {verb} {student.full_name} {direction} "
+                f"{course.course_code} — {course.course_title}."
+            ),
+        )
+
+    @action(detail=False, methods=['post'])
+    @transaction.atomic
+    def add(self, request):
+        student, course = self._student_and_course(request)
+        if Grade.objects.filter(student=student, course=course).exists():
+            return Response(
+                {'error': 'This student is already enrolled in the course.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        enrollment_count = Grade.objects.filter(course=course).count()
+        if enrollment_count >= course.capacity:
+            return Response({'error': 'Course is full.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        enrollment = Grade.objects.create(
+            student=student,
+            student_name=student.full_name,
+            course=course,
+            course_title=course.course_title,
+            course_code=course.course_code,
+            credit_hours=course.credit_hours,
+            semester=course.semester,
+        )
+        course.enrolled_students_count = Grade.objects.filter(course=course).count()
+        course.save(update_fields=['enrolled_students_count'])
+        self._notify_participants(request, student, course, 'ADD')
+        self._audit(request, student, course, 'ADD')
+        return Response(GradeSerializer(enrollment).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=False, methods=['post'])
+    @transaction.atomic
+    def drop(self, request):
+        student, course = self._student_and_course(request)
+        try:
+            enrollment = Grade.objects.select_for_update().get(student=student, course=course)
+        except Grade.DoesNotExist:
+            return Response(
+                {'error': 'This student is not enrolled in the course.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if enrollment.status in ('SUBMITTED', 'APPROVED'):
+            return Response(
+                {'error': 'Submitted or approved results cannot be dropped.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        enrollment.delete()
+        course.enrolled_students_count = Grade.objects.filter(course=course).count()
+        course.save(update_fields=['enrolled_students_count'])
+        self._notify_participants(request, student, course, 'DROP')
+        self._audit(request, student, course, 'DROP')
+        return Response({'message': 'Student dropped from course.'})
+
+
+class AcademicAnalyticsViewSet(viewsets.ViewSet):
+    PROGRAMS = ('Regular', 'Extension', 'Distance', 'Remedial')
+
+    def get_permissions(self):
+        if getattr(self.request.user, 'role', None) == 'DEPARTMENT_HEAD':
+            return [IsDeptHead()]
+        if getattr(self.request.user, 'role', None) == 'DEAN':
+            return [IsDean()]
+        return [IsDeptHead()]
+
+    @staticmethod
+    def _optional_int(value, field, allowed=None):
+        if value in (None, ''):
+            return None
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            raise DRFValidationError({field: 'A valid integer is required.'})
+        if parsed < 1 or (allowed is not None and parsed not in allowed):
+            raise DRFValidationError({field: 'The value is outside the allowed range.'})
+        return parsed
+
+    @action(detail=False, methods=['get'])
+    def reports(self, request):
+        user = request.user
+        department = (request.query_params.get('department') or '').strip()
+        if user.role == 'DEPARTMENT_HEAD':
+            own_department = (user.department or '').strip()
+            if not own_department:
+                raise DRFValidationError({
+                    'department': 'Your account must have a department to view reports.'
+                })
+            if department and department.casefold() != own_department.casefold():
+                raise DRFValidationError({
+                    'department': 'Department Heads can only report on their own department.'
+                })
+            department = own_department
+
+        program = (request.query_params.get('program') or '').strip()
+        if program and program not in self.PROGRAMS:
+            raise DRFValidationError({
+                'program': f"Choose one of: {', '.join(self.PROGRAMS)}."
+            })
+        academic_year = self._optional_int(
+            request.query_params.get('academic_year'),
+            'academic_year',
+        )
+        semester = self._optional_int(
+            request.query_params.get('semester'),
+            'semester',
+            allowed=(1, 2),
+        )
+
+        students = User.objects.filter(role='STUDENT')
+        courses = Course.objects.all()
+        if department:
+            students = students.filter(department__iexact=department)
+            courses = courses.filter(department__iexact=department)
+        if program:
+            students = students.filter(program=program)
+        if academic_year is not None:
+            students = students.filter(academic_year=academic_year)
+            courses = courses.filter(academic_year=academic_year)
+        if semester is not None:
+            students = students.filter(semester=semester)
+            courses = courses.filter(semester=str(semester))
+
+        grades = Grade.objects.filter(student__in=students, course__in=courses)
+        enrollments_by_program = {
+            row['student__program']: row['count']
+            for row in grades.values('student__program').annotate(count=Count('id'))
+        }
+        enrollment_programs = [
+            {'program': name, 'count': enrollments_by_program.get(name, 0)}
+            for name in self.PROGRAMS
+        ]
+
+        finalized_grades = grades.filter(status='APPROVED')
+        distribution_counts = {
+            row['letter_grade']: row['count']
+            for row in finalized_grades.values('letter_grade').annotate(count=Count('id'))
+        }
+        grade_distribution = [
+            {'letter_grade': letter, 'count': distribution_counts.get(letter, 0)}
+            for letter in ('A', 'B', 'C', 'D', 'F')
+        ]
+        finalized_count = finalized_grades.count()
+        pass_count = finalized_grades.filter(total_grade__gte=60).count()
+        fail_count = finalized_count - pass_count
+
+        student_scope = students
+        transaction_payments = PaymentTransaction.objects.filter(student__in=student_scope)
+        manual_payments = ManualPayment.objects.filter(student__in=student_scope)
+
+        def payment_totals(queryset, status_value):
+            totals = queryset.filter(status=status_value).aggregate(
+                count=Count('id'),
+                amount=Sum('amount'),
+            )
+            return {
+                'count': totals['count'] or 0,
+                'total': float(totals['amount'] or 0),
+            }
+
+        transaction_totals = {
+            'approved': payment_totals(transaction_payments, 'VERIFIED'),
+            'pending': payment_totals(transaction_payments, 'PENDING'),
+            'rejected': payment_totals(transaction_payments, 'REJECTED'),
+        }
+        manual_totals = {
+            'approved': payment_totals(manual_payments, 'Approved'),
+            'pending': payment_totals(manual_payments, 'Pending'),
+            'rejected': payment_totals(manual_payments, 'Rejected'),
+        }
+        payments = {
+            status_value: {
+                'count': transaction_totals[status_value]['count'] + manual_totals[status_value]['count'],
+                'total': transaction_totals[status_value]['total'] + manual_totals[status_value]['total'],
+            }
+            for status_value in ('approved', 'pending', 'rejected')
+        }
+
+        course_ids = set(courses.values_list('id', flat=True))
+        student_ids = set(students.values_list('id', flat=True))
+        add_drop_counts = {'add': 0, 'drop': 0}
+        audit_rows = AuditLog.objects.filter(
+            entity_type='CourseEnrollment',
+            action__in=('REGISTRAR_COURSE_ADD', 'REGISTRAR_COURSE_DROP'),
+        ).values_list('action', 'entity_id')
+        for action, entity_id in audit_rows.iterator():
+            student_text, separator, course_text = str(entity_id).partition(':')
+            if not separator:
+                continue
+            try:
+                belongs_to_scope = (
+                    int(student_text) in student_ids
+                    and int(course_text) in course_ids
+                )
+            except ValueError:
+                continue
+            if belongs_to_scope:
+                add_drop_counts['add' if action.endswith('_ADD') else 'drop'] += 1
+
+        slips = RegistrationSlip.objects.filter(student__in=students)
+        if academic_year is not None:
+            slips = slips.filter(academic_year=academic_year)
+        if semester is not None:
+            slips = slips.filter(semester=semester)
+        slip_counts = {
+            row['status']: row['count']
+            for row in slips.values('status').annotate(count=Count('id'))
+        }
+
+        return Response({
+            'generated_at': timezone.now().isoformat(),
+            'requester_role': user.role,
+            'scope': {
+                'department': department or None,
+                'label': department or 'College-wide',
+            },
+            'filters': {
+                'program': program or None,
+                'academic_year': academic_year,
+                'semester': semester,
+            },
+            'enrollment_by_program': enrollment_programs,
+            'grades': {
+                'distribution': grade_distribution,
+                'finalized_count': finalized_count,
+                'pass_count': pass_count,
+                'fail_count': fail_count,
+                'pass_rate': round(pass_count * 100 / finalized_count, 1) if finalized_count else 0,
+                'fail_rate': round(fail_count * 100 / finalized_count, 1) if finalized_count else 0,
+            },
+            'payments': payments,
+            'registration': {
+                'course_count': courses.count(),
+                'current_enrollments': grades.count(),
+                'add_count': add_drop_counts['add'],
+                'drop_count': add_drop_counts['drop'],
+                'slips': {
+                    status_value: slip_counts.get(status_value, 0)
+                    for status_value in (
+                        'draft', 'submitted_to_student', 'submitted_to_registrar',
+                        'approved', 'rejected',
+                    )
+                },
+            },
+        })
+
+
+# ---------- COURSE MATERIAL ----------
 class CourseMaterialViewSet(BaseViewSet):
     serializer_class = CourseMaterialSerializer
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def get_queryset(self):
         user = self.request.user
@@ -486,8 +1077,89 @@ class CourseMaterialViewSet(BaseViewSet):
 
 # ---------- ANNOUNCEMENT ----------
 class AnnouncementViewSet(BaseViewSet):
-    queryset = Announcement.objects.all().order_by('-posted_at')
+    queryset = Announcement.objects.none()
     serializer_class = AnnouncementSerializer
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = Announcement.objects.all().order_by('-posted_at')
+        if user.role in ('STUDENT', 'INSTRUCTOR', 'DEPARTMENT_HEAD'):
+            return queryset.filter(
+                Q(recipient=user)
+                | Q(recipient__isnull=True, target_role='ALL')
+                | Q(recipient__isnull=True, target_role=user.role)
+            )
+        return queryset
+
+
+def _calendar_event_announcement_content(event):
+    return (
+        f"{event.event_type.replace('_', ' ').title()} · "
+        f"{event.start_date:%b %d, %Y} – {event.end_date:%b %d, %Y}\n"
+        f"Academic year {event.academic_year}, Semester {event.semester}."
+    )
+
+
+class AcademicCalendarEventViewSet(BaseViewSet):
+    serializer_class = AcademicCalendarEventSerializer
+
+    def get_permissions(self):
+        if self.action in ('list', 'retrieve'):
+            return [permissions.IsAuthenticated()]
+        return [IsRegistrar()]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = AcademicCalendarEvent.objects.all()
+        if user.role == 'REGISTRAR':
+            return queryset
+        if user.role in ('STUDENT', 'INSTRUCTOR', 'DEPARTMENT_HEAD'):
+            return queryset.filter(is_published=True)
+        return queryset.none()
+
+    def perform_update(self, serializer):
+        event = serializer.save()
+        if event.is_published:
+            event.announcements.update(
+                title=event.title,
+                content=_calendar_event_announcement_content(event),
+            )
+
+    @action(detail=True, methods=['post'])
+    def broadcast(self, request, pk=None):
+        with transaction.atomic():
+            event = self.get_object()
+            event = AcademicCalendarEvent.objects.select_for_update().get(pk=event.pk)
+            if not event.is_published:
+                event.is_published = True
+                event.published_at = timezone.now()
+                event.published_by = request.user
+                event.save(update_fields=['is_published', 'published_at', 'published_by'])
+
+                posted_by = request.user.full_name or request.user.username
+                Announcement.objects.bulk_create([
+                    Announcement(
+                        course_title='Academic Calendar',
+                        title=event.title,
+                        content=_calendar_event_announcement_content(event),
+                        posted_by=posted_by,
+                        target_role=role,
+                        calendar_event=event,
+                    )
+                    for role in ('STUDENT', 'INSTRUCTOR', 'DEPARTMENT_HEAD')
+                ])
+                AuditLog.objects.create(
+                    user=request.user,
+                    user_name=posted_by,
+                    user_role=request.user.role,
+                    action='BROADCAST',
+                    entity_type='AcademicCalendarEvent',
+                    entity_id=str(event.pk),
+                    ip_address=request.META.get('REMOTE_ADDR'),
+                    description=f'Broadcast academic calendar event "{event.title}" to students, instructors, and department heads.',
+                )
+
+        return Response(self.get_serializer(event).data)
 
 
 # ---------- ASSIGNMENT ----------
@@ -510,6 +1182,15 @@ class AssignmentViewSet(BaseViewSet):
 class SubmissionViewSet(BaseViewSet):
     serializer_class = SubmissionSerializer
     parser_classes = [MultiPartParser, FormParser, JSONParser]
+    permission_classes = [permissions.IsAuthenticated]
+
+    def create(self, request, *args, **kwargs):
+        if getattr(request.user, 'role', None) != 'STUDENT':
+            return Response(
+                {'error': 'Only students can submit assignments.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().create(request, *args, **kwargs)
 
     def get_queryset(self):
         user = self.request.user
@@ -523,10 +1204,22 @@ class SubmissionViewSet(BaseViewSet):
         return qs
 
     def perform_create(self, serializer):
+        if getattr(self.request.user, 'role', None) != 'STUDENT':
+            raise DRFValidationError({'error': 'Only students can submit assignments.'})
+
+        assignment = serializer.validated_data.get('assignment')
+        if assignment is None:
+            raise DRFValidationError({'assignment': 'This field is required.'})
+
         file = self.request.FILES.get('file')
         if file and not serializer.validated_data.get('file_name'):
             serializer.validated_data['file_name'] = file.name
-        serializer.save()
+        serializer.save(
+            student=self.request.user,
+            student_name=self.request.user.full_name,
+            course=assignment.course,
+            assignment_title=assignment.title,
+        )
 
 
 # ---------- QUESTION ----------
@@ -635,10 +1328,208 @@ class GradeViewSet(BaseViewSet):
         if not user.is_authenticated:
             return qs.none()
         if user.role == 'STUDENT':
-            return qs.filter(student=user)
+            student_grades = qs.filter(student=user)
+            released_semesters = Q(pk__in=[])
+            semester_pairs = student_grades.values_list(
+                'course__academic_year', 'course__semester',
+            ).distinct()
+            for academic_year, semester in semester_pairs:
+                state = _semester_result_state(user, academic_year, semester)
+                if state['complete']:
+                    released_semesters |= Q(
+                        course__academic_year=academic_year,
+                        course__semester=semester,
+                    )
+            return student_grades.filter(
+                status__in=('SUBMITTED', 'APPROVED'),
+            ).filter(released_semesters).order_by(
+                'course__academic_year', 'course__semester', 'course_code',
+            )
         if user.role == 'INSTRUCTOR':
             return qs.filter(course__instructor=user)
         return qs
+
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='semester-report',
+        permission_classes=[permissions.IsAuthenticated],
+    )
+    def semester_report(self, request):
+        if request.user.role == 'STUDENT':
+            student = request.user
+            academic_year = request.query_params.get('academic_year') or student.academic_year
+            semester = request.query_params.get('semester') or student.semester
+        elif request.user.role == 'REGISTRAR':
+            student_id = request.query_params.get('student_id')
+            try:
+                student = User.objects.get(pk=int(student_id), role='STUDENT')
+            except (TypeError, ValueError, User.DoesNotExist):
+                raise DRFValidationError({'student_id': 'A valid student_id is required.'})
+            academic_year = request.query_params.get('academic_year')
+            semester = request.query_params.get('semester')
+        else:
+            return Response(
+                {'detail': 'Only students and Registrars can view official semester reports.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        try:
+            academic_year = int(academic_year)
+            semester = int(semester)
+        except (TypeError, ValueError):
+            raise DRFValidationError({
+                'academic_year': 'Academic year and semester are required.',
+            })
+        if academic_year < 1 or semester not in (1, 2):
+            raise DRFValidationError({
+                'semester': 'Provide a positive academic year and semester 1 or 2.',
+            })
+
+        state = _semester_result_state(student, academic_year, semester)
+        registrar = _active_registrar()
+        locked = not state['complete'] or registrar is None
+        reason = state['reason']
+        if not state['complete']:
+            reason = state['reason']
+        elif registrar is None:
+            reason = 'Exactly one active Registrar with a full name must be designated before the official report can be released.'
+        _audit_academic_record(
+            request,
+            'LOCKED' if locked else 'RELEASED',
+            'OfficialSemesterReport',
+            f'{student.pk}:{academic_year}:{semester}',
+            f'Official semester report {("locked" if locked else "released")} for '
+            f'{student.full_name}, academic year {academic_year}, semester {semester}. '
+            f'{reason}',
+        )
+        return Response({
+            'student_id': student.pk,
+            'academic_year': academic_year,
+            'semester': semester,
+            'locked': locked,
+            'reason': reason,
+            'grades': GradeSerializer(state['grades'], many=True).data if not locked else [],
+            'signature': None if locked else {
+                'registrar_name': registrar.full_name,
+                'role': 'Registrar',
+                'signed_at': timezone.now().isoformat(),
+            },
+        })
+
+    @action(
+        detail=False,
+        methods=['post'],
+        url_path='audit-export',
+        permission_classes=[permissions.IsAuthenticated],
+    )
+    def audit_export(self, request):
+        if request.user.role == 'STUDENT':
+            student = request.user
+        elif request.user.role == 'REGISTRAR':
+            try:
+                student = User.objects.get(
+                    pk=int(request.data.get('student_id')),
+                    role='STUDENT',
+                )
+            except (TypeError, ValueError, User.DoesNotExist):
+                raise DRFValidationError({'student_id': 'A valid student_id is required.'})
+        else:
+            return Response(
+                {'detail': 'Only students and Registrars can export official semester reports.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        try:
+            academic_year = int(request.data.get('academic_year'))
+            semester = int(request.data.get('semester'))
+        except (TypeError, ValueError):
+            raise DRFValidationError({'detail': 'Academic year and semester are required.'})
+        if academic_year < 1 or semester not in (1, 2):
+            raise DRFValidationError({'detail': 'Provide a positive academic year and semester 1 or 2.'})
+
+        state = _semester_result_state(student, academic_year, semester)
+        registrar = _active_registrar()
+        if not state['complete'] or registrar is None:
+            reason = state['reason'] or (
+                'Exactly one active Registrar with a full name must be designated before export.'
+            )
+            _audit_academic_record(
+                request, 'LOCKED', 'OfficialSemesterReport',
+                f'{student.pk}:{academic_year}:{semester}',
+                f'Official semester report export locked for {student.full_name}: {reason}',
+            )
+            return Response(
+                {'locked': True, 'reason': reason},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        _audit_academic_record(
+            request, 'EXPORT', 'OfficialSemesterReport',
+            f'{student.pk}:{academic_year}:{semester}',
+            f'Exported official semester report for {student.full_name}, academic year '
+            f'{academic_year}, semester {semester}, signed by {registrar.full_name}.',
+        )
+        return Response({'recorded': True})
+
+    @action(
+        detail=True,
+        methods=['post'],
+        url_path='submit-result',
+        permission_classes=[IsInstructor],
+    )
+    @transaction.atomic
+    def submit_result(self, request, pk=None):
+        grade = self.get_object()
+        if grade.status not in ('CALCULATED', 'RETURNED'):
+            return Response(
+                {'error': f"Only CALCULATED or RETURNED grades can be submitted. Current status: {grade.status}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        score_fields = (
+            ('continuous_assessment_score', 50),
+            ('mid_exam_score', 20),
+            ('final_exam_score', 30),
+        )
+        scores = []
+        for field, maximum in score_fields:
+            try:
+                score = float(getattr(grade, field))
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': f'{field} must be a valid number.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not math.isfinite(score) or score < 0 or score > maximum:
+                return Response(
+                    {'error': f'{field} must be between 0 and {maximum}.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            scores.append(score)
+
+        total_grade = sum(scores)
+        if total_grade > 100:
+            return Response(
+                {'error': 'The combined grade components cannot exceed 100.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        grade.total_grade = total_grade
+        grade.status = 'SUBMITTED'
+        grade.save(update_fields=['total_grade', 'status', 'letter_grade', 'grade_point', 'updated_at'])
+        AuditLog.objects.create(
+            user=request.user,
+            user_name=request.user.full_name or request.user.username,
+            user_role=request.user.role,
+            action='SUBMIT_GRADE_RESULT',
+            entity_type='Grade',
+            entity_id=str(grade.pk),
+            ip_address=request.META.get('REMOTE_ADDR'),
+            description=(
+                f"Submitted final result for {grade.student_name} in "
+                f"{grade.course_code}: {grade.total_grade} ({grade.letter_grade})."
+            ),
+        )
+        return Response(GradeSerializer(grade).data)
 
     def _lock_if_approved(self):
         grade = self.get_object()
@@ -683,12 +1574,59 @@ class GradeViewSet(BaseViewSet):
 
         grade.status = 'APPROVED'
         grade.save()
+        # Ensure the student has a transcript record
+        sync_student_transcript(
+            grade.student,
+            issued_by=user.full_name or user.username,
+        )
         return Response({'message': 'Grade approved'})
 
+def sync_student_transcript(student, issued_by=None, approve=False):
+    import hashlib
 
+    approved_grades = list(
+        Grade.objects.filter(student=student, status='APPROVED').order_by('semester', 'course_code')
+    )
+    total_credits = sum(int(g.credit_hours or 0) for g in approved_grades)
+    weighted_points = sum(
+        float(g.grade_point or 0) * int(g.credit_hours or 0) for g in approved_grades
+    )
+    cgpa = round(weighted_points / total_credits, 2) if total_credits > 0 else 0.0
+
+    transcript, _ = Transcript.objects.get_or_create(
+        student=student,
+        defaults={
+            'student_name': student.full_name or student.username,
+            'cgpa': cgpa,
+            'total_credits': total_credits,
+        },
+    )
+
+    payload = '|'.join(
+        f"{g.course_code}:{g.credit_hours}:{g.letter_grade}:{g.grade_point}:{g.semester}"
+        for g in approved_grades
+    )
+    digest_input = f"{student.id}|{student.student_id or ''}|{transcript.verification_code}|{total_credits}|{cgpa:.2f}|{payload}"
+    doc_hash = hashlib.sha256(digest_input.encode('utf-8')).hexdigest()
+
+    transcript.student_name = student.full_name or student.username
+    transcript.total_credits = total_credits
+    transcript.cgpa = cgpa
+    transcript.document_hash = doc_hash
+    if approve:
+        transcript.is_approved = True
+    if issued_by:
+        transcript.issued_by = issued_by
+    transcript.save()
+    transcript.grades.set(approved_grades)
+
+    if User.objects.filter(pk=student.pk).exists():
+        student.cgpa = cgpa
+        student.save(update_fields=['cgpa'])
+
+    return transcript, approved_grades
 # ---------- TRANSCRIPT ----------
 class TranscriptViewSet(BaseViewSet):
-    queryset = Transcript.objects.all()
     serializer_class = TranscriptSerializer
 
     def get_queryset(self):
@@ -696,9 +1634,302 @@ class TranscriptViewSet(BaseViewSet):
         if not user.is_authenticated:
             return Transcript.objects.none()
         if user.role == 'STUDENT':
+            academic_year = user.academic_year
+            if (
+                academic_year is None
+                or not _academic_year_result_state(user, academic_year)['complete']
+                or _active_registrar() is None
+            ):
+                return Transcript.objects.none()
+            Transcript.objects.get_or_create(
+                student=user,
+                defaults={
+                    'student_name': user.full_name or user.username,
+                    'cgpa': user.cgpa or 0.0,
+                    'total_credits': 0,
+                },
+            )
             return Transcript.objects.filter(student=user)
         return Transcript.objects.all()
 
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='official',
+        permission_classes=[permissions.IsAuthenticated],
+    )
+    def official(self, request):
+        if request.user.role == 'STUDENT':
+            student = request.user
+            academic_year = request.query_params.get('academic_year') or student.academic_year
+        elif request.user.role == 'REGISTRAR':
+            student_id = request.query_params.get('student_id')
+            try:
+                student = User.objects.get(pk=int(student_id), role='STUDENT')
+            except (TypeError, ValueError, User.DoesNotExist):
+                raise DRFValidationError({'student_id': 'A valid student_id is required.'})
+            academic_year = request.query_params.get('academic_year')
+        else:
+            return Response(
+                {'detail': 'Only students and Registrars can view official transcripts.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        try:
+            academic_year = int(academic_year)
+        except (TypeError, ValueError):
+            raise DRFValidationError({'academic_year': 'A valid academic year is required.'})
+        if academic_year < 1:
+            raise DRFValidationError({'academic_year': 'Academic year must be positive.'})
+
+        state = _academic_year_result_state(student, academic_year)
+        registrar = _active_registrar()
+        locked = not state['complete'] or registrar is None
+        reason = state['reason']
+        if state['complete'] and registrar is None:
+            reason = 'Exactly one active Registrar with a full name must be designated before the official transcript can be released.'
+        _audit_academic_record(
+            request,
+            'LOCKED' if locked else 'RELEASED',
+            'OfficialTranscript',
+            f'{student.pk}:{academic_year}',
+            f'Official transcript {("locked" if locked else "released")} for '
+            f'{student.full_name}, academic year {academic_year}. {reason}',
+        )
+        return Response({
+            'student_id': student.pk,
+            'academic_year': academic_year,
+            'locked': locked,
+            'reason': reason,
+            'grades': GradeSerializer(state['grades'], many=True).data if not locked else [],
+            'signature': None if locked else {
+                'registrar_name': registrar.full_name,
+                'role': 'Registrar',
+                'signed_at': timezone.now().isoformat(),
+            },
+        })
+
+    @action(
+        detail=False,
+        methods=['post'],
+        url_path='audit-export',
+        permission_classes=[permissions.IsAuthenticated],
+    )
+    def audit_export(self, request):
+        if request.user.role == 'STUDENT':
+            student = request.user
+        elif request.user.role == 'REGISTRAR':
+            try:
+                student = User.objects.get(
+                    pk=int(request.data.get('student_id')),
+                    role='STUDENT',
+                )
+            except (TypeError, ValueError, User.DoesNotExist):
+                raise DRFValidationError({'student_id': 'A valid student_id is required.'})
+        else:
+            return Response(
+                {'detail': 'Only students and Registrars can export official transcripts.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        try:
+            academic_year = int(request.data.get('academic_year'))
+        except (TypeError, ValueError):
+            raise DRFValidationError({'academic_year': 'A valid academic year is required.'})
+        if academic_year < 1:
+            raise DRFValidationError({'academic_year': 'Academic year must be positive.'})
+
+        state = _academic_year_result_state(student, academic_year)
+        registrar = _active_registrar()
+        if not state['complete'] or registrar is None:
+            reason = state['reason'] or (
+                'Exactly one active Registrar with a full name must be designated before export.'
+            )
+            _audit_academic_record(
+                request, 'LOCKED', 'OfficialTranscript',
+                f'{student.pk}:{academic_year}',
+                f'Official transcript export locked for {student.full_name}: {reason}',
+            )
+            return Response(
+                {'locked': True, 'reason': reason},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        _audit_academic_record(
+            request, 'EXPORT', 'OfficialTranscript',
+            f'{student.pk}:{academic_year}',
+            f'Exported official transcript for {student.full_name}, academic year '
+            f'{academic_year}, signed by {registrar.full_name}.',
+        )
+        return Response({'recorded': True})
+
+    @action(detail=False, methods=['get'], url_path='download',
+            permission_classes=[permissions.IsAuthenticated])
+    def download_pdf(self, request):
+        user = request.user
+        if user.role != 'STUDENT':
+            return Response(
+                {'error': 'Only students can download their official transcript.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        # BR-05 fee lock — server-side
+        if (user.outstanding_fees or 0) > 0:
+            _audit_academic_record(
+                request, 'LOCKED', 'OfficialTranscript', user.pk,
+                f'Transcript export locked for {user.full_name}: outstanding fees.',
+            )
+            return Response(
+                {'error': 'Transcript locked: outstanding fees. Clear balance first (BR-05).'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        academic_year = request.query_params.get('academic_year') or user.academic_year
+        try:
+            academic_year = int(academic_year)
+        except (TypeError, ValueError):
+            raise DRFValidationError({'academic_year': 'A valid academic year is required.'})
+        if academic_year < 1:
+            raise DRFValidationError({'academic_year': 'Academic year must be positive.'})
+        state = _academic_year_result_state(user, academic_year)
+        registrar = _active_registrar()
+        if not state['complete'] or registrar is None:
+            reason = state['reason'] or (
+                'Exactly one active Registrar with a full name must be designated before the official transcript can be released.'
+            )
+            _audit_academic_record(
+                request, 'LOCKED', 'OfficialTranscript',
+                f'{user.pk}:{academic_year}',
+                f'Transcript export locked for {user.full_name}, academic year {academic_year}: {reason}',
+            )
+            return Response(
+                {'error': f'Transcript locked: {reason}', 'locked': True, 'reason': reason},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        transcript, _ = Transcript.objects.get_or_create(
+            student=user,
+            defaults={
+                'student_name': user.full_name or user.username,
+                'cgpa': user.cgpa or 0.0,
+                'total_credits': 0,
+            },
+        )
+        grades = state['grades']
+        if not grades:
+            return Response(
+                {'error': 'No finalized grades are available for this academic year.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        from reportlab.pdfgen import canvas
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.units import cm
+        import io
+
+        buf = io.BytesIO()
+        c = canvas.Canvas(buf, pagesize=A4)
+        w, h = A4
+
+        # Header
+        c.setFont('Helvetica-Bold', 15)
+        c.drawCentredString(w / 2, h - 2 * cm, 'MEKDELA AMBA UNIVERSITY')
+        c.setFont('Helvetica', 10)
+        c.drawCentredString(
+            w / 2, h - 2.6 * cm,
+            f'OFFICIAL ACADEMIC TRANSCRIPT — {academic_year}',
+        )
+
+        # Student block
+        c.setFont('Helvetica-Bold', 10)
+        c.drawString(2 * cm, h - 4 * cm, 'Student Information')
+        c.setFont('Helvetica', 10)
+        c.drawString(2 * cm, h - 4.6 * cm, f'Name:        {user.full_name or user.username}')
+        c.drawString(2 * cm, h - 5.1 * cm, f'Student ID:  {user.student_id or "-"}')
+        c.drawString(2 * cm, h - 5.6 * cm, f'Department:  {user.department or "-"}')
+        c.drawString(2 * cm, h - 6.1 * cm, f'Program:     {user.program or "-"}')
+        c.drawString(2 * cm, h - 6.6 * cm, f'CGPA:        {user.cgpa or 0:.2f} / 4.00')
+
+        # Table header
+        c.setFont('Helvetica-Bold', 9)
+        c.drawString(2 * cm, h - 8 * cm, 'Code')
+        c.drawString(4 * cm, h - 8 * cm, 'Course Title')
+        c.drawRightString(11 * cm, h - 8 * cm, 'Cr')
+        c.drawRightString(13 * cm, h - 8 * cm, 'Grade')
+        c.drawRightString(15 * cm, h - 8 * cm, 'GP')
+        c.line(2 * cm, h - 8.2 * cm, 18 * cm, h - 8.2 * cm)
+
+        y = h - 9 * cm
+        c.setFont('Helvetica', 9)
+        total_credits = 0
+        for g in grades:
+            if y < 3 * cm:
+                c.showPage()
+                y = h - 3 * cm
+                c.setFont('Helvetica', 9)
+            c.drawString(2 * cm, y, g.course_code or '-')
+            c.drawString(4 * cm, y, (g.course_title or '-')[:42])
+            c.drawRightString(11 * cm, y, str(g.credit_hours or 0))
+            c.drawRightString(13 * cm, y, g.letter_grade or '-')
+            c.drawRightString(15 * cm, y, f'{g.grade_point or 0:.2f}')
+            total_credits += g.credit_hours or 0
+            y -= 0.5 * cm
+
+        transcript.total_credits = total_credits
+        transcript.save(update_fields=['total_credits'])
+
+        if y < 4.5 * cm:
+            c.showPage()
+            y = h - 3 * cm
+
+        # Totals + footer
+        y -= 0.5 * cm
+        c.setFont('Helvetica-Bold', 10)
+        c.drawString(2 * cm, y, f'Total Credits: {total_credits}')
+        y -= 1 * cm
+        c.setFont('Helvetica', 8)
+        c.drawString(2 * cm, y, f'Verification Code: {transcript.verification_code}')
+        c.drawString(2 * cm, y - 0.5 * cm,
+                     f'Verify at: {request.build_absolute_uri("/api/transcripts/verify/")}'
+                     f'{transcript.verification_code}/')
+        c.drawString(2 * cm, y - 1 * cm,
+                     f'Issued: {transcript.generated_date.date() if transcript.generated_date else timezone.localdate()}')
+        y -= 2 * cm
+        c.setFont('Helvetica-Bold', 10)
+        c.drawString(2 * cm, y, f'Digitally signed by: {registrar.full_name}')
+        c.setFont('Helvetica', 8)
+        c.drawString(2 * cm, y - 0.5 * cm, f'Active Registrar · {timezone.now().isoformat()}')
+        transcript.issued_by = registrar.full_name or registrar.username
+        transcript.save(update_fields=['total_credits', 'issued_by'])
+
+        c.showPage()
+        c.save()
+        buf.seek(0)
+
+        _audit_academic_record(
+            request, 'EXPORT', 'OfficialTranscript',
+            f'{user.pk}:{academic_year}',
+            f'Exported signed official transcript for {user.full_name}, academic year {academic_year}, '
+            f'signed by {registrar.full_name}.',
+        )
+        response = HttpResponse(buf.getvalue(), content_type='application/pdf')
+        response['Content-Disposition'] = (
+            f'attachment; filename="transcript-{user.student_id or user.id}-{academic_year}.pdf"'
+        )
+        return response
+
+    @action(detail=False, methods=['get'], url_path=r'verify/(?P<code>[^/.]+)',
+            permission_classes=[permissions.AllowAny])
+    def verify_by_code(self, request, code=None):
+        t = Transcript.objects.select_related('student').filter(verification_code=code).first()
+        if not t:
+            return Response({'valid': False, 'reason': 'Unknown verification code.'}, status=404)
+        return Response({
+            'valid': True,
+            'student_name': t.student.full_name,
+            'student_id': t.student.student_id,
+            'cgpa': float(t.student.cgpa or 0),
+            'total_credits': t.total_credits,
+            'issued_date': str(t.generated_date.date() if t.generated_date else ''),
+        })
 
 # ---------- ATTENDANCE RECORD ----------
 class AttendanceRecordViewSet(BaseViewSet):
@@ -1039,27 +2270,259 @@ class CourseOutlineFormViewSet(BaseViewSet):
 class LibraryResourceViewSet(BaseViewSet):
     queryset = LibraryResource.objects.all()
     serializer_class = LibraryResourceSerializer
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
-    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    def destroy(self, request, *args, **kwargs):
+        resource = self.get_object()
+        is_manager = request.user.is_superuser or getattr(request.user, 'role', None) in ('ADMIN', 'LIBRARY_STAFF')
+        is_owner = (resource.uploaded_by or '').strip().casefold() == (request.user.full_name or '').strip().casefold()
+        if not is_manager and not is_owner:
+            return Response(
+                {'error': 'Only the resource owner, library staff, or administrators can delete library resources.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        self.check_object_permissions(request, resource)
+        self.perform_destroy(resource)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def perform_create(self, serializer):
+        serializer.save(uploaded_by=self.request.user.full_name)
+
+    @action(detail=True, methods=['get'], permission_classes=[permissions.IsAuthenticated])
     def download(self, request, pk=None):
         resource = self.get_object()
+        if not resource.file:
+            return Response(
+                {'error': 'This library resource has no uploaded file.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
         resource.downloads_count += 1
-        resource.save()
-        return Response({'downloads_count': resource.downloads_count})
+        resource.save(update_fields=['downloads_count'])
+        return FileResponse(
+            resource.file.open('rb'),
+            as_attachment=True,
+            filename=resource.file.name.rsplit('/', 1)[-1],
+        )
 
 
 # ---------- PAYMENT TRANSACTION ----------
 class PaymentTransactionViewSet(BaseViewSet):
-    queryset = PaymentTransaction.objects.all()
     serializer_class = PaymentTransactionSerializer
+
+    def get_queryset(self):
+        ...
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = PaymentTransaction.objects.all().order_by('-id')
+        if not user.is_authenticated:
+            return qs.none()
+        if user.role == 'STUDENT':
+            return qs.filter(student=user)
+        return qs
+
+    def perform_create(self, serializer):
+        if self.request.user.role == 'STUDENT':
+            serializer.save(student=self.request.user, status='PENDING')
+        else:
+            serializer.save()
+
+    @action(detail=False, methods=['get'])
+    def my_payments(self, request):
+        qs = PaymentTransaction.objects.filter(student=request.user).order_by('-id')
+        return Response(self.get_serializer(qs, many=True).data)
 
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def verify(self, request, pk=None):
         payment = self.get_object()
-        payment.status = 'VERIFIED'
-        payment.verified_by = request.user.full_name
-        payment.save()
-        return Response({'message': 'Payment verified'})
+
+        if request.user.role not in ('ADMIN', 'REGISTRAR', 'FINANCE'):
+            return Response(
+                {'error': 'Only a registrar, admin, or finance officer can verify payments.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if payment.status == 'VERIFIED':
+            return Response({'error': 'Payment already verified.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        from django.db import transaction as db_tx
+
+        with db_tx.atomic():
+            payment.status = 'VERIFIED'
+            payment.verified_by = request.user.full_name
+            payment.save(update_fields=['status', 'verified_by'])
+
+            student = getattr(payment, 'student', None)
+            if student is not None:
+                student.outstanding_fees = max(
+                    0, (student.outstanding_fees or 0) - (payment.amount or 0)
+                )
+                student.save(update_fields=['outstanding_fees'])
+
+        return Response({'message': 'Payment verified', 'payment_id': payment.id})
+
+
+class ManualPaymentViewSet(viewsets.ModelViewSet):
+    queryset = ManualPayment.objects.all()
+    serializer_class = ManualPaymentSerializer
+    permission_classes = [permissions.IsAuthenticated, IsStudent]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+    http_method_names = ['get', 'post', 'head', 'options']
+
+    def get_queryset(self):
+        queryset = ManualPayment.objects.select_related(
+            'student', 'reviewed_by'
+        ).order_by('-created_at')
+        if self.request.user.role == 'STUDENT':
+            return queryset.filter(student=self.request.user)
+        if self.request.user.role == 'FINANCE_OFFICER':
+            return queryset
+        return queryset.none()
+
+    def perform_create(self, serializer):
+        serializer.save(student=self.request.user)
+
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='review-queue',
+        permission_classes=[permissions.IsAuthenticated, IsFinanceOfficer],
+    )
+    def review_queue(self, request):
+        queryset = ManualPayment.objects.select_related(
+            'student', 'reviewed_by'
+        ).order_by('-created_at')
+        status_filter = request.query_params.get('status', '').strip()
+        valid_statuses = {value for value, _ in ManualPayment.STATUS_CHOICES}
+        if status_filter and status_filter != 'ALL':
+            if status_filter not in valid_statuses:
+                return Response(
+                    {'status': f'Choose one of: {", ".join(sorted(valid_statuses))}.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            queryset = queryset.filter(status=status_filter)
+
+        search = request.query_params.get('search', '').strip()
+        if search:
+            queryset = queryset.filter(
+                Q(transaction_reference__icontains=search)
+                | Q(fee_type__icontains=search)
+                | Q(student__student_id__icontains=search)
+                | Q(student__username__icontains=search)
+                | Q(student__first_name__icontains=search)
+                | Q(student__last_name__icontains=search)
+                | Q(student__email__icontains=search)
+            )
+        return Response(self.get_serializer(queryset, many=True).data)
+
+    @action(
+        detail=True,
+        methods=['get'],
+        url_path='receipt',
+        permission_classes=[permissions.IsAuthenticated, IsManualPaymentOwnerOrFinanceOfficer],
+    )
+    def receipt(self, request, pk=None):
+        payment = self.get_object()
+        if not payment.receipt:
+            return Response(
+                {'error': 'No receipt is attached to this payment.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        download = request.query_params.get('download', '').lower() in ('1', 'true', 'yes')
+        return FileResponse(
+            payment.receipt.open('rb'),
+            as_attachment=download,
+            filename=payment.receipt.name.rsplit('/', 1)[-1],
+        )
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated, IsFinanceOfficer],
+    )
+    def approve(self, request, pk=None):
+        payment = self.get_object()
+        with transaction.atomic():
+            payment = ManualPayment.objects.select_for_update().get(pk=payment.pk)
+            if payment.status != 'Pending':
+                return Response(
+                    {'error': 'Only pending payments can be approved.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            payment.status = 'Approved'
+            payment.reviewed_by = request.user
+            payment.reviewed_at = timezone.now()
+            payment.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'updated_at'])
+
+            if payment.fee_type in ('Course Fee', 'Due Date Fee'):
+                student = User.objects.select_for_update().get(pk=payment.student_id)
+                student.outstanding_fees = max(
+                    0,
+                    (student.outstanding_fees or 0) - payment.amount,
+                )
+                student.save(update_fields=['outstanding_fees'])
+
+            AuditLog.objects.create(
+                user=request.user,
+                user_name=request.user.full_name,
+                user_role=request.user.role,
+                action='Approve Manual Payment',
+                entity_type='ManualPayment',
+                entity_id=str(payment.pk),
+                description=(
+                    f"Approved {payment.fee_type} payment of {payment.amount} ETB "
+                    f"for {payment.student.full_name} (Ref: {payment.transaction_reference})."
+                ),
+            )
+        return Response(self.get_serializer(payment).data)
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[permissions.IsAuthenticated, IsFinanceOfficer],
+    )
+    def reject(self, request, pk=None):
+        reason = str(request.data.get('rejection_reason') or '').strip()
+        if not reason:
+            return Response(
+                {'rejection_reason': 'A rejection reason is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payment = self.get_object()
+        with transaction.atomic():
+            payment = ManualPayment.objects.select_for_update().get(pk=payment.pk)
+            if payment.status != 'Pending':
+                return Response(
+                    {'error': 'Only pending payments can be rejected.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            payment.status = 'Rejected'
+            payment.rejection_reason = reason
+            payment.reviewed_by = request.user
+            payment.reviewed_at = timezone.now()
+            payment.save(
+                update_fields=[
+                    'status', 'rejection_reason', 'reviewed_by', 'reviewed_at', 'updated_at',
+                ]
+            )
+
+            AuditLog.objects.create(
+                user=request.user,
+                user_name=request.user.full_name,
+                user_role=request.user.role,
+                action='Reject Manual Payment',
+                entity_type='ManualPayment',
+                entity_id=str(payment.pk),
+                description=(
+                    f"Rejected {payment.fee_type} payment of {payment.amount} ETB "
+                    f"for {payment.student.full_name} (Ref: {payment.transaction_reference}). "
+                    f"Reason: {reason}"
+                ),
+            )
+        return Response(self.get_serializer(payment).data)
 
 
 # ---------- SCHOLARSHIP ----------
@@ -1096,6 +2559,254 @@ class SystemSettingsViewSet(BaseViewSet):
 class StudentClearanceViewSet(BaseViewSet):
     queryset = StudentClearance.objects.all()
     serializer_class = StudentClearanceSerializer
+
+
+class RegistrationSlipViewSet(viewsets.ModelViewSet):
+    serializer_class = RegistrationSlipSerializer
+    http_method_names = ['get', 'post', 'patch', 'head', 'options']
+
+    def get_permissions(self):
+        if self.action in ('create', 'update', 'partial_update', 'semester_lock'):
+            return [IsDeptHead()]
+        if self.action == 'submit_to_registrar':
+            return [IsStudent()]
+        if self.action in ('approve', 'reject'):
+            return [IsRegistrar()]
+        return [permissions.IsAuthenticated()]
+
+    def get_queryset(self):
+        user = self.request.user
+        if user.role == 'DEPARTMENT_HEAD':
+            return RegistrationSlip.objects.filter(dept_head=user).select_related(
+                'student', 'dept_head', 'reviewed_by',
+            ).order_by('-created_at')
+        if user.role == 'STUDENT':
+            return RegistrationSlip.objects.filter(student=user).select_related(
+                'student', 'dept_head', 'reviewed_by',
+            ).order_by('-created_at')
+        if user.role == 'REGISTRAR':
+            return RegistrationSlip.objects.all().select_related(
+                'student', 'dept_head', 'reviewed_by',
+            ).order_by('-created_at')
+        return RegistrationSlip.objects.none()
+
+    @staticmethod
+    def _audit(request, action, entity_id, description):
+        AuditLog.objects.create(
+            user=request.user,
+            user_name=request.user.full_name,
+            user_role=request.user.role,
+            action=action,
+            entity_type='RegistrationSlip',
+            entity_id=str(entity_id),
+            ip_address=request.META.get('REMOTE_ADDR'),
+            description=description,
+        )
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        values = serializer.validated_data
+        student_ids = values.pop('student_ids')
+        items = values.pop('items')
+        academic_year = values['academic_year']
+        semester = values['semester']
+        total_credits = sum(item['credit_hours'] for item in items)
+        students = list(User.objects.filter(pk__in=student_ids, role='STUDENT'))
+        department = (request.user.department or '').strip().casefold()
+        if not department or any(
+            (student.department or '').strip().casefold() != department
+            for student in students
+        ):
+            raise DRFValidationError({
+                'student_ids': 'You may only create slips for students in your department.',
+            })
+        if any(
+            (Course.objects.get(pk=item['course_id']).department or '').strip().casefold()
+            != department for item in items
+        ):
+            raise DRFValidationError({'items': 'All courses must belong to your department.'})
+
+        with transaction.atomic():
+            slips = [
+                RegistrationSlip.objects.create(
+                    student=student,
+                    dept_head=request.user,
+                    academic_year=academic_year,
+                    semester=semester,
+                    items=items,
+                    total_credits=total_credits,
+                )
+                for student in students
+            ]
+            for slip in slips:
+                self._audit(
+                    request, 'Created', slip.pk,
+                    f'Registration slip created for {slip.student.full_name}.',
+                )
+        return Response(
+            self.get_serializer(slips, many=True).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    def update(self, request, *args, **kwargs):
+        return self.partial_update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        slip = self.get_object()
+        if slip.status != 'draft':
+            raise DRFValidationError('Only draft registration slips can be edited.')
+        serializer = self.get_serializer(slip, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        items = serializer.validated_data.get('items', slip.items)
+        department = (request.user.department or '').strip().casefold()
+        if any(
+            (Course.objects.get(pk=item['course_id']).department or '').strip().casefold()
+            != department for item in items
+        ):
+            raise DRFValidationError({'items': 'All courses must belong to your department.'})
+        updated = serializer.save(total_credits=sum(item['credit_hours'] for item in items))
+        return Response(self.get_serializer(updated).data)
+
+    @action(detail=True, methods=['post'], url_path='send-to-student')
+    def send_to_student(self, request, pk=None):
+        slip = self.get_object()
+        if request.user.role != 'DEPARTMENT_HEAD' or slip.status != 'draft':
+            raise DRFValidationError('Only the department head can send a draft slip to the student.')
+        slip.status = 'submitted_to_student'
+        slip.save(update_fields=['status', 'updated_at'])
+        self._audit(
+            request, 'Submitted to student', slip.pk,
+            f'Registration slip sent to {slip.student.full_name}.',
+        )
+        return Response(self.get_serializer(slip).data)
+
+    @action(detail=True, methods=['post'], url_path='submit-to-registrar')
+    def submit_to_registrar(self, request, pk=None):
+        slip = self.get_object()
+        if slip.status != 'submitted_to_student':
+            raise DRFValidationError('Only a slip submitted to the student can be sent to the registrar.')
+        slip.status = 'submitted_to_registrar'
+        slip.save(update_fields=['status', 'updated_at'])
+        self._audit(
+            request, 'Submitted to registrar', slip.pk,
+            f'{slip.student.full_name} submitted the registration slip for review.',
+        )
+        return Response(self.get_serializer(slip).data)
+
+    @action(detail=True, methods=['post'])
+    def approve(self, request, pk=None):
+        slip = self.get_object()
+        if slip.status != 'submitted_to_registrar':
+            raise DRFValidationError('Only slips submitted to the registrar can be approved.')
+        with transaction.atomic():
+            slip.status = 'approved'
+            slip.reviewed_by = request.user
+            slip.reviewed_at = timezone.now()
+            slip.rejection_reason = ''
+            slip.save(update_fields=[
+                'status', 'reviewed_by', 'reviewed_at', 'rejection_reason', 'updated_at',
+            ])
+            self._audit(
+                request, 'Approved', slip.pk,
+                f'Registration slip approved for {slip.student.full_name}.',
+            )
+            student = User.objects.select_for_update().get(pk=slip.student_id)
+            student.academic_year = slip.academic_year
+            student.semester = slip.semester
+            student.save(update_fields=['academic_year', 'semester'])
+            lock_matches = (
+                student.locked_academic_year in (None, slip.academic_year)
+                and student.locked_semester in (None, slip.semester)
+            )
+            if student.semester_registration_locked and lock_matches:
+                student.semester_registration_locked = False
+                student.locked_academic_year = None
+                student.locked_semester = None
+                student.save(update_fields=[
+                    'semester_registration_locked', 'locked_academic_year',
+                    'locked_semester',
+                ])
+                self._audit(
+                    request, 'Unlocked', slip.pk,
+                    f'Semester registration automatically unlocked for {student.full_name} '
+                    f'({slip.academic_year}, semester {slip.semester}) after approval.',
+                )
+        return Response(self.get_serializer(slip).data)
+
+    @action(detail=True, methods=['post'])
+    def reject(self, request, pk=None):
+        slip = self.get_object()
+        if slip.status != 'submitted_to_registrar':
+            raise DRFValidationError('Only slips submitted to the registrar can be rejected.')
+        reason = request.data.get('rejection_reason')
+        if not isinstance(reason, str) or not reason.strip():
+            raise DRFValidationError({'rejection_reason': 'A rejection reason is required.'})
+        slip.status = 'rejected'
+        slip.rejection_reason = reason.strip()
+        slip.reviewed_by = request.user
+        slip.reviewed_at = timezone.now()
+        slip.save(update_fields=[
+            'status', 'rejection_reason', 'reviewed_by', 'reviewed_at', 'updated_at',
+        ])
+        self._audit(
+            request, 'Rejected', slip.pk,
+            f'Registration slip rejected for {slip.student.full_name}: {slip.rejection_reason}',
+        )
+        return Response(self.get_serializer(slip).data)
+
+    @action(detail=False, methods=['post'], url_path='semester-lock')
+    def semester_lock(self, request):
+        student_id = request.data.get('student_id')
+        locked = request.data.get('locked')
+        year = request.data.get('academic_year')
+        semester = request.data.get('semester')
+        if not isinstance(locked, bool):
+            raise DRFValidationError({'locked': 'Provide a boolean lock state.'})
+        if not isinstance(year, int) or isinstance(year, bool) or year < 1:
+            raise DRFValidationError({'academic_year': 'Academic year must be positive.'})
+        if isinstance(semester, bool) or semester not in (1, 2):
+            raise DRFValidationError({'semester': 'Semester must be 1 or 2.'})
+        try:
+            student = User.objects.get(pk=student_id, role='STUDENT')
+        except (User.DoesNotExist, TypeError, ValueError):
+            raise NotFound('Student not found.')
+        if (
+            not request.user.department
+            or (student.department or '').strip().casefold()
+            != request.user.department.strip().casefold()
+        ):
+            return Response(
+                {'detail': 'You may only manage registration for students in your department.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        changed = (
+            student.semester_registration_locked != locked
+            or (locked and (
+                student.locked_academic_year != year
+                or student.locked_semester != semester
+            ))
+        )
+        student.semester_registration_locked = locked
+        student.locked_academic_year = year if locked else None
+        student.locked_semester = semester if locked else None
+        student.save(update_fields=[
+            'semester_registration_locked', 'locked_academic_year', 'locked_semester',
+        ])
+        if changed:
+            self._audit(
+                request,
+                'Locked' if locked else 'Unlocked',
+                student.pk,
+                f'Semester registration {("locked" if locked else "unlocked")} for '
+                f'{student.full_name} ({year}, semester {semester}).',
+            )
+        return Response({
+            'student_id': student.pk,
+            'semester_registration_locked': student.semester_registration_locked,
+            'academic_year': student.locked_academic_year,
+            'semester': student.locked_semester,
+        })
 
 
 # ---------- FACILITY (Phase 3) ----------
@@ -1219,6 +2930,12 @@ class FacilityBookingViewSet(BaseViewSet):
 class CampusAlertViewSet(BaseViewSet):
     queryset = CampusAlert.objects.all()
     serializer_class = CampusAlertSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if getattr(self.request.user, 'role', None) == 'STUDENT':
+            queryset = queryset.filter(Q(target_audience='ALL') | Q(target_audience='STUDENTS'))
+        return queryset.order_by('-timestamp')
 
 
 # ---------- CAMPUS MEDIA POST ----------
@@ -3141,3 +4858,32 @@ class IoTHardwareAlertViewSet(BaseViewSet):
         alert.acknowledgedBy = request.user.full_name
         alert.save()
         return Response({'status': 'Alert acknowledged'})
+    # ---------- CLINIC SSO ----------
+import base64 as _b64
+import hashlib as _hash
+import hmac as _hmac
+import os as _os
+import time as _time
+
+from rest_framework.decorators import api_view as _api_view, permission_classes as _perm
+from rest_framework.permissions import IsAuthenticated as _IsAuth
+
+CARESYNC_SSO_SECRET = _os.environ.get("CARESYNC_SSO_SECRET", "")
+
+
+@_api_view(["POST"])
+@_perm([_IsAuth])
+def clinic_sso_token(request):
+    if not CARESYNC_SSO_SECRET:
+        return Response({"detail": "SSO not configured"}, status=500)
+
+    user = request.user
+    sid = getattr(user, "studentId", None) or getattr(user, "student_id", None)
+    if not sid:
+        return Response({"detail": "Not a student account"}, status=400)
+
+    exp = int(_time.time()) + 300
+    payload = f"{sid}|{exp}"
+    sig = _hmac.new(CARESYNC_SSO_SECRET.encode(), payload.encode(), _hash.sha256).hexdigest()
+    token = _b64.urlsafe_b64encode(f"{payload}|{sig}".encode()).decode()
+    return Response({"token": token, "studentId": sid})

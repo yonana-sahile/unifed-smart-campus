@@ -59,7 +59,7 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
     };
   }, []);
 
-  // ✅ FIXED: async save + refresh + audit log
+// ✅ FIXED: async save + refresh + audit log
   const handleCreateAlert = async (e: FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !message.trim()) {
@@ -67,18 +67,25 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
       return;
     }
 
+    const sender = `${user.fullName} (${user.role})`;
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
     setIsSaving(true);
     try {
       const created: any = await CampusDatabase.addCampusAlert({
-        title,
-        message,
+        title: title.trim(),
+        message: message.trim(),
         category,
         severity,
         targetAudience,
-        senderName: `${user.fullName} (${user.role})`,
-        activeUntil: "2026-09-30",
+        target_audience: targetAudience,
+        senderName: sender,
+        sender_name: sender,
+        activeUntil: expiresAt,
+        active_until: expiresAt,
         channelsSent: channels,
-      });
+        channels_sent: channels,
+      } as any);
 
       // Fire-and-forget audit log
       CampusDatabase.addAuditLog(
@@ -108,35 +115,34 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
       setIsSaving(false);
     }
   };
-
   // ✅ Safe filter (alerts is always an array now, but belt-and-suspenders)
   const safeAlerts = Array.isArray(alerts) ? alerts : [];
   const filteredAlerts = safeAlerts.filter((a) => {
     if (selectedSeverity === "ALL") return true;
-    return a.severity === selectedSeverity;
+    return String(a.severity ?? "").toUpperCase() === selectedSeverity;
   });
 
   const getSeverityBadge = (sev: string) => {
-    switch (sev) {
+    switch (String(sev ?? "").toUpperCase()) {
       case "CRITICAL":
         return (
           <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-red-100 dark:bg-red-950 text-red-800 dark:text-red-300 border border-red-200 dark:border-red-800 animate-pulse">
             <ShieldAlert className="w-3.5 h-3.5" />
-            <span>CRITICAL BROADCAST</span>
+            <span>CRITICAL</span>
           </span>
         );
       case "WARNING":
         return (
           <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
             <AlertTriangle className="w-3.5 h-3.5" />
-            <span>HIGH PRIORITY</span>
+            <span>WARNING</span>
           </span>
         );
       default:
         return (
           <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
             <Info className="w-3.5 h-3.5" />
-            <span>ANNOUNCEMENT</span>
+            <span>INFO</span>
           </span>
         );
     }
@@ -208,9 +214,9 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
             <div
               key={a.id}
               className={`p-5 rounded-2xl border bg-white dark:bg-slate-900 shadow-xs space-y-3 transition ${
-                a.severity === "CRITICAL"
+                String(a.severity ?? "").toUpperCase() === "CRITICAL"
                   ? "border-red-300 dark:border-red-900/60 bg-red-50/20 dark:bg-red-950/10"
-                  : a.severity === "WARNING"
+                  : String(a.severity ?? "").toUpperCase() === "WARNING"
                   ? "border-amber-300 dark:border-amber-900/60 bg-amber-50/20 dark:bg-amber-950/10"
                   : "border-slate-200 dark:border-slate-800"
               }`}
@@ -219,15 +225,25 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
                 <div className="flex items-center space-x-2">
                   {getSeverityBadge(a.severity)}
                   <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
-                    {a.category}
+                    {(a.category ?? "GENERAL").toString()}
                   </span>
-                  <span className="text-xs text-slate-400 font-medium">Audience: {a.targetAudience}</span>
+                  <span className="text-xs text-slate-400 font-medium">
+                    Audience: {String(a.targetAudience ?? (a as any).target_audience ?? "ALL")}
+                  </span>
                 </div>
 
                 <div className="flex items-center space-x-2 text-xs text-slate-400">
                   <Clock className="w-3.5 h-3.5" />
                   <span>
-                    {a.timestamp ? new Date(a.timestamp).toLocaleDateString() : "—"}
+                    {a.timestamp
+                      ? new Date(a.timestamp).toLocaleString([], {
+                          year: "numeric",
+                          month: "short",
+                          day: "numeric",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })
+                      : "—"}
                   </span>
                 </div>
               </div>
@@ -239,13 +255,20 @@ export function SmartCampusAlerts({ user }: SmartCampusAlertsProps) {
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800/80 text-xs">
                 <span className="text-slate-500">
-                  Authorized by: <strong className="text-slate-800 dark:text-slate-200">{a.senderName}</strong>
+                  Issued by: <strong className="text-slate-800 dark:text-slate-200">
+                    {String(a.senderName ?? (a as any).sender_name ?? "Registrar")}
+                  </strong>
                 </span>
 
                 {/* Channels Delivered */}
                 <div className="flex items-center space-x-1.5">
                   <span className="text-[11px] text-slate-400">Delivered via:</span>
-                  {(Array.isArray(a.channelsSent) ? a.channelsSent : []).map((c) => (
+                  {(Array.isArray(a.channelsSent)
+                    ? a.channelsSent
+                    : Array.isArray((a as any).channels_sent)
+                    ? (a as any).channels_sent
+                    : []
+                  ).map((c) => (
                     <span
                       key={c}
                       className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700"

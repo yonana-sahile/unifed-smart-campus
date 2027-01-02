@@ -42,6 +42,16 @@ class IsStudent(permissions.BasePermission):
         return request.user.is_authenticated and request.user.role == 'STUDENT'
 
 
+class IsDeptHead(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'DEPARTMENT_HEAD'
+
+
+class IsDean(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'DEAN'
+
+
 class IsInstructor(permissions.BasePermission):
     def has_permission(self, request, view):
         return request.user.is_authenticated and request.user.role == 'INSTRUCTOR'
@@ -52,9 +62,33 @@ class IsAdmin(permissions.BasePermission):
         return request.user.is_authenticated and request.user.role == 'ADMIN'
 
 
+class IsITAdmin(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'IT_ADMIN'
+
+
 class IsRegistrar(permissions.BasePermission):
     def has_permission(self, request, view):
         return request.user.is_authenticated and request.user.role == 'REGISTRAR'
+
+
+class IsFinanceOfficer(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'FINANCE_OFFICER'
+
+
+class IsManualPaymentOwnerOrFinanceOfficer(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return (
+            request.user.is_authenticated
+            and request.user.role in ('STUDENT', 'FINANCE_OFFICER')
+        )
+
+    def has_object_permission(self, request, view, obj):
+        return (
+            request.user.role == 'FINANCE_OFFICER'
+            or (request.user.role == 'STUDENT' and obj.student_id == request.user.id)
+        )
 
 
 class IsAuditor(permissions.BasePermission):

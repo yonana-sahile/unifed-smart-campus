@@ -1,9 +1,9 @@
-import { useState, useEffect, ChangeEvent, FormEvent } from "react";
+import { useState, useEffect, useRef, ChangeEvent, FormEvent } from "react";
 import {
   User, Course, CourseMaterial, Announcement, Assignment, Submission, Exam, ExamAttempt, Grade, Question,
   MaterialInventoryItem, MaterialRequisition,
   MMSDepartment,
-  MMSItemCategory
+  MMSItemCategory, CourseSchedule, AcademicCalendarEvent
 } from "../types";
 import { CampusDatabase } from "../services/api";
 import { UniversityTopBar, AcademicFooter, UniversitySeal } from "./UniversityHeader";
@@ -45,6 +45,8 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const [courses, setCourses] = useState<Course[]>([]);
   const [materials, setMaterials] = useState<CourseMaterial[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [calendarEvents, setCalendarEvents] = useState<AcademicCalendarEvent[]>([]);
+  const [courseSchedules, setCourseSchedules] = useState<CourseSchedule[]>([]);
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
@@ -62,6 +64,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const [newMaterialChapter, setNewMaterialChapter] = useState("");
   const [previewMaterial, setPreviewMaterial] = useState<CourseMaterial | null>(null);
   const [materialFilterFormat, setMaterialFilterFormat] = useState<string>("ALL");
+  const [showUploadMaterial, setShowUploadMaterial] = useState(false);
 
   const [newAnnounceTitle, setNewAnnounceTitle] = useState("");
   const [newAnnounceContent, setNewAnnounceContent] = useState("");
@@ -69,6 +72,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const [newAssignTitle, setNewAssignTitle] = useState("");
   const [newAssignDueDate, setNewAssignDueDate] = useState("2026-07-15T23:59");
   const [newAssignDesc, setNewAssignDesc] = useState("");
+  const [showCreateAssignment, setShowCreateAssignment] = useState(false);
+  const [newAssignAttachment, setNewAssignAttachment] = useState<File | null>(null);
+  const newAssignAttachmentRef = useRef<HTMLInputElement | null>(null);
 
   const [examSubTab, setExamSubTab] = useState<"author" | "manage" | "ai">("author");
   const [authorExamTitle, setAuthorExamTitle] = useState("");
@@ -266,6 +272,24 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   }, [user.id, user.department]);
 
   useEffect(() => {
+    if (!showCreateAssignment) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setShowCreateAssignment(false);
+    };
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [showCreateAssignment]);
+
+  useEffect(() => {
+    if (!showUploadMaterial) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setShowUploadMaterial(false);
+    };
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [showUploadMaterial]);
+
+  useEffect(() => {
     if (activeTab !== "analytics") return;
 
     let cancelled = false;
@@ -318,7 +342,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       const [
         materialsData, announcementsData, assignmentsData,
         submissionsData, examsData, gradesData, attemptsData, attendanceData,
-        reqData, catalogData
+        reqData, catalogData, calendarEventsData, courseSchedulesData
       ] = await Promise.all([
         CampusDatabase.getMaterials().catch(() => []),
         CampusDatabase.getAnnouncements().catch(() => []),
@@ -329,11 +353,21 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         CampusDatabase.getExamAttempts().catch(() => []),
         CampusDatabase.getAttendance().catch(() => []),
         Promise.resolve(CampusDatabase.getMaterialRequisitions()).catch(() => []),
-        Promise.resolve(CampusDatabase.getInventoryItems()).catch(() => [])
+        Promise.resolve(CampusDatabase.getInventoryItems()).catch(() => []),
+        CampusDatabase.getAcademicCalendarEvents().catch((error) => {
+          console.error("Failed to load academic calendar events:", error);
+          return [];
+        }),
+        CampusDatabase.getCourseSchedules().catch((error) => {
+          console.error("Failed to load course schedules:", error);
+          return [];
+        }),
       ]);
 
       setMaterials(Array.isArray(materialsData) ? materialsData : []);
       setAnnouncements(Array.isArray(announcementsData) ? announcementsData : []);
+      setCalendarEvents(Array.isArray(calendarEventsData) ? calendarEventsData : []);
+      setCourseSchedules(Array.isArray(courseSchedulesData) ? courseSchedulesData : []);
       setAssignments(Array.isArray(assignmentsData) ? assignmentsData : []);
       setSubmissions(Array.isArray(submissionsData) ? submissionsData : []);
       setExams(Array.isArray(examsData) ? examsData : []);
@@ -459,12 +493,12 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const handleAddMaterial = async () => {
     if (!newMaterialTitle.trim()) {
       notify.warning("Title required", "Please provide a material title.");
-      return;
+      return false;
     }
     const activeCourse = getActiveCourse();
     if (!activeCourse) {
       notify.error("No active course selected", "Pick a course from the sidebar, or create one in Django admin first.");
-      return;
+      return false;
     }
 
     const ext = newMaterialType === "PDF" ? "pdf" : newMaterialType === "Document" ? "docx" : "pptx";
@@ -528,10 +562,12 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       setNewMaterialFileData("");
       setNewMaterialChapter("");
       notify.success("Material published", `${normalized.title} (${normalized.fileType}) is now visible to students.`);
+      return true;
     } catch (err: any) {
       console.error(err);
       const detail = err?.response?.data ? JSON.stringify(err.response.data) : (err?.message || "Unknown error");
       notify.error("Upload failed", detail);
+      return false;
     }
   };
 
@@ -817,6 +853,8 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
 
       setNewAssignTitle("");
       setNewAssignDesc("");
+      setNewAssignAttachment(null);
+      if (newAssignAttachmentRef.current) newAssignAttachmentRef.current.value = "";
       notify.success("Assignment published", `${newAssignTitle} is now visible to students.`);
     } catch (err: any) {
       console.error(err);
@@ -917,19 +955,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
 
     setConfirmLoading(true);
     try {
-      const updated: any = await CampusDatabase.updateGrade(gradeId, { status: "SUBMITTED" });
-      const normalized: Grade = { ...gradeObj, status: updated?.status ?? "SUBMITTED" };
+      const updated = await CampusDatabase.submitFinalGradeResult(gradeId);
+      const normalized: Grade = { ...gradeObj, ...updated, status: "SUBMITTED" };
       setGrades((prev) => prev.map((g) => (g.id === gradeId ? normalized : g)));
-
-      await CampusDatabase.addAuditLog(
-        user.id,
-        user.fullName,
-        "INSTRUCTOR",
-        "Submit Final Grade",
-        "Grade",
-        gradeId,
-        `Submitted final calculated grade for student ${gradeObj.studentName} to Registrar.`
-      );
 
       notify.success(
         "Grade submitted to Registrar",
@@ -1524,6 +1552,50 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                     </div>
                   </div>
                 </div>
+                <section className="mt-6 rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-sm">
+                  <h3 className="font-display font-bold text-slate-800 text-base flex items-center gap-2">
+                    <Calendar className="h-5 w-5 text-primary" />
+                    Academic Calendar
+                  </h3>
+                  {calendarEvents.length === 0 ? (
+                    <p className="mt-3 text-xs text-slate-500">No published academic calendar events.</p>
+                  ) : (
+                    <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                      {calendarEvents.map((event) => (
+                        <article key={event.id} className="rounded-lg border border-slate-100 bg-slate-50 p-3">
+                          <p className="text-[10px] font-mono uppercase tracking-wide text-slate-400">
+                            {event.eventType.replaceAll("_", " ")} · Year {event.academicYear}, Semester {event.semester}
+                          </p>
+                          <h4 className="mt-1 text-sm font-semibold text-slate-800">{event.title}</h4>
+                          <p className="mt-1 text-xs text-slate-500">
+                            {new Date(`${event.startDate}T00:00:00`).toLocaleDateString()} – {new Date(`${event.endDate}T00:00:00`).toLocaleDateString()}
+                          </p>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </section>
+                <section className="mt-6 rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-sm">
+                  <h3 className="font-display font-bold text-slate-800 text-base flex items-center gap-2">
+                    <Calendar className="h-5 w-5 text-primary" />
+                    My Teaching Schedule
+                  </h3>
+                  {courseSchedules.length === 0 ? (
+                    <p className="mt-3 text-xs text-slate-500">No course meetings are scheduled for your courses.</p>
+                  ) : (
+                    <div className="mt-3 divide-y divide-slate-100">
+                      {courseSchedules.map((schedule) => (
+                        <article key={schedule.id} className="flex flex-wrap items-center justify-between gap-2 py-3 first:pt-0 last:pb-0">
+                          <div>
+                            <h4 className="text-sm font-semibold text-slate-800">{schedule.courseCode} · {schedule.courseTitle}</h4>
+                            <p className="mt-1 text-xs text-slate-500">{schedule.room} · Year {schedule.academicYear}, Semester {schedule.semester}</p>
+                          </div>
+                          <span className="text-xs font-mono text-primary">{schedule.dayOfWeek} {schedule.startTime.slice(0, 5)}–{schedule.endTime.slice(0, 5)}</span>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </section>
               </>
             )}
 
@@ -1550,7 +1622,18 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={handleInsertSamplePdf}
+                      onClick={() => setShowUploadMaterial(true)}
+                      className="px-3 py-1.5 rounded-lg bg-primary hover:bg-primary-600 text-white text-xs font-semibold flex items-center space-x-1.5 transition cursor-pointer shadow-2xs"
+                    >
+                      <PlusCircle className="w-3.5 h-3.5" />
+                      <span>+ Upload Material</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleInsertSamplePdf();
+                        setShowUploadMaterial(true);
+                      }}
                       className="px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold flex items-center space-x-1.5 transition cursor-pointer shadow-2xs"
                     >
                       <FileUp className="w-3.5 h-3.5" />
@@ -1558,7 +1641,10 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                     </button>
                     <button
                       type="button"
-                      onClick={handleInsertSampleDocx}
+                      onClick={() => {
+                        handleInsertSampleDocx();
+                        setShowUploadMaterial(true);
+                      }}
                       className="px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold flex items-center space-x-1.5 transition cursor-pointer shadow-2xs"
                     >
                       <FilePlus className="w-3.5 h-3.5" />
@@ -1567,16 +1653,31 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                  <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-xs space-y-4 h-fit">
+                {showUploadMaterial && (
+                  <div
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs"
+                    onClick={() => setShowUploadMaterial(false)}
+                  >
+                    <div
+                      role="dialog"
+                      aria-modal="true"
+                      aria-labelledby="upload-material-title"
+                      className="max-w-xl w-full max-h-[85vh] overflow-y-auto bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-2xl space-y-4"
+                      onClick={(event) => event.stopPropagation()}
+                    >
                     <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                      <h3 className="font-display font-bold text-slate-800 text-base flex items-center space-x-2">
+                      <h3 id="upload-material-title" className="font-display font-bold text-slate-800 text-base flex items-center space-x-2">
                         <Upload className="w-4 h-4 text-primary" />
                         <span>Upload Course Handout</span>
                       </h3>
-                      <span className="text-[10px] font-mono font-bold bg-primary/10 text-primary px-2 py-0.5 rounded">
-                        PDF & DOCX Ready
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowUploadMaterial(false)}
+                        className="flex h-8 w-8 items-center justify-center rounded-lg text-xl text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                        aria-label="Close Upload Course Handout"
+                      >
+                        ×
+                      </button>
                     </div>
 
                     <div className="space-y-3.5 text-xs">
@@ -1665,7 +1766,10 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
 
                       <button
                         type="button"
-                        onClick={handleAddMaterial}
+                        onClick={async () => {
+                          const published = await handleAddMaterial();
+                          if (published) setShowUploadMaterial(false);
+                        }}
                         className="w-full bg-primary hover:bg-primary-600 text-white py-2.5 rounded-xl font-bold flex items-center justify-center space-x-2 transition shadow-xs cursor-pointer text-xs"
                       >
                         <Upload className="w-4 h-4" />
@@ -1673,8 +1777,11 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                       </button>
                     </div>
                   </div>
+                  </div>
+                )}
 
-                  <div className="lg:col-span-2 bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-xs space-y-4">
+                <div className="grid grid-cols-1 gap-6">
+                  <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-xs space-y-4">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
                       <div>
                         <h3 className="font-display font-bold text-slate-800 text-base">Published Resources</h3>
@@ -1782,7 +1889,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                       {materials.filter((m) => String(m.courseId) === String(selectedCourseId)).length === 0 && (
                         <div className="text-center py-12 text-slate-400 space-y-2">
                           <FileText className="w-10 h-10 mx-auto text-slate-200" />
-                          <p className="text-xs">No materials uploaded yet for this course. Use the form on the left or the sample buttons above to add PDF or DOCX handouts.</p>
+                          <p className="text-xs">No materials uploaded yet for this course. Use + Upload Material or a sample button above to add PDF or DOCX handouts.</p>
                         </div>
                       )}
                     </div>
@@ -1970,18 +2077,50 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                 className="space-y-6"
                 key="instructor-assignments-tab"
               >
-                <div>
-                  <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900">Grade Student Submissions</h2>
-                  <p className="text-slate-500 text-xs sm:text-sm">Review uploaded files from students, evaluate continuous assessment points, and record feedback.</p>
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <div>
+                    <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900">Grade Student Submissions</h2>
+                    <p className="text-slate-500 text-xs sm:text-sm">Review uploaded files from students, evaluate continuous assessment points, and record feedback.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateAssignment((current) => !current)}
+                    aria-expanded={showCreateAssignment}
+                    className="shrink-0 inline-flex items-center justify-center space-x-1.5 rounded-lg bg-primary px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-primary-600"
+                  >
+                    <PlusCircle className="w-4 h-4" />
+                    <span>+ Create New Assignment</span>
+                  </button>
                 </div>
 
-                <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 shadow-sm space-y-3">
-                  <h3 className="font-display font-bold text-slate-800 text-base flex items-center space-x-2 border-b border-slate-100 pb-3">
-                    <PlusCircle className="w-5 h-5 text-primary" />
-                    <span>Create New Assignment</span>
-                  </h3>
+                {showCreateAssignment && (
+                  <div
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs"
+                    onClick={() => setShowCreateAssignment(false)}
+                  >
+                    <div
+                      role="dialog"
+                      aria-modal="true"
+                      aria-labelledby="create-assignment-title"
+                      className="max-w-2xl w-full max-h-[85vh] overflow-y-auto bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-2xl space-y-3"
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                        <h3 id="create-assignment-title" className="font-display font-bold text-slate-800 text-base flex items-center space-x-2">
+                          <PlusCircle className="w-5 h-5 text-primary" />
+                          <span>Create New Assignment</span>
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => setShowCreateAssignment(false)}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg text-xl text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                          aria-label="Close Create New Assignment"
+                        >
+                          ×
+                        </button>
+                      </div>
 
-                  <div className="space-y-2 text-xs">
+                      <div className="space-y-2 text-xs">
                     <label className="block font-semibold text-slate-700">Title *</label>
                     <input
                       type="text"
@@ -2008,6 +2147,44 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                       onChange={(e) => setNewAssignDesc(e.target.value)}
                     />
 
+                    <label className="block font-semibold text-slate-700">Attach Material / Reference File <span className="font-normal text-slate-400">(optional)</span></label>
+                    <input
+                      ref={newAssignAttachmentRef}
+                      type="file"
+                      accept=".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.zip"
+                      className="w-full border border-slate-200 rounded-lg p-2.5 text-xs file:mr-3 file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:rounded-md file:text-xs file:font-semibold file:text-slate-700"
+                      onChange={(event) => setNewAssignAttachment(event.target.files?.[0] ?? null)}
+                    />
+                    <p className="text-[10px] text-slate-400">
+                      Accepted formats: PDF, DOC, DOCX, PPT, PPTX, XLS, XLSX, TXT, ZIP
+                    </p>
+                    {newAssignAttachment && (
+                      <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-slate-700">{newAssignAttachment.name}</p>
+                          <p className="text-[10px] font-mono text-slate-400">
+                            {newAssignAttachment.size < 1024
+                              ? `${newAssignAttachment.size} B`
+                              : newAssignAttachment.size < 1024 * 1024
+                              ? `${(newAssignAttachment.size / 1024).toFixed(1)} KB`
+                              : `${(newAssignAttachment.size / (1024 * 1024)).toFixed(1)} MB`}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNewAssignAttachment(null);
+                            if (newAssignAttachmentRef.current) newAssignAttachmentRef.current.value = "";
+                          }}
+                          className="shrink-0 inline-flex items-center space-x-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[10px] font-bold text-slate-600 hover:text-red-600"
+                          aria-label="Remove attached file"
+                        >
+                          <X className="w-3 h-3" />
+                          <span>Clear</span>
+                        </button>
+                      </div>
+                    )}
+
                     <button
                       type="button"
                       onClick={handleAddAssignment}
@@ -2019,7 +2196,9 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                     </button>
                   </div>
                 </div>
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                  </div>
+                )}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
                   <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 shadow-sm space-y-4">
                     <h3 className="font-display font-bold text-slate-800 text-base">Student Submissions</h3>
                     <div className="divide-y divide-slate-100">
@@ -2161,7 +2340,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                         }`}
                     >
                       <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                      <span>Gemini AI Modeler</span>
+                      <span>Groq AI Modeler</span>
                     </button>
                   </div>
                 </div>
@@ -3023,10 +3202,10 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                 <div>
                   <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900 flex items-center space-x-2">
                     <Activity className="w-6 h-6 text-primary" />
-                    <span>Predictive Student Analytics (Logistic Regression)</span>
+                    <span>Predictive Student Analytics </span>
                   </h2>
                   <p className="text-slate-500 text-xs sm:text-sm">
-                    Classify students as at-risk or not at-risk based on attendance rate, assessment trends, and engagement metrics via server-side prediction models.
+                    Classify students as at-risk or not at-risk based on attendance rate, assessment trends
                   </p>
                 </div>
 

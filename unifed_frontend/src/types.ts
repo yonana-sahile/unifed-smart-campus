@@ -4,6 +4,7 @@ export type UserRole =
   | "INSTRUCTOR"
   | "REGISTRAR"
   | "DEPARTMENT_HEAD"
+  | "IT_ADMIN"
   | "ADMIN"
   | "DEAN"
   | "AUDITOR"
@@ -22,6 +23,7 @@ export interface User {
   email: string;
   role: UserRole;
   isActive: boolean;
+  isActiveRegistrar?: boolean;
   avatarUrl?: string;
   phoneNumber?: string;
   // Role-specific fields
@@ -37,6 +39,8 @@ export interface User {
   department?: string;
   specialization?: string;
   officeHours?: string;
+  weeklyHours?: number;
+  weeklyLearningHours?: number;
   staffId?: string;
   librarySection?: string;
   officerId?: string;
@@ -47,11 +51,35 @@ export interface User {
   mmsAllowedCategoryIds?: number[];
 }
 
+export type StaffRegistrationRole =
+  | "INSTRUCTOR"
+  | "REGISTRAR"
+  | "DEPARTMENT_HEAD"
+  | "FINANCE_OFFICER"
+  | "AUDITOR"
+  | "LIBRARY_STAFF"
+  | "MATERIAL_MANAGER";
+
+export interface StaffRegistrationInput {
+  fullName: string;
+  username: string;
+  email: string;
+  temporaryPassword: string;
+  role: StaffRegistrationRole;
+  department: string;
+  isActiveRegistrar: boolean;
+}
+
 export interface Course {
   id: string;
   courseCode: string;
   courseTitle: string;
+  category?: string;
   creditHours: number;
+  weeklyHours?: number;
+  weeklyLearningHours?: number;
+  lectureHours?: number;
+  labHours?: number;
   description: string;
   department: string;
   instructorId: string;
@@ -61,6 +89,83 @@ export interface Course {
   capacity: number;
   enrolledStudentsCount: number;
   prerequisites: string[];
+}
+
+export interface RegistrarEnrollmentChange {
+  studentId: string;
+  courseId: string;
+}
+
+export interface RegistrarEnrollmentDropResponse {
+  message: string;
+}
+
+export interface CourseSchedule {
+  id: string;
+  courseId: string;
+  courseCode: string;
+  courseTitle: string;
+  instructorId: string;
+  instructorName: string;
+  department: string;
+  room: string;
+  dayOfWeek: string;
+  startTime: string;
+  endTime: string;
+  academicYear: number;
+  semester: number;
+}
+
+export interface AcademicAnalyticsFilters {
+  department?: string;
+  program?: string;
+  academicYear?: number;
+  semester?: number;
+}
+
+export interface CountByProgram {
+  program: string;
+  count: number;
+}
+
+export interface AcademicAnalyticsMetric {
+  count: number;
+  total: number;
+}
+
+export interface AcademicAnalyticsReport {
+  generatedAt: string;
+  requesterRole: "DEPARTMENT_HEAD" | "DEAN";
+  scope: {
+    department: string | null;
+    label: string;
+  };
+  filters: {
+    program: string | null;
+    academicYear: number | null;
+    semester: number | null;
+  };
+  enrollmentByProgram: CountByProgram[];
+  grades: {
+    distribution: { letterGrade: string; count: number }[];
+    finalizedCount: number;
+    passCount: number;
+    failCount: number;
+    passRate: number;
+    failRate: number;
+  };
+  payments: {
+    approved: AcademicAnalyticsMetric;
+    pending: AcademicAnalyticsMetric;
+    rejected: AcademicAnalyticsMetric;
+  };
+  registration: {
+    courseCount: number;
+    currentEnrollments: number;
+    addCount: number;
+    dropCount: number;
+    slips: Record<string, number>;
+  };
 }
 
 export interface CourseMaterial {
@@ -86,6 +191,19 @@ export interface Announcement {
   content: string;
   postedBy: string;
   postedAt: string;
+}
+
+export interface AcademicCalendarEvent {
+  id: string;
+  title: string;
+  eventType: string;
+  startDate: string;
+  endDate: string;
+  academicYear: number;
+  semester: number;
+  isPublished: boolean;
+  publishedAt: string | null;
+  publishedBy: string | null;
 }
 
 export interface Assignment {
@@ -151,6 +269,8 @@ export interface ExamAttempt {
   submittedAt?: string;
 }
 
+export type GradeStatus = "CALCULATED" | "SUBMITTED" | "APPROVED" | "RETURNED";
+
 export interface Grade {
   id: string;
   studentId: string;
@@ -166,9 +286,14 @@ export interface Grade {
   letterGrade: string; // A, B, C, D, F
   gradePoint: number; // Scale 4.0
   semester: string;
-  status: "CALCULATED" | "SUBMITTED" | "APPROVED" | "RETURNED";
+  status: GradeStatus;
   comments?: string;
 }
+
+export type FinalGradeSubmission = Pick<
+  Grade,
+  "id" | "studentId" | "studentName" | "courseId" | "courseCode" | "totalGrade" | "letterGrade" | "gradePoint"
+>;
 
 export interface Transcript {
   id: string;
@@ -180,6 +305,31 @@ export interface Transcript {
   verificationCode: string;
   grades: Grade[];
   isApproved: boolean;
+}
+
+export interface RegistrarSignature {
+  registrarName: string;
+  role: "Registrar";
+  signedAt: string;
+}
+
+export interface OfficialSemesterGradeReport {
+  studentId: string;
+  academicYear: number;
+  semester: number;
+  locked: boolean;
+  reason: string;
+  grades: Grade[];
+  signature: RegistrarSignature | null;
+}
+
+export interface OfficialAcademicTranscript {
+  studentId: string;
+  academicYear: number;
+  locked: boolean;
+  reason: string;
+  grades: Grade[];
+  signature: RegistrarSignature | null;
 }
 
 export interface AttendanceRecord {

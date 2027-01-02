@@ -21,8 +21,9 @@ import {
   X,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
+import { AcademicAnalyticsPanel } from "./AcademicAnalyticsPanel";
 
-type Tab = "overview" | "departments" | "faculty" | "reports" | "alerts";
+type Tab = "overview" | "departments" | "faculty" | "reports" | "alerts" | "analytics";
 
 export function DeanDashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [activeTab, setActiveTab] = useState<Tab>("overview");
@@ -91,7 +92,7 @@ export function DeanDashboard({ user, onLogout }: { user: User; onLogout: () => 
   // ✅ STEP 10: initialise tab from URL hash, sync back on change.
   useEffect(() => {
     const fromHash = window.location.hash.replace(/^#/, "");
-    const valid: Tab[] = ["overview", "departments", "faculty", "reports", "alerts"];
+    const valid: Tab[] = ["overview", "departments", "faculty", "reports", "alerts", "analytics"];
     if (valid.includes(fromHash as Tab)) {
       setActiveTab(fromHash as Tab);
     }
@@ -100,7 +101,7 @@ export function DeanDashboard({ user, onLogout }: { user: User; onLogout: () => 
   useEffect(() => {
     const onHashChange = () => {
       const fromHash = window.location.hash.replace(/^#/, "");
-      const valid: Tab[] = ["overview", "departments", "faculty", "reports", "alerts"];
+      const valid: Tab[] = ["overview", "departments", "faculty", "reports", "alerts", "analytics"];
       if (valid.includes(fromHash as Tab) && fromHash !== activeTab) {
         setActiveTab(fromHash as Tab);
       }
@@ -731,6 +732,7 @@ export function DeanDashboard({ user, onLogout }: { user: User; onLogout: () => 
     { id: "departments", label: "Departmental Analytics", shortLabel: "Departments", Icon: Building2 },
     { id: "faculty", label: "Faculty Performance", shortLabel: "Faculty", Icon: Users },
     { id: "reports", label: "Official Reports", shortLabel: "Reports", Icon: FileText },
+    { id: "analytics", label: "Reports & Analytics", shortLabel: "Analytics", Icon: BarChart3 },
   ];
 
   const smartItems: { id: Tab; label: string; shortLabel: string; Icon: typeof Layout }[] = [
@@ -1982,6 +1984,13 @@ export function DeanDashboard({ user, onLogout }: { user: User; onLogout: () => 
                     )}
                   </div>
                 </motion.div>
+              )}
+              {activeTab === "analytics" && (
+                <AcademicAnalyticsPanel
+                  user={user}
+                  isDean
+                  departments={[...new Set(allUsers.map((item) => item.department).filter((department): department is string => Boolean(department)))].sort()}
+                />
               )}
               {/* ALERTS */}
               {activeTab === "alerts" && (

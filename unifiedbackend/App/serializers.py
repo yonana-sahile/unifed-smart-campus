@@ -1,11 +1,27 @@
 from datetime import timedelta
+import base64
+import mimetypes
+import os
+from django.conf import settings
 from rest_framework import serializers
 from django.contrib.auth.password_validation import validate_password
 from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
+from rest_framework.reverse import reverse
 from .models import *
 from .permissions import mms_scoped_inventory_queryset
+
+STUDENT_PROGRAM_OPTIONS = ('Regular', 'Extension', 'Distance', 'Remedial')
+STAFF_REGISTRATION_ROLES = (
+    'INSTRUCTOR',
+    'REGISTRAR',
+    'DEPARTMENT_HEAD',
+    'FINANCE_OFFICER',
+    'AUDITOR',
+    'LIBRARY_STAFF',
+    'MATERIAL_MANAGER',
+)
 
 
 # ---------- USER ----------
@@ -29,15 +45,20 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             'id', 'username', 'full_name', 'email', 'role', 'is_active',
+            'is_active_registrar',
             'avatar_url', 'phone_number', 'student_id', 'academic_year',
-            'semester', 'program', 'gpa', 'cgpa', 'outstanding_fees',
+            'semester', 'semester_registration_locked', 'locked_academic_year',
+            'locked_semester', 'program', 'gpa', 'cgpa', 'outstanding_fees',
             'cost_sharing_balance', 'instructor_id', 'department',
             'specialization', 'office_hours', 'staff_id', 'library_section',
             'officer_id', 'bio', 'mmsUnit', 'mmsUnitCode', 'mmsUnitName',
             'mmsDashboardTitle', 'mmsAllowedCategories',
             'password',
         ]
-        read_only_fields = ['id']
+        read_only_fields = [
+            'id', 'semester_registration_locked', 'locked_academic_year',
+            'locked_semester', 'is_active_registrar',
+        ]
         extra_kwargs = {
             'avatar_url': {'required': False, 'allow_blank': True, 'allow_null': True},
         }
@@ -48,11 +69,15 @@ class UserSerializer(serializers.ModelSerializer):
         assignment_fields = {'role', 'mmsUnit', 'mmsAllowedCategories'} & set(attrs)
         if 'role' in assignment_fields:
             is_admin = actor and actor.is_authenticated and (actor.is_superuser or actor.role == 'ADMIN')
+            is_it_admin_assignment = (
+                actor and actor.is_authenticated and actor.role == 'IT_ADMIN'
+                and attrs['role'] == 'IT_ADMIN'
+            )
             is_mms_manager_assignment = (
                 actor and actor.is_authenticated and actor.role == 'MATERIAL_MANAGER'
                 and attrs['role'] in {'STOREKEEPER', 'PROCUREMENT_FINANCE', 'SAFETY_OFFICER', 'SECURITY_GUARD'}
             )
-            if not (is_admin or is_mms_manager_assignment):
+            if not (is_admin or is_it_admin_assignment or is_mms_manager_assignment):
                 raise serializers.ValidationError({
                     'role': 'Only an administrator or Central Material Manager assigning an operational MMS role may change this role.'
                 })
@@ -78,6 +103,22 @@ class UserSerializer(serializers.ModelSerializer):
         if attrs.get('mmsUnit') is None and 'mmsUnit' in attrs and categories:
             raise serializers.ValidationError({
                 'mmsAllowedCategories': 'Clear the category assignments when removing the operational unit.'
+            })
+        if (
+            attrs.get('role') == 'IT_ADMIN'
+            and getattr(getattr(request, 'user', None), 'role', None) != 'IT_ADMIN'
+        ):
+            raise serializers.ValidationError({
+                'role': 'Only an IT System Administrator can provision this role.'
+            })
+        is_registrar_student_creation = (
+            self.instance is None
+            and attrs.get('role', 'STUDENT') == 'STUDENT'
+            and getattr(getattr(request, 'user', None), 'role', None) == 'REGISTRAR'
+        )
+        if is_registrar_student_creation and attrs.get('program') not in STUDENT_PROGRAM_OPTIONS:
+            raise serializers.ValidationError({
+                'program': f"Choose one of: {', '.join(STUDENT_PROGRAM_OPTIONS)}."
             })
         return attrs
 
@@ -111,6 +152,10 @@ class UserSerializer(serializers.ModelSerializer):
 
 class UserCreateSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, required=True, validators=[validate_password])
+    role = serializers.ChoiceField(
+        choices=[choice for choice in User.ROLE_CHOICES if choice[0] != 'IT_ADMIN'],
+        required=False,
+    )
 
     class Meta:
         model = User
@@ -119,6 +164,43 @@ class UserCreateSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         user = User.objects.create_user(**validated_data)
         return user
+
+
+class StaffRegistrationSerializer(serializers.ModelSerializer):
+    full_name = serializers.CharField(max_length=150)
+    temporary_password = serializers.CharField(write_only=True, validators=[validate_password])
+    role = serializers.ChoiceField(choices=STAFF_REGISTRATION_ROLES)
+    is_active_registrar = serializers.BooleanField(required=False, default=False)
+
+    class Meta:
+        model = User
+        fields = [
+            'id', 'full_name', 'username', 'email', 'temporary_password',
+            'role', 'department', 'is_active', 'is_active_registrar',
+        ]
+        read_only_fields = ['id', 'is_active']
+
+    def validate(self, attrs):
+        name = attrs.get('full_name', '').strip()
+        if not name:
+            raise serializers.ValidationError({'full_name': 'Full name is required.'})
+        attrs['full_name'] = name
+        attrs['department'] = attrs.get('department', '').strip()
+        if not attrs['department']:
+            raise serializers.ValidationError({'department': 'Department is required.'})
+        if attrs.get('role') != 'REGISTRAR' and attrs.get('is_active_registrar'):
+            raise serializers.ValidationError({
+                'is_active_registrar': 'Only a Registrar can be designated as active Registrar.'
+            })
+        return attrs
+
+    def create(self, validated_data):
+        name = validated_data.pop('full_name')
+        password = validated_data.pop('temporary_password')
+        names = name.split()
+        validated_data['first_name'] = names[0]
+        validated_data['last_name'] = ' '.join(names[1:])
+        return User.objects.create_user(password=password, **validated_data)
 
 
 # ---------- COURSE ----------
@@ -130,8 +212,36 @@ class CourseSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
 
+class CourseScheduleSerializer(serializers.ModelSerializer):
+    course_code = serializers.CharField(source='course.course_code', read_only=True)
+    course_title = serializers.CharField(source='course.course_title', read_only=True)
+    instructor_id = serializers.IntegerField(source='course.instructor_id', read_only=True)
+    instructor_name = serializers.CharField(source='course.instructor.full_name', read_only=True)
+    department = serializers.CharField(source='course.department', read_only=True)
+
+    class Meta:
+        model = CourseSchedule
+        fields = '__all__'
+        read_only_fields = ['id', 'created_at', 'updated_at']
+
+    def validate(self, attrs):
+        start_time = attrs.get('start_time', getattr(self.instance, 'start_time', None))
+        end_time = attrs.get('end_time', getattr(self.instance, 'end_time', None))
+        if start_time and end_time and end_time <= start_time:
+            raise serializers.ValidationError({
+                'end_time': 'End time must be later than start time.'
+            })
+        if 'room' in attrs:
+            attrs['room'] = attrs['room'].strip()
+            if not attrs['room']:
+                raise serializers.ValidationError({'room': 'Room is required.'})
+        return attrs
+
+
 # ---------- COURSE MATERIAL ----------
 class CourseMaterialSerializer(serializers.ModelSerializer):
+    file = serializers.FileField(write_only=True, required=False)
+
     class Meta:
         model = CourseMaterial
         fields = '__all__'
@@ -146,18 +256,62 @@ class CourseMaterialSerializer(serializers.ModelSerializer):
             'description': {'required': False, 'allow_blank': True},
         }
 
+    def _encode_uploaded_file(self, validated_data):
+        uploaded_file = validated_data.pop('file', None)
+        if uploaded_file is None:
+            return validated_data
+
+        content = b''.join(uploaded_file.chunks())
+        content_type = mimetypes.guess_type(uploaded_file.name)[0] or 'application/octet-stream'
+        validated_data['file_data'] = (
+            f'data:{content_type};base64,{base64.b64encode(content).decode("ascii")}'
+        )
+        validated_data.setdefault('file_name', uploaded_file.name)
+        size = uploaded_file.size
+        validated_data.setdefault(
+            'file_size',
+            f'{size / (1024 * 1024):.1f} MB'
+            if size >= 1024 * 1024
+            else f'{size / 1024:.1f} KB' if size >= 1024
+            else f'{size} B',
+        )
+        return validated_data
+
+    def create(self, validated_data):
+        return super().create(self._encode_uploaded_file(validated_data))
+
+    def update(self, instance, validated_data):
+        return super().update(instance, self._encode_uploaded_file(validated_data))
+
 
 # ---------- ANNOUNCEMENT ----------
 class AnnouncementSerializer(serializers.ModelSerializer):
     class Meta:
         model = Announcement
         fields = '__all__'
+        read_only_fields = ['target_role', 'recipient', 'calendar_event']
         extra_kwargs = {
             'course': {'required': False, 'allow_null': True},
             'course_title': {'required': False, 'allow_blank': True},
             'posted_by': {'required': True, 'allow_blank': False},
             'posted_at': {'required': False, 'read_only': True},
         }
+
+
+class AcademicCalendarEventSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AcademicCalendarEvent
+        fields = '__all__'
+        read_only_fields = ['id', 'is_published', 'published_at', 'published_by']
+
+    def validate(self, attrs):
+        start_date = attrs.get('start_date', getattr(self.instance, 'start_date', None))
+        end_date = attrs.get('end_date', getattr(self.instance, 'end_date', None))
+        if start_date and end_date and end_date < start_date:
+            raise serializers.ValidationError({
+                'end_date': 'End date must be on or after the start date.'
+            })
+        return attrs
 
 
 # ---------- ASSIGNMENT ----------
@@ -174,7 +328,14 @@ class SubmissionSerializer(serializers.ModelSerializer):
     class Meta:
         model = Submission
         fields = '__all__'
-        read_only_fields = ['id', 'submitted_at']
+        read_only_fields = [
+            'id',
+            'submitted_at',
+            'student',
+            'student_name',
+            'course',
+            'assignment_title',
+        ]
 
     def get_file_url(self, obj):
         if obj.file:
@@ -269,11 +430,23 @@ class GradeSerializer(serializers.ModelSerializer):
 
 # ---------- TRANSCRIPT ----------
 class TranscriptSerializer(serializers.ModelSerializer):
-    grades = GradeSerializer(many=True, read_only=True)
+    grades = serializers.SerializerMethodField()
+    student_name = serializers.CharField(source='student.full_name', read_only=True)
+    student_id_display = serializers.CharField(source='student.student_id', read_only=True)
+    student_department = serializers.CharField(source='student.department', read_only=True)
+    student_program = serializers.CharField(source='student.program', read_only=True)
 
     class Meta:
         model = Transcript
         fields = '__all__'
+
+    def get_grades(self, obj):
+        grades = (
+            Grade.objects
+            .filter(student=obj.student, status='APPROVED')
+            .order_by('course_code')
+        )
+        return GradeSerializer(grades, many=True).data
 
 
 # ---------- ATTENDANCE RECORD ----------
@@ -358,9 +531,52 @@ class CourseOutlineFormSerializer(serializers.ModelSerializer):
 
 # ---------- LIBRARY RESOURCE ----------
 class LibraryResourceSerializer(serializers.ModelSerializer):
+    extension = serializers.SerializerMethodField()
+
     class Meta:
         model = LibraryResource
         fields = '__all__'
+        read_only_fields = ['uploaded_by']
+
+    def get_extension(self, instance):
+        source = instance.file.name if instance.file else instance.file_url or ''
+        path = source.split('?', 1)[0]
+        filename = path.rsplit('/', 1)[-1]
+        return filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
+
+    def validate_file(self, uploaded_file):
+        if uploaded_file is None:
+            return uploaded_file
+
+        extension = uploaded_file.name.rsplit('.', 1)[-1].lower() if '.' in uploaded_file.name else ''
+        allowed_extensions = {
+            'pdf', 'doc', 'docx', 'epub', 'ppt', 'pptx',
+            'mp4', 'webm', 'mp3', 'wav',
+        }
+        if extension not in allowed_extensions:
+            raise serializers.ValidationError(
+                'Unsupported file type. Upload PDF, Word, EPUB, PowerPoint, MP4, WebM, MP3, or WAV files.'
+            )
+
+        resource_type = self.initial_data.get(
+            'resource_type',
+            getattr(self.instance, 'resource_type', None),
+        )
+        if extension in {'mp4', 'webm'} and resource_type != 'VIDEO':
+            raise serializers.ValidationError('MP4 and WebM files must be cataloged as Video.')
+        if extension in {'mp3', 'wav'} and resource_type != 'AUDIO':
+            raise serializers.ValidationError('MP3 and WAV files must be cataloged as Audio.')
+        if extension not in {'mp4', 'webm', 'mp3', 'wav'} and resource_type in {'VIDEO', 'AUDIO'}:
+            raise serializers.ValidationError('Video and Audio resources require a matching media file.')
+        return uploaded_file
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.file:
+            request = self.context.get('request')
+            file_url = instance.file.url
+            data['file_url'] = request.build_absolute_uri(file_url) if request else file_url
+        return data
 
 
 # ---------- PAYMENT TRANSACTION ----------
@@ -368,6 +584,54 @@ class PaymentTransactionSerializer(serializers.ModelSerializer):
     class Meta:
         model = PaymentTransaction
         fields = '__all__'
+        read_only_fields = ['status', 'verified_by']
+
+
+# ---------- MANUAL PAYMENT SUBMISSION ----------
+class ManualPaymentSerializer(serializers.ModelSerializer):
+    receipt = serializers.FileField(write_only=True)
+    receipt_url = serializers.SerializerMethodField()
+    receipt_name = serializers.SerializerMethodField()
+    student_name = serializers.CharField(source='student.full_name', read_only=True)
+    student_id = serializers.CharField(source='student.student_id', read_only=True)
+    reviewed_by_name = serializers.CharField(
+        source='reviewed_by.full_name',
+        read_only=True,
+        allow_null=True,
+    )
+
+    class Meta:
+        model = ManualPayment
+        fields = '__all__'
+        read_only_fields = [
+            'id', 'student', 'status', 'rejection_reason', 'reviewed_by', 'reviewed_at',
+            'created_at', 'updated_at', 'receipt_url', 'receipt_name', 'student_name',
+            'student_id', 'reviewed_by_name',
+        ]
+
+    def validate_amount(self, amount):
+        if amount <= 0:
+            raise serializers.ValidationError('Amount must be greater than zero.')
+        return amount
+
+    def validate_receipt(self, receipt):
+        extension = os.path.splitext(receipt.name)[1].lower()
+        if extension not in {'.pdf', '.jpg', '.jpeg', '.png', '.webp'}:
+            raise serializers.ValidationError('Upload a PDF, JPG, PNG, or WEBP receipt.')
+        max_size = 10 * 1024 * 1024
+        if receipt.size > max_size:
+            raise serializers.ValidationError('Receipt file must be 10 MB or smaller.')
+        return receipt
+
+    def get_receipt_url(self, instance):
+        return reverse(
+            'manual-payment-receipt',
+            kwargs={'pk': instance.pk},
+            request=self.context.get('request'),
+        )
+
+    def get_receipt_name(self, instance):
+        return instance.receipt.name.rsplit('/', 1)[-1] if instance.receipt else ''
 
 
 # ---------- SCHOLARSHIP ----------
@@ -396,6 +660,128 @@ class AuditLogSerializer(serializers.ModelSerializer):
     class Meta:
         model = AuditLog
         fields = '__all__'
+
+
+class RegistrationSlipSerializer(serializers.ModelSerializer):
+    student_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        write_only=True,
+        required=False,
+    )
+    student_name = serializers.CharField(source='student.full_name', read_only=True)
+    student_identifier = serializers.CharField(source='student.student_id', read_only=True)
+    dept_head_name = serializers.CharField(source='dept_head.full_name', read_only=True)
+    reviewed_by_name = serializers.CharField(
+        source='reviewed_by.full_name', read_only=True, allow_null=True,
+    )
+
+    class Meta:
+        model = RegistrationSlip
+        fields = [
+            'id', 'student', 'student_ids', 'student_name', 'student_identifier',
+            'dept_head', 'dept_head_name', 'academic_year', 'semester', 'items',
+            'total_credits', 'status', 'rejection_reason', 'reviewed_by',
+            'reviewed_by_name', 'reviewed_at', 'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'student', 'dept_head', 'total_credits', 'status',
+            'rejection_reason', 'reviewed_by', 'reviewed_at', 'created_at',
+            'updated_at',
+        ]
+
+    def validate(self, attrs):
+        year = attrs.get('academic_year', getattr(self.instance, 'academic_year', None))
+        semester = attrs.get('semester', getattr(self.instance, 'semester', None))
+        if year is not None and year < 1:
+            raise serializers.ValidationError({'academic_year': 'Academic year must be positive.'})
+        if semester is not None and semester not in (1, 2):
+            raise serializers.ValidationError({'semester': 'Semester must be 1 or 2.'})
+
+        items = attrs.get('items')
+        if items is None and self.instance:
+            items = self.instance.items
+        if not isinstance(items, list) or not items:
+            raise serializers.ValidationError({'items': 'Add at least one course.'})
+
+        validated_items = []
+        seen_courses = set()
+        total_credits = 0
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise serializers.ValidationError({
+                    'items': f'Course item {index + 1} must be an object.',
+                })
+            course_id = item.get('course_id', item.get('course'))
+            try:
+                course = Course.objects.get(pk=course_id)
+            except (Course.DoesNotExist, TypeError, ValueError):
+                raise serializers.ValidationError({
+                    'items': f'Course item {index + 1} references an unknown course.',
+                })
+            if course.pk in seen_courses:
+                raise serializers.ValidationError({
+                    'items': f'{course.course_code} is included more than once.',
+                })
+            seen_courses.add(course.pk)
+            credit_hours = item.get('credit_hours', course.credit_hours)
+            if isinstance(credit_hours, bool) or not isinstance(credit_hours, int) or credit_hours <= 0:
+                raise serializers.ValidationError({
+                    'items': f'{course.course_code} must have positive integer credit hours.',
+                })
+            course_title = item.get('course_title', course.course_title)
+            if (
+                not isinstance(course_title, str)
+                or not course_title.strip()
+                or len(course_title.strip()) > 200
+            ):
+                raise serializers.ValidationError({
+                    'items': f'{course.course_code} must have a title of 1 to 200 characters.',
+                })
+            category = item.get('category', getattr(course, 'category', None))
+            if category is not None and (
+                not isinstance(category, str)
+                or not category.strip()
+                or len(category.strip()) > 100
+            ):
+                raise serializers.ValidationError({
+                    'items': f'{course.course_code} must have a valid category.',
+                })
+            validated_item = {
+                'course_id': course.pk,
+                'course_code': course.course_code,
+                'course_title': course_title.strip(),
+                'credit_hours': credit_hours,
+            }
+            if category is not None:
+                validated_item['category'] = category.strip()
+            validated_items.append(validated_item)
+            total_credits += credit_hours
+
+        max_credits = getattr(settings, 'REGISTRATION_SLIP_MAX_CREDITS', 24)
+        if total_credits > max_credits:
+            raise serializers.ValidationError({
+                'total_credits': (
+                    f'Total credits exceed the maximum of {max_credits} '
+                    'credit hours for a registration slip.'
+                ),
+            })
+        attrs['items'] = validated_items
+        attrs['total_credits'] = total_credits
+
+        student_ids = attrs.get('student_ids')
+        if student_ids is not None:
+            if not student_ids:
+                raise serializers.ValidationError({'student_ids': 'Select at least one student.'})
+            if len(set(student_ids)) != len(student_ids):
+                raise serializers.ValidationError({'student_ids': 'Students must be unique.'})
+            found = set(User.objects.filter(
+                pk__in=student_ids, role='STUDENT',
+            ).values_list('pk', flat=True))
+            if found != set(student_ids):
+                raise serializers.ValidationError({'student_ids': 'One or more students are invalid.'})
+        elif self.instance is None:
+            raise serializers.ValidationError({'student_ids': 'Select at least one student.'})
+        return attrs
 
 
 # ---------- SYSTEM SETTINGS ----------

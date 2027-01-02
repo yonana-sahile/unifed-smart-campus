@@ -87,7 +87,7 @@ const DEFAULT_MEDIA_POSTS: CampusMediaPost[] = [
 // ✅ Helper: derive backend origin from the API base URL so we can turn
 // relative "/media/..." paths into full URLs the <video> tag can fetch.
 const BACKEND_ORIGIN = (() => {
-  const apiBase = import.meta.env.VITE_API_URL || 'http://localhost:8000/api';
+const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api';
   try {
     return new URL(apiBase).origin; // e.g. "http://localhost:8000"
   } catch {
@@ -253,12 +253,11 @@ export const CampusMediaBroadcast: React.FC<CampusMediaBroadcastProps> = ({
     setAdminError("");
     setAdminVerifying(true);
 
-    const cleanUser = adminUsername.trim().toLowerCase();
+    const cleanUser = adminUsername.trim();
     const cleanPass = adminPassword.trim();
-   const API_BASE = 'https://unifed-smart-campus-2.onrender.com/api';
-
+    const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api').replace(/\/$/, '');
     try {
-      const response = await fetch(`${API_BASE}/auth/login/`, {
+      const response = await fetch(`${API_BASE}/token/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

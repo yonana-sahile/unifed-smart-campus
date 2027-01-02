@@ -37,7 +37,7 @@ export function SmartAICopilot({
   ]);
   const [inputQuery, setInputQuery] = useState("");
   const [isTyping, setIsTyping] = useState(false);
-  const [activeTab, setActiveTab] = useState<"CHAT" | "CGPA_SIMULATOR" | "EXIT_EXAM">("CHAT");
+const [activeTab, setActiveTab] = useState<"CHAT" | "CGPA_SIMULATOR">("CHAT");
   const [material, setMaterial] = useState<ExtractedPDF | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [targetCgpa, setTargetCgpa] = useState<number>(3.75);
@@ -126,19 +126,6 @@ const truncatedPages = material.pages.slice(0, 5).map(
   };
   const simResult = calculateSimulatedGPA();
 
-  const exitExamDomains = [
-    { key: "architecture", label: "Software Requirements & Architecture", weight: "25%", topics: "UML, Design Patterns, Microservices", keywords: ["architecture", "design", "requirements", "uml"] },
-    { key: "algorithms", label: "Algorithms, Data Structures & OOP", weight: "20%", topics: "Trees, Graphs, DP, OOP", keywords: ["algorithm", "data structure", "oop", "programming"] },
-    { key: "database", label: "Database Systems & Cloud", weight: "20%", topics: "SQL, Normalization, ACID, NoSQL", keywords: ["database", "sql", "normalization", "cloud"] },
-    { key: "security", label: "Security, Testing & Ethics", weight: "20%", topics: "OWASP, Unit Testing, CI/CD, Ethics", keywords: ["security", "testing", "ethic", "network"] },
-  ];
-  const exitExamReadiness = exitExamDomains.map((domain) => {
-    const relatedAttempts = examAttempts.filter((a) => domain.keywords.some((kw) => a.examTitle?.toLowerCase().includes(kw)));
-    if (relatedAttempts.length === 0) return { ...domain, score: 0, attempts: 0 };
-    const totalPercent = relatedAttempts.reduce((sum, a) => sum + Math.min(100, ((a.score || 0) / 100) * 100), 0);
-    return { ...domain, score: Math.round(totalPercent / relatedAttempts.length), attempts: relatedAttempts.length };
-  });
-
   const quickPrompts = ["What is my CGPA?", "What are my current grades?", "Do I have pending assignments?", "How do I get First Class Distinction?"];
 
   return (
@@ -155,10 +142,10 @@ const truncatedPages = material.pages.slice(0, 5).map(
           </div>
         </div>
         <div className="flex items-center bg-slate-200/80 p-1 rounded-xl text-xs font-semibold">
-          {(["CHAT", "CGPA_SIMULATOR", "EXIT_EXAM"] as const).map((tab) => (
+          {(["CHAT", "CGPA_SIMULATOR"] as const).map((tab) => (
             <button key={tab} onClick={() => setActiveTab(tab)}
               className={`px-3 py-1.5 rounded-lg transition ${activeTab === tab ? "bg-white text-slate-900 shadow-xs font-bold" : "text-slate-600 hover:text-slate-900"}`}>
-              {tab === "CHAT" ? "Advisor Chat" : tab === "CGPA_SIMULATOR" ? "CGPA Simulator" : "Exit Exam"}
+              {tab === "CHAT" ? "Advisor Chat" : "CGPA Simulator"}
             </button>
           ))}
         </div>
@@ -315,44 +302,6 @@ const truncatedPages = material.pages.slice(0, 5).map(
                 </div>
               )}
             </div>
-          </div>
-        )}
-
-        {activeTab === "EXIT_EXAM" && (
-          <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-6">
-            <div className="p-4 rounded-2xl bg-gradient-to-r from-cyan-600 to-blue-700 text-white shadow-md">
-              <div className="flex items-center space-x-2 mb-2"><Award className="w-5 h-5 text-yellow-300" /><h3 className="font-serif font-bold text-lg">National Exit Exam Readiness</h3></div>
-              <p className="text-xs text-white/90">Based on your real exam attempts, here is your readiness per domain.</p>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {exitExamReadiness.map((pill) => (
-                <div key={pill.key} className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-xs text-slate-900">{pill.label}</span>
-                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-primary/10 text-primary">{pill.weight}</span>
-                  </div>
-                  <p className="text-xs text-slate-500">{pill.topics}</p>
-                  <div>
-                    <div className="flex justify-between text-[11px] font-bold mb-1">
-                      <span className="text-slate-600">Readiness ({pill.attempts} exam{pill.attempts !== 1 ? "s" : ""})</span>
-                      <span className={`font-mono ${pill.score >= 70 ? "text-emerald-600" : pill.score > 0 ? "text-amber-600" : "text-slate-400"}`}>{pill.score}%</span>
-                    </div>
-                    <div className="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
-                      <div className={`h-full rounded-full ${pill.score >= 70 ? "bg-emerald-500" : pill.score > 0 ? "bg-amber-500" : "bg-slate-300"}`} style={{ width: `${pill.score}%` }} />
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-            {exitExamReadiness.every((d) => d.attempts === 0) && (
-              <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start space-x-3">
-                <CheckCircle2 className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-                <div>
-                  <span className="font-bold block mb-1">No exam attempts yet</span>
-                  Your readiness is 0% because you haven't taken any online exams.
-                </div>
-              </div>
-            )}
           </div>
         )}
       </div>

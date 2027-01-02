@@ -3,7 +3,7 @@ import type { User, UserRole } from "./types";
 import { CampusDatabase } from "./services/api";
 import StudentDashboard from "./components/StudentDashboard";
 import InstructorDashboard from "./components/InstructorDashboard";
-import { RegistrarDashboard, DepartmentHeadDashboard, DeanDashboard, AdminDashboard } from "./components/OtherDashboards";
+import { RegistrarDashboard, DepartmentHeadDashboard, DeanDashboard, AdminDashboard, AuditorDashboard } from "./components/OtherDashboards";
 import { LibraryStaffDashboard } from "./components/LibraryStaffDashboard";
 import { FinanceOfficerDashboard } from "./components/FinanceOfficerDashboard";
 import { MaterialManagerDashboard } from "./components/MaterialManagerDashboard"; // 👈 ADDED
@@ -411,11 +411,14 @@ export default function App() {
           return <DeanDashboard user={currentUser} onLogout={handleLogout} />;
         case "ADMIN":
           return <AdminDashboard user={currentUser} onLogout={handleLogout} />;
+        case "IT_ADMIN":
+          return <AdminDashboard user={currentUser} onLogout={handleLogout} />;
+        case "AUDITOR":
+          return <AuditorDashboard user={currentUser} onLogout={handleLogout} />;
         case "LIBRARY_STAFF":
           return <LibraryStaffDashboard user={currentUser} onLogout={handleLogout} />;
         case "FINANCE_OFFICER":
           return <FinanceOfficerDashboard user={currentUser} onLogout={handleLogout} />;
-        case "AUDITOR":
         case "MATERIAL_MANAGER":
         case "STOREKEEPER":
         case "PROCUREMENT_FINANCE":

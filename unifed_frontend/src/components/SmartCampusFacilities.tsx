@@ -2,21 +2,11 @@ import { useState, FormEvent, useEffect } from "react";
 import type { User, FacilityBooking } from "../types";
 import { CampusDatabase } from "../services/api";
 import {
-  Building2,
   Calendar,
-  Clock,
   MapPin,
   Cpu,
-  Users,
-  CheckCircle2,
   Plus,
   QrCode,
-  Sparkles,
-  Shield,
-  Search,
-  Filter,
-  Layers,
-  ArrowRight
 } from "lucide-react";
 import { motion } from "motion/react";
 
@@ -24,90 +14,206 @@ interface SmartCampusFacilitiesProps {
   user: User;
 }
 
+type ApiRecord = Record<string, unknown>;
+
+interface FacilityRecord {
+  id: string;
+  name: string;
+  code: string;
+  campus: string;
+  type: string;
+  building: string;
+  roomNumber: string;
+  capacity: number;
+  isActive: boolean;
+}
+
+interface BookingRecord {
+  source: FacilityBooking;
+  id: string;
+  facilityId: string;
+  facilityName: string;
+  facilityCode: string;
+  campus: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  purpose: string;
+  status: string;
+  bookedBy: string;
+  department: string;
+}
+
+const asRecord = (value: unknown): ApiRecord =>
+  value && typeof value === "object" ? value as ApiRecord : {};
+
+const fieldValue = (record: ApiRecord, ...keys: string[]): unknown => {
+  for (const key of keys) {
+    if (record[key] !== undefined && record[key] !== null) return record[key];
+  }
+  return undefined;
+};
+
+const fieldText = (record: ApiRecord, ...keys: string[]): string => {
+  const value = fieldValue(record, ...keys);
+  return value === undefined ? "" : String(value).trim();
+};
+
+const normalizeCampus = (campus: string): string => {
+  const normalized = campus.trim().toLowerCase();
+  if (normalized.includes("tulu awulia")) return "Tulu Awulia (Main)";
+  if (normalized.includes("masha") || normalized.includes("mekane selam")) return "Mekane Selam Campus";
+  return campus.trim();
+};
+
+const normalizeFacility = (value: unknown, index: number): FacilityRecord => {
+  const record = asRecord(value);
+  const active = fieldValue(record, "is_active", "isActive", "active");
+  return {
+    id: fieldText(record, "id", "facility_id", "facilityId") || `facility-${index}`,
+    name: fieldText(record, "name", "facility_name", "facilityName"),
+    code: fieldText(record, "facility_code", "facilityCode", "code"),
+    campus: normalizeCampus(fieldText(record, "campus")),
+    type: fieldText(record, "facility_type", "facilityType", "room_type", "roomType"),
+    building: fieldText(record, "building"),
+    roomNumber: fieldText(record, "room_number", "roomNumber"),
+    capacity: Number(fieldValue(record, "capacity") ?? 0),
+    isActive: active === undefined || (active !== false && String(active).toLowerCase() !== "false"),
+  };
+};
+
+const normalizeBooking = (
+  source: FacilityBooking,
+  facilities: FacilityRecord[],
+): BookingRecord => {
+  const record = asRecord(source);
+  const nestedFacility = asRecord(fieldValue(record, "facility"));
+  const facilityId = fieldText(record, "facility_id", "facilityId")
+    || (typeof record.facility === "object" ? fieldText(nestedFacility, "id") : fieldText(record, "facility"));
+  const matchedFacility = facilities.find((facility) =>
+    facility.id === facilityId || facility.code === facilityId
+  );
+  return {
+    source,
+    id: fieldText(record, "id") || `${facilityId}-${fieldText(record, "date")}-${fieldText(record, "start_time", "startTime")}`,
+    facilityId,
+    facilityName: fieldText(record, "facility_name", "facilityName")
+      || fieldText(nestedFacility, "name")
+      || matchedFacility?.name
+      || "",
+    facilityCode: fieldText(record, "facility_code", "facilityCode")
+      || fieldText(nestedFacility, "facility_code", "facilityCode")
+      || matchedFacility?.code
+      || "",
+    campus: normalizeCampus(
+      fieldText(record, "facility_campus", "facilityCampus", "campus")
+      || matchedFacility?.campus
+      || "",
+    ),
+    date: fieldText(record, "date"),
+    startTime: fieldText(record, "start_time", "startTime"),
+    endTime: fieldText(record, "end_time", "endTime"),
+    purpose: fieldText(record, "purpose"),
+    status: fieldText(record, "status").toUpperCase(),
+    bookedBy: fieldText(record, "requester_name", "requesterName", "booked_by", "bookedBy", "requested_by_name"),
+    department: fieldText(record, "department"),
+  };
+};
+
 export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
-  // ✅ FIXED: real bookings loaded from the API
+  const [facilities, setFacilities] = useState<FacilityRecord[]>([]);
   const [bookings, setBookings] = useState<FacilityBooking[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  const [selectedCampus, setSelectedCampus] = useState<"ALL" | "Tulu Awulia (Main)" | "Masha Campus">("ALL");
+  const [selectedCampus, setSelectedCampus] = useState("ALL");
+  const [selectedStatus, setSelectedStatus] = useState("ALL");
   const [showBookingModal, setShowBookingModal] = useState<boolean>(false);
   const [selectedPass, setSelectedPass] = useState<FacilityBooking | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
   // New Booking Form State
-  const [facilityName, setFacilityName] = useState("ICT High Performance GPU Computing Lab 1");
-  const [facilityCode, setFacilityCode] = useState("TULU-ICT-L1");
-  const [campus, setCampus] = useState<"Tulu Awulia (Main)" | "Masha Campus">("Tulu Awulia (Main)");
-  const [roomType, setRoomType] = useState<"LAB" | "AUDITORIUM" | "SEMINAR_ROOM" | "LIBRARY_CUBICLE">("LAB");
+  const [facilityName, setFacilityName] = useState("");
+  const [facilityCode, setFacilityCode] = useState("");
+  const [campus, setCampus] = useState("");
+  const [roomType, setRoomType] = useState("LAB");
   const [bookingDate, setBookingDate] = useState(new Date().toISOString().split("T")[0]);
   const [startTime, setStartTime] = useState("14:00");
   const [endTime, setEndTime] = useState("17:00");
   const [purpose, setPurpose] = useState("");
   const [capacity, setCapacity] = useState(40);
 
-  const availableFacilities = [
-    {
-      name: "ICT High Performance GPU Computing Lab 1",
-      code: "TULU-ICT-L1",
-      campus: "Tulu Awulia (Main)" as const,
-      type: "LAB" as const,
-      capacity: 45,
-      specs: "20x RTX 4090 GPUs, 1 Gbps Fiber, Dual 4K Displays"
-    },
-    {
-      name: "Software Engineering Project Lab 2",
-      code: "TULU-SE-L2",
-      campus: "Tulu Awulia (Main)" as const,
-      type: "LAB" as const,
-      capacity: 50,
-      specs: "Linux Workstations, Local GitLab CI Server, Whiteboard walls"
-    },
-    {
-      name: "Advanced Embedded Systems & IoT Lab",
-      code: "TULU-ENG-IOT",
-      campus: "Tulu Awulia (Main)" as const,
-      type: "LAB" as const,
-      capacity: 30,
-      specs: "Oscilloscopes, Soldering Stations, Raspberry Pi & ESP32 Benches"
-    },
-    {
-      name: "Central Engineering Auditorium",
-      code: "TULU-ENG-AUD",
-      campus: "Tulu Awulia (Main)" as const,
-      type: "AUDITORIUM" as const,
-      capacity: 250,
-      specs: "Dual 4K Laser Projectors, Live Streaming Camera Rig, Wireless Mics"
-    },
-    {
-      name: "Masha Campus Multi-Purpose Conference Hall",
-      code: "MASHA-MPH-01",
-      campus: "Masha Campus" as const,
-      type: "SEMINAR_ROOM" as const,
-      capacity: 80,
-      specs: "Surround Sound System, Video Conferencing Telepresence"
-    }
-  ];
-
   // ✅ FIXED: real load on mount
   useEffect(() => {
     let mounted = true;
 
     (async () => {
-      try {
-        const data = await CampusDatabase.getFacilityBookings();
-        if (mounted) setBookings(Array.isArray(data) ? data : []);
-      } catch (err) {
-        console.warn("[facilities] Failed to load bookings:", err);
-        if (mounted) setBookings([]);
-      } finally {
-        if (mounted) setIsLoading(false);
+      const [facilityResult, bookingResult] = await Promise.allSettled([
+        CampusDatabase.getFacilities(),
+        CampusDatabase.getFacilityBookings(),
+      ]);
+      if (!mounted) return;
+
+      if (facilityResult.status === "fulfilled") {
+        setFacilities(Array.isArray(facilityResult.value)
+          ? facilityResult.value.map((facility, index) => normalizeFacility(facility, index))
+          : []);
+      } else {
+        console.warn("[facilities] Failed to load facilities:", facilityResult.reason);
+        setFacilities([]);
       }
+
+      if (bookingResult.status === "fulfilled") {
+        setBookings(Array.isArray(bookingResult.value) ? bookingResult.value : []);
+      } else {
+        console.warn("[facilities] Failed to load bookings:", bookingResult.reason);
+        setBookings([]);
+      }
+
+      setIsLoading(false);
     })();
 
     return () => {
       mounted = false;
     };
   }, []);
+
+  const bookingRecords = bookings.map((booking) => normalizeBooking(booking, facilities));
+  const availableFacilities = facilities.filter((facility) => facility.isActive);
+  const visibleFacilities = facilities.filter((facility) =>
+    selectedCampus === "ALL" || facility.campus === selectedCampus
+  );
+  const statusOptions = Array.from(new Set(
+    bookingRecords.map((booking) => booking.status).filter(Boolean)
+  )).sort();
+  const filteredBookings = bookingRecords.filter((booking) =>
+    (selectedCampus === "ALL" || booking.campus === selectedCampus)
+    && (selectedStatus === "ALL" || booking.status === selectedStatus)
+  );
+
+  const availabilityFor = (facility: FacilityRecord): string => {
+    const reservations = bookingRecords.filter((booking) =>
+      (booking.facilityId === facility.id || booking.facilityCode === facility.code)
+      && booking.date === bookingDate
+      && !["CANCELLED", "REJECTED"].includes(booking.status)
+    );
+    if (reservations.some((booking) => ["APPROVED", "CONFIRMED"].includes(booking.status))) {
+      return "Reserved";
+    }
+    return reservations.length ? "Pending" : "Available";
+  };
+
+  const selectFacility = (facility: FacilityRecord) => {
+    setFacilityCode(facility.code);
+    setFacilityName(facility.name);
+    setCampus(facility.campus);
+    setRoomType(facility.type || "LAB");
+    setCapacity(facility.capacity);
+  };
+
+  const openBookingModal = () => {
+    if (availableFacilities.length > 0) selectFacility(availableFacilities[0]);
+    setShowBookingModal(true);
+  };
 
   // ✅ FIXED: await the save, then refresh
   const handleCreateBooking = async (e: FormEvent) => {
@@ -119,21 +225,35 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
 
     setIsSaving(true);
     try {
+      // Validate times before hitting the API
+      if (!bookingDate || !startTime || !endTime) {
+        alert("Please fill in date, start time, and end time.");
+        setIsSaving(false);
+        return;
+      }
+      if (endTime <= startTime) {
+        alert("End time must be after start time.");
+        setIsSaving(false);
+        return;
+      }
+
       const payload = {
-        facilityName,
-        facilityCode,
+        facility_name: facilityName,
+        facility_code: facilityCode,
         campus,
-        roomType,
-        bookedBy: user.fullName,
-        bookedByRole: user.role,
-        department: user.department || user.program || "Software Engineering",
+        room_type: roomType,
+        booked_by: user.fullName,
+        booked_by_role: user.role,
         date: bookingDate,
-        startTime,
-        endTime,
+        start_time: startTime,   // "HH:MM" — matches DRF TimeField
+        end_time: endTime,       // "HH:MM" — matches DRF TimeField
         purpose,
-        status: "CONFIRMED" as const,
         capacity,
-        resourcesEquipped: ["Standard Network Backbone", "Smart Board", "Power Backup UPS"],
+        resources_equipped: [
+          "Standard Network Backbone",
+          "Smart Board",
+          "Power Backup UPS",
+        ],
       };
 
       const created: any = await CampusDatabase.addFacilityBooking(payload);
@@ -168,21 +288,7 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
     }
   };
 
-  const safeBookings = Array.isArray(bookings) ? bookings : [];
-  const filteredBookings = safeBookings.filter((b) => {
-    if (selectedCampus === "ALL") return true;
-    return b.campus === selectedCampus;
-  });
-
-  // ✅ NEW: check if a facility is currently booked at the chosen time slot
-  const isFacilityBusy = (facilityCode: string, date: string) => {
-    return safeBookings.some(
-      (b) =>
-        b.facilityCode === facilityCode &&
-        String(b.date) === String(date) &&
-        b.status === "CONFIRMED"
-    );
-  };
+  const selectedPassRecord = selectedPass ? normalizeBooking(selectedPass, facilities) : null;
 
   return (
     <div className="space-y-6">
@@ -196,12 +302,13 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
             </h2>
           </div>
           <p className="text-xs sm:text-sm text-cyan-100 max-w-2xl">
-            Real-time conflict-free reservation system for High-Performance GPU Labs, Hardware Test Benches, and Engineering Auditoriums across Tulu Awulia and Masha campuses.
+            Browse campus facilities and review reservations from live campus records.
           </p>
         </div>
 
         <button
-          onClick={() => setShowBookingModal(true)}
+          onClick={openBookingModal}
+          disabled={availableFacilities.length === 0}
           className="px-4 py-2.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-bold text-xs sm:text-sm flex items-center space-x-2 transition shadow-lg cursor-pointer"
         >
           <Plus className="w-4 h-4" />
@@ -238,64 +345,87 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
             Tulu Awulia (Main)
           </button>
           <button
-            onClick={() => setSelectedCampus("Masha Campus")}
+            onClick={() => setSelectedCampus("Mekane Selam Campus")}
             className={`px-3 py-1.5 rounded-lg transition ${
-              selectedCampus === "Masha Campus"
+              selectedCampus === "Mekane Selam Campus"
                 ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-white font-bold shadow-xs"
                 : "text-slate-600 dark:text-slate-400"
             }`}
           >
-            Masha Campus
+            Mekane Selam Campus
           </button>
         </div>
+
+        <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+          Status
+          <select
+            value={selectedStatus}
+            onChange={(event) => setSelectedStatus(event.target.value)}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs"
+          >
+            <option value="ALL">All statuses</option>
+            {statusOptions.map((status) => (
+              <option key={status} value={status}>{status}</option>
+            ))}
+          </select>
+        </label>
       </div>
 
       {/* Available Labs Showcase Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {availableFacilities.slice(0, 3).map((f) => {
-          const busy = isFacilityBusy(f.code, bookingDate);
-          return (
+      {isLoading ? (
+        <div className="text-center py-8 text-xs text-slate-400 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
+          Loading facilities…
+        </div>
+      ) : visibleFacilities.length === 0 ? (
+        <div className="text-center py-8 text-xs text-slate-500 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
+          No facilities are available for this campus.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          {visibleFacilities.map((facility) => {
+            const availability = availabilityFor(facility);
+            const availabilityClass = availability === "Reserved"
+              ? "bg-rose-100 text-rose-800 border-rose-200"
+              : availability === "Pending"
+              ? "bg-amber-100 text-amber-800 border-amber-200"
+              : "bg-emerald-100 text-emerald-800 border-emerald-200";
+            return (
             <div
-              key={f.code}
+              key={facility.id}
               className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3"
             >
               <div className="flex items-start justify-between">
                 <span className="px-2.5 py-0.5 rounded-md text-[10px] font-mono font-bold bg-cyan-50 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800">
-                  {f.code}
+                  {facility.code || "No room code"}
                 </span>
-                {/* ✅ Dynamic status badge */}
-                {busy ? (
-                  <span className="inline-flex items-center space-x-1 text-[11px] font-bold text-amber-600">
-                    <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
-                    <span>Booked Today</span>
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center space-x-1 text-[11px] font-bold text-emerald-600">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                    <span>Available</span>
-                  </span>
-                )}
+                <span className={`rounded-full border px-2 py-1 text-[10px] font-bold ${facility.isActive ? availabilityClass : "bg-slate-100 text-slate-600 border-slate-300"}`}>
+                  {facility.isActive ? availability : "Inactive"}
+                </span>
               </div>
 
               <div>
-                <h4 className="font-serif font-bold text-sm text-slate-900 dark:text-slate-100">{f.name}</h4>
-                <p className="text-xs text-slate-500 mt-1">{f.specs}</p>
+                <h4 className="font-serif font-bold text-sm text-slate-900 dark:text-slate-100">
+                  {facility.name || "Unnamed facility"}
+                </h4>
+                {(facility.building || facility.roomNumber) && (
+                  <p className="text-xs text-slate-500 mt-1">
+                    {[facility.building, facility.roomNumber].filter(Boolean).join(" · ")}
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center justify-between text-xs text-slate-500 pt-2 border-t border-slate-100 dark:border-slate-800">
-                <span className="flex items-center space-x-1">
-                  <Users className="w-3.5 h-3.5" />
-                  <span>Max {f.capacity} Seats</span>
-                </span>
-                <span className="font-semibold text-primary">{f.campus}</span>
+                <span>{facility.type || "Facility"}{facility.capacity > 0 ? ` · ${facility.capacity} seats` : ""}</span>
+                <span className="font-semibold text-primary">{facility.campus || "Campus unavailable"}</span>
               </div>
             </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Active Scheduled Bookings */}
-      <div className="space-y-3">
+      <div className="space-y-2">
         <h4 className="font-serif font-bold text-base text-slate-900 dark:text-slate-100 flex items-center space-x-2">
           <Calendar className="w-5 h-5 text-primary" />
           <span>Confirmed Facility Schedules & Passes</span>
@@ -303,54 +433,57 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
 
         {isLoading ? (
           <div className="text-center py-8 text-xs text-slate-400 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
-            Loading facility bookings…
+            Loading facility schedules…
           </div>
         ) : filteredBookings.length === 0 ? (
-          <div className="text-center py-8 text-xs text-slate-400 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
-            No confirmed bookings for this campus yet. Click <strong>Reserve Lab / Hall</strong> to create one.
+          <div className="text-center py-8 text-xs text-slate-500 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
+            No facility schedules match the selected filters.
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-3">
-            {filteredBookings.map((b) => (
+          <div className="space-y-2">
+            {filteredBookings.map((booking) => (
               <div
-                key={b.id}
-                className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                key={booking.id}
+                className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-3 text-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
-                <div className="space-y-1.5">
-                  <div className="flex items-center space-x-2">
-                    <span className="font-bold text-sm text-slate-900 dark:text-slate-100">{b.facilityName}</span>
-                    <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                      {b.facilityCode}
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-sm">{booking.facilityName || "Facility name unavailable"}</span>
+                    {booking.facilityCode && (
+                      <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-mono font-bold text-cyan-200">
+                        {booking.facilityCode}
+                      </span>
+                    )}
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                      ["APPROVED", "CONFIRMED"].includes(booking.status)
+                        ? "bg-emerald-400/20 text-emerald-200"
+                        : booking.status === "PENDING"
+                        ? "bg-amber-400/20 text-amber-200"
+                        : ["CANCELLED", "REJECTED"].includes(booking.status)
+                        ? "bg-rose-400/20 text-rose-200"
+                        : "bg-slate-700 text-slate-200"
+                    }`}>
+                      {booking.status || "STATUS UNKNOWN"}
                     </span>
                   </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-300">
-                    <span className="font-bold">Purpose:</span> {b.purpose}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
-                    <span className="flex items-center space-x-1">
-                      <Calendar className="w-3.5 h-3.5 text-primary" />
-                      <span>{b.date}</span>
-                    </span>
-                    <span className="flex items-center space-x-1">
-                      <Clock className="w-3.5 h-3.5 text-cyan-600" />
-                      <span>{b.startTime} - {b.endTime}</span>
-                    </span>
-                    <span className="flex items-center space-x-1">
-                      <Users className="w-3.5 h-3.5 text-indigo-600" />
-                      <span>Booked by: <strong className="text-slate-800 dark:text-slate-200">{b.bookedBy}</strong> ({b.bookedByRole})</span>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-300">
+                    <span><strong className="text-slate-100">Date &amp; time:</strong> {booking.date || "Date unavailable"}{booking.startTime ? ` · ${booking.startTime}${booking.endTime ? `–${booking.endTime}` : ""}` : ""}</span>
+                    {booking.purpose && <span><strong className="text-slate-100">Purpose:</strong> {booking.purpose}</span>}
+                    <span>
+                      <strong className="text-slate-100">Booked by:</strong>{" "}
+                      {booking.bookedBy || "Name unavailable"}
+                      {booking.department ? ` · ${booking.department}` : ""}
                     </span>
                   </div>
                 </div>
 
-                <div className="flex items-center space-x-3 self-end sm:self-center">
-                  <button
-                    onClick={() => setSelectedPass(b)}
-                    className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 font-bold text-xs flex items-center space-x-1.5 transition cursor-pointer"
-                  >
-                    <QrCode className="w-4 h-4 text-primary" />
-                    <span>Security Pass</span>
-                  </button>
-                </div>
+                <button
+                  onClick={() => setSelectedPass(booking.source)}
+                  className="shrink-0 rounded-lg bg-cyan-300 px-3 py-2 text-slate-950 font-bold text-[11px] flex items-center space-x-1.5 transition hover:bg-cyan-200"
+                >
+                  <QrCode className="w-4 h-4" />
+                  <span>Security Pass</span>
+                </button>
               </div>
             ))}
           </div>
@@ -385,19 +518,14 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
                   value={facilityCode}
                   onChange={(e) => {
                     const sel = availableFacilities.find((f) => f.code === e.target.value);
-                    if (sel) {
-                      setFacilityCode(sel.code);
-                      setFacilityName(sel.name);
-                      setCampus(sel.campus);
-                      setRoomType(sel.type);
-                      setCapacity(sel.capacity);
-                    }
+                    if (sel) selectFacility(sel);
                   }}
                   className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-medium focus:ring-2 focus:ring-primary"
                 >
+                  <option value="" disabled>Select a facility</option>
                   {availableFacilities.map((f) => (
                     <option key={f.code} value={f.code}>
-                      {f.name} ({f.campus} - {f.capacity} Seats)
+                      {f.name || f.code} ({f.campus || "Campus unavailable"}{f.capacity > 0 ? ` - ${f.capacity} Seats` : ""})
                     </option>
                   ))}
                 </select>
@@ -471,7 +599,7 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
       )}
 
       {/* Security QR Pass Modal */}
-      {selectedPass && (
+      {selectedPass && selectedPassRecord && (
         <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
           <motion.div
             initial={{ opacity: 0, scale: 0.95 }}
@@ -488,19 +616,19 @@ export function SmartCampusFacilities({ user }: SmartCampusFacilitiesProps) {
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                 Authorized Lab Security Pass
               </span>
-              <h3 className="font-serif font-bold text-base">{selectedPass.facilityName}</h3>
-              <p className="text-xs text-primary font-mono font-bold">{selectedPass.facilityCode}</p>
+              <h3 className="font-serif font-bold text-base">{selectedPassRecord.facilityName || "Facility name unavailable"}</h3>
+              <p className="text-xs text-primary font-mono font-bold">{selectedPassRecord.facilityCode}</p>
             </div>
 
             <div className="bg-slate-50 dark:bg-slate-800 p-3 rounded-xl text-xs space-y-1.5 text-left font-mono">
               <div>
-                <span className="text-slate-500">Holder:</span> <strong className="text-slate-900 dark:text-white">{selectedPass.bookedBy}</strong>
+                <span className="text-slate-500">Holder:</span> <strong className="text-slate-900 dark:text-white">{selectedPassRecord.bookedBy || "Name unavailable"}</strong>
               </div>
               <div>
-                <span className="text-slate-500">Date:</span> <strong>{selectedPass.date}</strong> ({selectedPass.startTime} - {selectedPass.endTime})
+                <span className="text-slate-500">Date:</span> <strong>{selectedPassRecord.date || "Date unavailable"}</strong> ({selectedPassRecord.startTime || "—"} - {selectedPassRecord.endTime || "—"})
               </div>
               <div>
-                <span className="text-slate-500">Pass Hash:</span> <span className="text-emerald-600 font-bold">{selectedPass.id}</span>
+                <span className="text-slate-500">Pass Hash:</span> <span className="text-emerald-600 font-bold">{selectedPassRecord.id}</span>
               </div>
             </div>
 

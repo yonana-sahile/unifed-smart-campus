@@ -1,15 +1,25 @@
 import axios from 'axios';
 import type {
   User,
+  StaffRegistrationInput,
   Course,
+  AcademicAnalyticsFilters,
+  AcademicAnalyticsReport,
+  RegistrarEnrollmentChange,
+  RegistrarEnrollmentDropResponse,
+  CourseSchedule,
   CourseMaterial,
   Announcement,
+  AcademicCalendarEvent,
   Assignment,
   Submission,
   Exam,
   ExamAttempt,
   Grade,
+  FinalGradeSubmission,
   Transcript,
+  OfficialSemesterGradeReport,
+  OfficialAcademicTranscript,
   AttendanceRecord,
   AttendanceSession,
   AttendanceCheckIn,
@@ -104,9 +114,12 @@ api.interceptors.response.use(
       const refresh = getRefreshToken();
       if (!refresh) {
         const hasUser = !!localStorage.getItem('uscms_current_user');
-        if (hasUser) {
-          console.warn('[auth] No refresh token but user was logged in — forcing logout');
+        const hadAuthorization = !!originalRequest.headers?.Authorization;
+        if (hasUser && hadAuthorization) {
+          console.warn('[auth] No refresh token for an authenticated request — forcing logout');
           forceLogout();
+        } else if (hasUser) {
+          console.warn('[auth] Unauthenticated request returned 401 — keeping local demo session');
         } else {
           console.warn('[auth] No refresh token and no user — ignoring (probably login page)');
         }
@@ -153,6 +166,12 @@ const toPk = (id: string | number | null | undefined): number | null => {
 };
 
 // ---------- MAPPERS ----------
+const optionalNumber = (value: unknown): number | undefined => {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+};
+
 const mapUser = (u: any): User => ({
   id: `U_${u.id}`,
   username: u.username || '',
@@ -160,6 +179,7 @@ const mapUser = (u: any): User => ({
   email: u.email || '',
   role: u.role || 'STUDENT',
   isActive: u.is_active ?? true,
+  isActiveRegistrar: u.is_active_registrar ?? false,
   avatarUrl: u.avatar_url ?? undefined,
   phoneNumber: u.phone_number ?? undefined,
   studentId: u.student_id ?? undefined,
@@ -174,6 +194,8 @@ const mapUser = (u: any): User => ({
   department: u.department || undefined,
   specialization: u.specialization ?? undefined,
   officeHours: u.office_hours ?? undefined,
+  weeklyHours: optionalNumber(u.weekly_hours ?? u.weeklyHours),
+  weeklyLearningHours: optionalNumber(u.weekly_learning_hours ?? u.weeklyLearningHours),
   staffId: u.staff_id ?? undefined,
   librarySection: u.library_section ?? undefined,
   officerId: u.officer_id ?? undefined,
@@ -183,13 +205,21 @@ const mapUser = (u: any): User => ({
   mmsDashboardTitle: u.mmsDashboardTitle ?? undefined,
   mmsAllowedCategoryIds: Array.isArray(u.mmsAllowedCategories) ? u.mmsAllowedCategories.map(Number) : [],
   bio: u.bio ?? undefined,
+  semesterRegistrationLocked: u.semester_registration_locked ?? false,
+  lockedAcademicYear: u.locked_academic_year ?? undefined,
+  lockedSemester: u.locked_semester ?? undefined,
 } as User);
 
 const mapCourse = (c: any): Course => ({
   id: String(c.id),
   courseCode: c.course_code ?? c.courseCode ?? '',
   courseTitle: c.course_title ?? c.courseTitle ?? '',
+  category: c.category ?? c.course_category ?? undefined,
   creditHours: c.credit_hours ?? c.creditHours ?? 0,
+  weeklyHours: optionalNumber(c.weekly_hours ?? c.weeklyHours),
+  weeklyLearningHours: optionalNumber(c.weekly_learning_hours ?? c.weeklyLearningHours),
+  lectureHours: optionalNumber(c.lecture_hours ?? c.lectureHours),
+  labHours: optionalNumber(c.lab_hours ?? c.labHours),
   description: c.description ?? '',
   department: c.department ?? '',
   instructorId: String(c.instructor ?? c.instructorId ?? ''),
@@ -200,6 +230,22 @@ const mapCourse = (c: any): Course => ({
   enrolledStudentsCount: c.enrolled_students_count ?? c.enrolledStudentsCount ?? 0,
   prerequisites: Array.isArray(c.prerequisites) ? c.prerequisites : [],
 } as Course);
+
+const mapCourseSchedule = (schedule: any): CourseSchedule => ({
+  id: String(schedule.id),
+  courseId: String(schedule.course ?? schedule.courseId ?? ''),
+  courseCode: schedule.course_code ?? schedule.courseCode ?? '',
+  courseTitle: schedule.course_title ?? schedule.courseTitle ?? '',
+  instructorId: String(schedule.instructor_id ?? schedule.instructorId ?? ''),
+  instructorName: schedule.instructor_name ?? schedule.instructorName ?? '',
+  department: schedule.department ?? '',
+  room: schedule.room ?? '',
+  dayOfWeek: schedule.day_of_week ?? schedule.dayOfWeek ?? '',
+  startTime: schedule.start_time ?? schedule.startTime ?? '',
+  endTime: schedule.end_time ?? schedule.endTime ?? '',
+  academicYear: schedule.academic_year ?? schedule.academicYear ?? 0,
+  semester: schedule.semester ?? 0,
+});
 
 const mapMaterial = (m: any): CourseMaterial => ({
   id: String(m.id),
@@ -224,6 +270,19 @@ const mapAnnouncement = (a: any): Announcement => ({
   postedBy: a.posted_by ?? a.postedBy ?? '',
   postedAt: a.posted_at ?? a.postedAt ?? new Date().toISOString(),
 } as Announcement);
+
+const mapAcademicCalendarEvent = (event: any): AcademicCalendarEvent => ({
+  id: String(event.id),
+  title: event.title ?? '',
+  eventType: event.event_type ?? event.eventType ?? '',
+  startDate: event.start_date ?? event.startDate ?? '',
+  endDate: event.end_date ?? event.endDate ?? '',
+  academicYear: event.academic_year ?? event.academicYear ?? 0,
+  semester: event.semester ?? 0,
+  isPublished: event.is_published ?? event.isPublished ?? false,
+  publishedAt: event.published_at ?? event.publishedAt ?? null,
+  publishedBy: event.published_by ? String(event.published_by) : null,
+});
 
 const mapAssignment = (a: any): Assignment => ({
   id: String(a.id),
@@ -355,10 +414,29 @@ const mapAttendanceSession = (s: any): AttendanceSession => ({
 // ---------- USERS ----------
 export const getUsers = (): Promise<User[]> => api.get('/users/').then(r => unwrapList<any>(r.data).filter(u => u && typeof u === 'object').map(mapUser));
 export const saveUsers = (users: User[]): Promise<User[]> => api.put('/users/', users).then(r => r.data);
-export const updateUser = (user: User): Promise<User> => api.put(`/users/${numericId(user.id, 'U_')}/`, user).then(r => r.data);
+export const updateUser = (user: User): Promise<User> => {
+  const { weeklyHours, weeklyLearningHours, ...payload } = user;
+  return api.put(`/users/${numericId(user.id, 'U_')}/`, payload).then(r => r.data);
+};
 export const addUser = (payload: any): Promise<User> => api.post('/users/', payload).then(r => mapUser(r.data));
 export const patchUser = (id: string, patch: any): Promise<User> => api.patch(`/users/${numericId(id, 'U_')}/`, patch).then(r => mapUser(r.data));
 export const deleteUser = (id: string): Promise<void> => api.delete(`/users/${numericId(id, 'U_')}/`).then(() => undefined);
+export const getRegisteredStaff = (): Promise<User[]> =>
+  api.get('/staff-registration/').then(r => unwrapList<any>(r.data).map(mapUser));
+export const registerStaff = (input: StaffRegistrationInput): Promise<User> =>
+  api.post('/staff-registration/', {
+    full_name: input.fullName,
+    username: input.username,
+    email: input.email,
+    temporary_password: input.temporaryPassword,
+    role: input.role,
+    department: input.department,
+    is_active_registrar: input.isActiveRegistrar,
+  }).then(r => mapUser(r.data));
+export const setActiveRegistrar = (id: string, active: boolean): Promise<User> =>
+  api.patch(`/staff-registration/${numericId(id, 'U_')}/registrar-status/`, {
+    is_active_registrar: active,
+  }).then(r => mapUser(r.data));
 export const login = async (username: string, password: string) => {
   const { data } = await api.post('/token/', { username, password });
   const token = data.access ?? data.token;
@@ -377,6 +455,108 @@ export const saveCourses = (courses: Course[]): Promise<Course[]> => api.put('/c
 export const updateCourse = (id: string, course: any): Promise<Course> => api.patch(`/courses/${numericId(id)}/`, course).then(r => r.data);
 export const addCourse = (course: any): Promise<Course> => api.post('/courses/', course).then(r => mapCourse(r.data));
 export const deleteCourse = (id: string): Promise<void> => api.delete(`/courses/${numericId(id)}/`).then(() => undefined);
+export const addRegistrarEnrollment = (input: RegistrarEnrollmentChange): Promise<Grade> =>
+  api.post('/registrar-enrollments/add/', {
+    student_id: numericId(input.studentId, 'U_'),
+    course_id: numericId(input.courseId),
+  }).then(r => mapGrade(r.data));
+export const dropRegistrarEnrollment = (
+  input: RegistrarEnrollmentChange,
+): Promise<RegistrarEnrollmentDropResponse> =>
+  api.post('/registrar-enrollments/drop/', {
+    student_id: numericId(input.studentId, 'U_'),
+    course_id: numericId(input.courseId),
+  }).then(r => r.data);
+
+// ---------- COURSE SCHEDULES ----------
+export const getCourseSchedules = (): Promise<CourseSchedule[]> =>
+  api.get('/course-schedules/').then(r => unwrapList<any>(r.data).map(mapCourseSchedule));
+export const createCourseSchedule = (
+  schedule: Omit<CourseSchedule, 'id' | 'courseCode' | 'courseTitle' | 'instructorId' | 'instructorName' | 'department'>,
+): Promise<CourseSchedule> => api.post('/course-schedules/', {
+  course: numericId(schedule.courseId),
+  room: schedule.room,
+  day_of_week: schedule.dayOfWeek,
+  start_time: schedule.startTime,
+  end_time: schedule.endTime,
+  academic_year: schedule.academicYear,
+  semester: schedule.semester,
+}).then(r => mapCourseSchedule(r.data));
+export const updateCourseSchedule = (
+  id: string,
+  schedule: Partial<Omit<CourseSchedule, 'id' | 'courseCode' | 'courseTitle' | 'instructorId' | 'instructorName' | 'department'>>,
+): Promise<CourseSchedule> => {
+  const payload: Record<string, unknown> = {};
+  if (schedule.courseId !== undefined) payload.course = numericId(schedule.courseId);
+  if (schedule.room !== undefined) payload.room = schedule.room;
+  if (schedule.dayOfWeek !== undefined) payload.day_of_week = schedule.dayOfWeek;
+  if (schedule.startTime !== undefined) payload.start_time = schedule.startTime;
+  if (schedule.endTime !== undefined) payload.end_time = schedule.endTime;
+  if (schedule.academicYear !== undefined) payload.academic_year = schedule.academicYear;
+  if (schedule.semester !== undefined) payload.semester = schedule.semester;
+  return api.patch(`/course-schedules/${numericId(id)}/`, payload).then(r => mapCourseSchedule(r.data));
+};
+export const deleteCourseSchedule = (id: string): Promise<void> =>
+  api.delete(`/course-schedules/${numericId(id)}/`).then(() => undefined);
+
+const mapAcademicAnalytics = (raw: any): AcademicAnalyticsReport => ({
+  generatedAt: raw.generated_at,
+  requesterRole: raw.requester_role,
+  scope: raw.scope,
+  filters: {
+    program: raw.filters?.program ?? null,
+    academicYear: raw.filters?.academic_year ?? null,
+    semester: raw.filters?.semester ?? null,
+  },
+  enrollmentByProgram: (raw.enrollment_by_program ?? []).map((row: any) => ({
+    program: row.program,
+    count: Number(row.count ?? 0),
+  })),
+  grades: {
+    distribution: (raw.grades?.distribution ?? []).map((row: any) => ({
+      letterGrade: row.letter_grade,
+      count: Number(row.count ?? 0),
+    })),
+    finalizedCount: Number(raw.grades?.finalized_count ?? 0),
+    passCount: Number(raw.grades?.pass_count ?? 0),
+    failCount: Number(raw.grades?.fail_count ?? 0),
+    passRate: Number(raw.grades?.pass_rate ?? 0),
+    failRate: Number(raw.grades?.fail_rate ?? 0),
+  },
+  payments: {
+    approved: {
+      count: Number(raw.payments?.approved?.count ?? 0),
+      total: Number(raw.payments?.approved?.total ?? 0),
+    },
+    pending: {
+      count: Number(raw.payments?.pending?.count ?? 0),
+      total: Number(raw.payments?.pending?.total ?? 0),
+    },
+    rejected: {
+      count: Number(raw.payments?.rejected?.count ?? 0),
+      total: Number(raw.payments?.rejected?.total ?? 0),
+    },
+  },
+  registration: {
+    courseCount: Number(raw.registration?.course_count ?? 0),
+    currentEnrollments: Number(raw.registration?.current_enrollments ?? 0),
+    addCount: Number(raw.registration?.add_count ?? 0),
+    dropCount: Number(raw.registration?.drop_count ?? 0),
+    slips: raw.registration?.slips ?? {},
+  },
+});
+
+export const getAcademicAnalytics = (
+  filters: AcademicAnalyticsFilters = {},
+): Promise<AcademicAnalyticsReport> =>
+  api.get('/academic-analytics/reports/', {
+    params: {
+      department: filters.department || undefined,
+      program: filters.program || undefined,
+      academic_year: filters.academicYear,
+      semester: filters.semester,
+    },
+  }).then(r => mapAcademicAnalytics(r.data));
 
 // ---------- MATERIALS ----------
 export const getMaterials = (): Promise<CourseMaterial[]> => api.get('/materials/').then(r => unwrapList<any>(r.data).map(mapMaterial));
@@ -412,6 +592,40 @@ export const updateAnnouncement = (id: string, announcement: any): Promise<any> 
 export const patchAnnouncement = (id: string, patch: any): Promise<any> => api.patch(`/announcements/${numericId(id)}/`, patch).then(r => r.data);
 export const deleteAnnouncement = (id: string): Promise<void> => api.delete(`/announcements/${numericId(id)}/`).then(() => undefined);
 
+// ---------- ACADEMIC CALENDAR ----------
+export const getAcademicCalendarEvents = (): Promise<AcademicCalendarEvent[]> =>
+  api.get('/academic-calendar-events/').then(r => unwrapList<any>(r.data).map(mapAcademicCalendarEvent));
+export const createAcademicCalendarEvent = (
+  event: Omit<AcademicCalendarEvent, 'id' | 'isPublished' | 'publishedAt' | 'publishedBy'>,
+): Promise<AcademicCalendarEvent> =>
+  api.post('/academic-calendar-events/', {
+    title: event.title,
+    event_type: event.eventType,
+    start_date: event.startDate,
+    end_date: event.endDate,
+    academic_year: event.academicYear,
+    semester: event.semester,
+  }).then(r => mapAcademicCalendarEvent(r.data));
+export const updateAcademicCalendarEvent = (
+  id: string,
+  event: Partial<Omit<AcademicCalendarEvent, 'id' | 'isPublished' | 'publishedAt' | 'publishedBy'>>,
+): Promise<AcademicCalendarEvent> => {
+  const payload: Record<string, unknown> = {};
+  if (event.title !== undefined) payload.title = event.title;
+  if (event.eventType !== undefined) payload.event_type = event.eventType;
+  if (event.startDate !== undefined) payload.start_date = event.startDate;
+  if (event.endDate !== undefined) payload.end_date = event.endDate;
+  if (event.academicYear !== undefined) payload.academic_year = event.academicYear;
+  if (event.semester !== undefined) payload.semester = event.semester;
+  return api.patch(`/academic-calendar-events/${numericId(id)}/`, payload)
+    .then(r => mapAcademicCalendarEvent(r.data));
+};
+export const deleteAcademicCalendarEvent = (id: string): Promise<void> =>
+  api.delete(`/academic-calendar-events/${numericId(id)}/`).then(() => undefined);
+export const broadcastAcademicCalendarEvent = (id: string): Promise<AcademicCalendarEvent> =>
+  api.post(`/academic-calendar-events/${numericId(id)}/broadcast/`)
+    .then(r => mapAcademicCalendarEvent(r.data));
+
 // ---------- ASSIGNMENTS ----------
 export const getAssignments = (): Promise<Assignment[]> => api.get('/assignments/').then(r => unwrapList<any>(r.data).map(mapAssignment));
 export const saveAssignments = (assignments: Assignment[]): Promise<Assignment[]> => api.put('/assignments/', assignments).then(r => r.data);
@@ -423,6 +637,19 @@ export const deleteAssignment = (id: string): Promise<void> => api.delete(`/assi
 export const getSubmissions = (): Promise<Submission[]> => api.get('/submissions/').then(r => unwrapList<any>(r.data).map(mapSubmission));
 export const saveSubmissions = (submissions: Submission[]): Promise<Submission[]> => api.put('/submissions/', submissions).then(r => r.data);
 export const addSubmission = (submission: any): Promise<Submission> => api.post('/submissions/', submission).then(r => mapSubmission(r.data));
+export const uploadSubmission = (
+  formData: FormData,
+  onUploadProgress?: (progress: number) => void,
+  signal?: AbortSignal,
+): Promise<Submission> =>
+  api.post('/submissions/', formData, {
+    signal,
+    onUploadProgress: (event) => {
+      if (event.total && onUploadProgress) {
+        onUploadProgress(Math.round((event.loaded / event.total) * 100));
+      }
+    },
+  }).then(r => mapSubmission(r.data));
 export const updateSubmission = (id: string, submission: any): Promise<Submission> => api.patch(`/submissions/${numericId(id)}/`, submission).then(r => mapSubmission(r.data));
 export const deleteSubmission = (id: string): Promise<void> => api.delete(`/submissions/${numericId(id)}/`).then(() => undefined);
 
@@ -491,6 +718,46 @@ export const saveGrades = (grades: Grade[]): Promise<Grade[]> => api.put('/grade
 export const addGrade = (payload: any): Promise<Grade> => api.post('/grades/', payload).then(r => mapGrade(r.data));
 export const updateGrade = (id: string, grade: any): Promise<Grade> => api.patch(`/grades/${numericId(id)}/`, grade).then(r => mapGrade(r.data));
 export const deleteGrade = (id: string): Promise<void> => api.delete(`/grades/${numericId(id)}/`).then(() => undefined);
+export const submitFinalGradeResult = (id: string): Promise<FinalGradeSubmission> =>
+  api.post(`/grades/${numericId(id)}/submit-result/`).then(r => mapGrade(r.data));
+
+const mapRegistrarSignature = (raw: any) => raw?.registrar_name ? {
+  registrarName: String(raw.registrar_name),
+  role: 'Registrar' as const,
+  signedAt: String(raw.signed_at),
+} : null;
+
+export const getOfficialSemesterGradeReport = (filters: {
+  studentId?: string;
+  academicYear?: number;
+  semester?: number;
+} = {}): Promise<OfficialSemesterGradeReport> =>
+  api.get('/grades/semester-report/', {
+    params: {
+      student_id: filters.studentId ? numericId(filters.studentId, 'U_') : undefined,
+      academic_year: filters.academicYear,
+      semester: filters.semester,
+    },
+  }).then(({ data }) => ({
+    studentId: String(data.student_id),
+    academicYear: Number(data.academic_year),
+    semester: Number(data.semester),
+    locked: Boolean(data.locked),
+    reason: data.reason ?? '',
+    grades: (data.grades ?? []).map(mapGrade),
+    signature: mapRegistrarSignature(data.signature),
+  }));
+
+export const auditOfficialSemesterReportExport = (payload: {
+  studentId?: string;
+  academicYear: number;
+  semester: number;
+}): Promise<void> =>
+  api.post('/grades/audit-export/', {
+    student_id: payload.studentId ? numericId(payload.studentId, 'U_') : undefined,
+    academic_year: payload.academicYear,
+    semester: payload.semester,
+  }).then(() => undefined);
 
 // ---------- TRANSCRIPTS ----------
 export const getTranscripts = (): Promise<Transcript[]> => api.get('/transcripts/').then(r => unwrapList<Transcript>(r.data));
@@ -498,6 +765,31 @@ export const saveTranscripts = (transcripts: Transcript[]): Promise<Transcript[]
 export const addTranscript = (payload: any): Promise<Transcript> => api.post('/transcripts/', payload).then(r => r.data);
 export const updateTranscript = (id: string, patch: any): Promise<Transcript> => api.patch(`/transcripts/${numericId(id)}/`, patch).then(r => r.data);
 export const deleteTranscript = (id: string): Promise<void> => api.delete(`/transcripts/${numericId(id)}/`).then(() => undefined);
+export const getOfficialAcademicTranscript = (filters: {
+  studentId?: string;
+  academicYear?: number;
+} = {}): Promise<OfficialAcademicTranscript> =>
+  api.get('/transcripts/official/', {
+    params: {
+      student_id: filters.studentId ? numericId(filters.studentId, 'U_') : undefined,
+      academic_year: filters.academicYear,
+    },
+  }).then(({ data }) => ({
+    studentId: String(data.student_id),
+    academicYear: Number(data.academic_year),
+    locked: Boolean(data.locked),
+    reason: data.reason ?? '',
+    grades: (data.grades ?? []).map(mapGrade),
+    signature: mapRegistrarSignature(data.signature),
+  }));
+export const auditOfficialTranscriptExport = (payload: {
+  studentId?: string;
+  academicYear: number;
+}): Promise<void> =>
+  api.post('/transcripts/audit-export/', {
+    student_id: payload.studentId ? numericId(payload.studentId, 'U_') : undefined,
+    academic_year: payload.academicYear,
+  }).then(() => undefined);
 
 // ---------- ATTENDANCE ----------
 export const getAttendance = (): Promise<AttendanceRecord[]> => api.get('/attendance/').then(r => unwrapList<any>(r.data).map(mapAttendance));
@@ -520,6 +812,34 @@ export const saveLibraryResources = (resources: LibraryResource[]): Promise<Libr
 export const addLibraryResource = (payload: any): Promise<LibraryResource> => api.post('/library-resources/', payload).then(r => r.data);
 export const updateLibraryResource = (id: string, patch: any): Promise<LibraryResource> => api.patch(`/library-resources/${numericId(id, 'LIB_')}/`, patch).then(r => r.data);
 export const deleteLibraryResource = (id: string): Promise<void> => api.delete(`/library-resources/${numericId(id, 'LIB_')}/`).then(() => undefined);
+export const downloadLibraryResource = async (id: string): Promise<string> => {
+  const response = await api.get(`/library-resources/${numericId(id, 'LIB_')}/download/`, {
+    responseType: 'blob',
+  });
+  const disposition = String(response.headers['content-disposition'] ?? '');
+  const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  const quotedName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
+  let filename = `library-resource-${numericId(id, 'LIB_')}`;
+  if (encodedName) {
+    try {
+      filename = decodeURIComponent(encodedName);
+    } catch {
+      filename = encodedName;
+    }
+  } else if (quotedName) {
+    filename = quotedName;
+  }
+
+  const objectUrl = URL.createObjectURL(response.data);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  return filename;
+};
 
 // ---------- PAYMENTS ----------
 export const getPayments = (): Promise<PaymentTransaction[]> => api.get('/payments/').then(r => unwrapList<PaymentTransaction>(r.data));
@@ -527,6 +847,236 @@ export const savePayments = (payments: PaymentTransaction[]): Promise<PaymentTra
 export const addPayment = (payload: any): Promise<PaymentTransaction> => api.post('/payments/', payload).then(r => r.data);
 export const updatePayment = (id: string, patch: any): Promise<PaymentTransaction> => api.patch(`/payments/${numericId(id, 'PAY_')}/`, patch).then(r => r.data);
 export const deletePayment = (id: string): Promise<void> => api.delete(`/payments/${numericId(id, 'PAY_')}/`).then(() => undefined);
+
+export type ManualPaymentFeeType = 'Course Fee' | 'Due Date Fee' | 'Lost ID Card' | 'Other';
+export type ManualPaymentStatus = 'Pending' | 'Approved' | 'Rejected';
+
+export interface ManualPayment {
+  id: string;
+  feeType: ManualPaymentFeeType;
+  amount: string;
+  transactionReference: string;
+  receiptUrl: string;
+  receiptName: string;
+  studentName: string;
+  studentId: string;
+  studentPk: string;
+  status: ManualPaymentStatus;
+  rejectionReason: string | null;
+  reviewedByName: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+}
+
+const mapManualPayment = (payment: any): ManualPayment => ({
+  id: String(payment.id),
+  feeType: payment.fee_type,
+  amount: String(payment.amount),
+  transactionReference: payment.transaction_reference,
+  receiptUrl: payment.receipt_url,
+  receiptName: payment.receipt_name,
+  studentName: payment.student_name,
+  studentId: payment.student_id ?? '',
+  studentPk: String(payment.student),
+  status: payment.status,
+  rejectionReason: payment.rejection_reason,
+  reviewedByName: payment.reviewed_by_name ?? null,
+  reviewedAt: payment.reviewed_at ?? null,
+  createdAt: payment.created_at,
+});
+
+export const getManualPayments = (): Promise<ManualPayment[]> =>
+  api.get('/manual-payments/').then((response) =>
+    unwrapList<any>(response.data).map(mapManualPayment)
+  );
+
+export const submitManualPayment = (payload: {
+  feeType: ManualPaymentFeeType;
+  amount: number | string;
+  transactionReference: string;
+  receipt: File;
+}): Promise<ManualPayment> => {
+  const formData = new FormData();
+  formData.append('fee_type', payload.feeType);
+  formData.append('amount', String(payload.amount));
+  formData.append('transaction_reference', payload.transactionReference);
+  formData.append('receipt', payload.receipt);
+  return api.post('/manual-payments/', formData).then((response) => mapManualPayment(response.data));
+};
+
+export const getManualPaymentReviewQueue = (filters?: {
+  status?: string;
+  search?: string;
+}): Promise<ManualPayment[]> =>
+  api.get('/manual-payments/review-queue/', { params: filters }).then((response) =>
+    unwrapList<any>(response.data).map(mapManualPayment)
+  );
+
+export const approveManualPayment = (id: string): Promise<ManualPayment> =>
+  api.post(`/manual-payments/${numericId(id)}/approve/`).then((response) => mapManualPayment(response.data));
+
+export const rejectManualPayment = (
+  id: string,
+  rejectionReason: string
+): Promise<ManualPayment> =>
+  api.post(`/manual-payments/${numericId(id)}/reject/`, {
+    rejection_reason: rejectionReason,
+  }).then((response) => mapManualPayment(response.data));
+
+export type RegistrationSlipStatus =
+  | 'draft'
+  | 'submitted_to_student'
+  | 'submitted_to_registrar'
+  | 'approved'
+  | 'rejected';
+
+export interface RegistrationSlipItem {
+  courseId: string;
+  courseCode: string;
+  courseTitle: string;
+  category?: string;
+  creditHours: number;
+}
+
+export interface RegistrationSlip {
+  id: string;
+  studentId: string;
+  studentName: string;
+  studentIdentifier: string;
+  deptHeadId: string;
+  deptHeadName: string;
+  academicYear: number;
+  semester: number;
+  items: RegistrationSlipItem[];
+  totalCredits: number;
+  status: RegistrationSlipStatus;
+  rejectionReason: string;
+  reviewedByName: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+}
+
+const mapRegistrationSlip = (raw: any): RegistrationSlip => ({
+  id: String(raw.id),
+  studentId: String(raw.student),
+  studentName: raw.student_name ?? '',
+  studentIdentifier: raw.student_identifier ?? '',
+  deptHeadId: String(raw.dept_head),
+  deptHeadName: raw.dept_head_name ?? '',
+  academicYear: Number(raw.academic_year),
+  semester: Number(raw.semester),
+  items: (raw.items ?? []).map((item: any) => ({
+    courseId: String(item.course_id),
+    courseCode: item.course_code ?? '',
+    courseTitle: item.course_title ?? '',
+    category: item.category ?? undefined,
+    creditHours: Number(item.credit_hours),
+  })),
+  totalCredits: Number(raw.total_credits ?? 0),
+  status: raw.status,
+  rejectionReason: raw.rejection_reason ?? '',
+  reviewedByName: raw.reviewed_by_name ?? null,
+  reviewedAt: raw.reviewed_at ?? null,
+  createdAt: raw.created_at,
+});
+
+export const getRegistrationSlips = (): Promise<RegistrationSlip[]> =>
+  api.get('/registration-slips/').then((response) =>
+    unwrapList<any>(response.data).map(mapRegistrationSlip)
+  );
+
+export const createRegistrationSlips = (payload: {
+  studentIds: string[];
+  academicYear: number;
+  semester: number;
+  items: Array<{ courseId: string; creditHours: number; title?: string; category?: string }>;
+}): Promise<RegistrationSlip[]> =>
+  api.post('/registration-slips/', {
+    student_ids: payload.studentIds.map((id) => numericId(id, 'U_')),
+    academic_year: payload.academicYear,
+    semester: payload.semester,
+    items: payload.items.map((item) => ({
+      course_id: numericId(item.courseId),
+      credit_hours: item.creditHours,
+      ...(item.title !== undefined ? { course_title: item.title } : {}),
+      ...(item.category !== undefined ? { category: item.category } : {}),
+    })),
+  }).then((response) => unwrapList<any>(response.data).map(mapRegistrationSlip));
+
+export const sendRegistrationSlipToStudent = (id: string): Promise<RegistrationSlip> =>
+  api.post(`/registration-slips/${numericId(id)}/send-to-student/`)
+    .then((response) => mapRegistrationSlip(response.data));
+
+export const submitRegistrationSlipToRegistrar = (id: string): Promise<RegistrationSlip> =>
+  api.post(`/registration-slips/${numericId(id)}/submit-to-registrar/`)
+    .then((response) => mapRegistrationSlip(response.data));
+
+export const approveRegistrationSlip = (id: string): Promise<RegistrationSlip> =>
+  api.post(`/registration-slips/${numericId(id)}/approve/`)
+    .then((response) => mapRegistrationSlip(response.data));
+
+export const rejectRegistrationSlip = (
+  id: string,
+  rejectionReason: string,
+): Promise<RegistrationSlip> =>
+  api.post(`/registration-slips/${numericId(id)}/reject/`, {
+    rejection_reason: rejectionReason,
+  }).then((response) => mapRegistrationSlip(response.data));
+
+export const setSemesterRegistrationLock = (
+  studentId: string,
+  locked: boolean,
+  academicYear: number,
+  semester: number,
+): Promise<{ studentId: string; locked: boolean }> =>
+  api.post('/registration-slips/semester-lock/', {
+    student_id: numericId(studentId, 'U_'),
+    locked,
+    academic_year: academicYear,
+    semester,
+  }).then((response) => ({
+    studentId: String(response.data.student_id),
+    locked: response.data.semester_registration_locked,
+  }));
+
+const requestManualPaymentReceipt = async (
+  id: string,
+  download: boolean
+): Promise<{ blob: Blob; filename: string }> => {
+  const response = await api.get(`/manual-payments/${numericId(id)}/receipt/`, {
+    params: download ? { download: '1' } : undefined,
+    responseType: 'blob',
+  });
+  const disposition = String(response.headers['content-disposition'] ?? '');
+  const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  const quotedName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
+  let filename = `manual-payment-${numericId(id)}-receipt`;
+  if (encodedName) {
+    try {
+      filename = decodeURIComponent(encodedName);
+    } catch {
+      filename = encodedName;
+    }
+  } else if (quotedName) {
+    filename = quotedName;
+  }
+  return { blob: response.data as Blob, filename };
+};
+
+export const fetchManualPaymentReceipt = (id: string) =>
+  requestManualPaymentReceipt(id, false);
+
+export const downloadManualPaymentReceipt = async (id: string): Promise<void> => {
+  const { blob, filename } = await requestManualPaymentReceipt(id, true);
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+};
 
 // ---------- SCHOLARSHIPS ----------
 export const getScholarships = (): Promise<Scholarship[]> => api.get('/scholarships/').then(r => unwrapList<Scholarship>(r.data));
@@ -616,7 +1166,7 @@ export const updateSettings = (id: string, patch: any): Promise<SystemSettings> 
 
 // ---------- AI ----------
 export const predictStudentRisk = async (studentId: string): Promise<AIRiskPrediction> => {
-  const raw: any = await api.post('/ai/predict-risk/', { studentId }).then(r => r.data);
+  const raw: any = await api.post('/ai/predict_risk/', { studentId }).then(r => r.data);
   return {
     classification: raw.classification,
     dropoutProbability: raw.dropout_probability ?? raw.dropoutProbability ?? 0,
@@ -627,7 +1177,7 @@ export const predictStudentRisk = async (studentId: string): Promise<AIRiskPredi
     recommendedAction: raw.recommended_action ?? raw.recommendedAction ?? '',
   } as any;
 };
-export const generateExamQuestions = (params: { courseId: string; topic: string; numberOfQuestions: number; difficulty: string; }): Promise<{ success: boolean; questions: any[]; error?: string; }> => api.post('/ai/generate-exam/', params).then(r => r.data);
+export const generateExamQuestions = (params: { courseId: string; topic: string; numberOfQuestions: number; difficulty: string; }): Promise<{ success: boolean; questions: any[]; error?: string; }> => api.post('/ai/generate_exam/', params).then(r => r.data);
 export const getCourseAdvisor = (data: { studentId?: string; interests: string; program: string; currentSemester?: string; completedCourses?: string[]; }): Promise<{ summary: string; recommendations: any[]; }> => api.post('/ai/course-advisor/', data).then(r => r.data);
 export const sendChatMessage = (payload: { message: string; history?: { role: 'user' | 'assistant'; content: string; }[]; }): Promise<{ reply: string; }> => api.post('/ai/chat/', payload).then(r => r.data);
 
@@ -673,7 +1223,17 @@ export const rejectFacilityBooking = (id: string, reason: string): Promise<any> 
 export const cancelFacilityBooking = (id: string): Promise<any> => api.post(`/facility-bookings/${numericId(id)}/cancel/`).then(r => r.data);
 
 // ---------- CAMPUS ALERTS ----------
-export const getCampusAlerts = (): Promise<CampusAlert[]> => api.get('/campus-alerts/').then(r => unwrapList<CampusAlert>(r.data));
+export const getCampusAlerts = (): Promise<CampusAlert[]> =>
+  api.get('/campus-alerts/').then(r =>
+    unwrapList<any>(r.data).map((alert: any) => ({
+      ...alert,
+      targetAudience: alert.targetAudience ?? alert.target_audience ?? 'ALL',
+      senderName: alert.senderName ?? alert.sender_name ?? 'Registrar',
+      timestamp: alert.timestamp ?? '',
+      activeUntil: alert.activeUntil ?? alert.active_until ?? '',
+      channelsSent: alert.channelsSent ?? alert.channels_sent ?? [],
+    }))
+  );
 export const saveCampusAlerts = (alerts: CampusAlert[]): Promise<CampusAlert[]> => api.put('/campus-alerts/', alerts).then(r => r.data);
 export const addCampusAlert = (alert: Omit<CampusAlert, 'id' | 'timestamp'>): Promise<CampusAlert> => api.post('/campus-alerts/', alert).then(r => r.data);
 export const updateCampusAlert = (id: string, patch: any): Promise<CampusAlert> => api.patch(`/campus-alerts/${numericId(id)}/`, patch).then(r => r.data);
@@ -1048,10 +1608,19 @@ export const dispatchEmergencyAmbulance = (
 // ---------- EXPORT ----------
 export const CampusDatabase = {
   // Users
-  getUsers, saveUsers, updateUser, addUser, patchUser, deleteUser, login, logout, uploadAvatar, requestPasswordReset, confirmPasswordReset,
+  getUsers, saveUsers, updateUser, addUser, patchUser, deleteUser,
+  getRegisteredStaff, registerStaff, setActiveRegistrar,
+  login, logout, uploadAvatar, requestPasswordReset, confirmPasswordReset,
 
   // Courses
   getCourses, saveCourses, updateCourse, addCourse, deleteCourse,
+  addRegistrarEnrollment, dropRegistrarEnrollment,
+
+  // Course Schedules
+  getCourseSchedules, createCourseSchedule, updateCourseSchedule, deleteCourseSchedule,
+
+  // Department and Dean reports
+  getAcademicAnalytics,
 
   // Materials
   getMaterials, saveMaterials, addMaterial, updateMaterial, deleteMaterial,
@@ -1059,11 +1628,15 @@ export const CampusDatabase = {
   // Announcements
   getAnnouncements, createAnnouncement, updateAnnouncement, patchAnnouncement, deleteAnnouncement,
 
+  // Academic Calendar
+  getAcademicCalendarEvents, createAcademicCalendarEvent, updateAcademicCalendarEvent,
+  deleteAcademicCalendarEvent, broadcastAcademicCalendarEvent,
+
   // Assignments
   getAssignments, saveAssignments, addAssignment, updateAssignment, deleteAssignment,
 
   // Submissions
-  getSubmissions, saveSubmissions, addSubmission, updateSubmission, deleteSubmission,
+  getSubmissions, saveSubmissions, addSubmission, uploadSubmission, updateSubmission, deleteSubmission,
 
   // Exams
   getExams, addQuestion, createExam, updateExam, pushExam, deleteExam, saveExams,
@@ -1075,10 +1648,12 @@ export const CampusDatabase = {
   logMonitoringEvent, getMonitoringEvents,
 
   // Grades
-  getGrades, saveGrades, addGrade, updateGrade, deleteGrade,
+  getGrades, saveGrades, addGrade, updateGrade, deleteGrade, submitFinalGradeResult,
+  getOfficialSemesterGradeReport, auditOfficialSemesterReportExport,
 
   // Transcripts
   getTranscripts, saveTranscripts, addTranscript, updateTranscript, deleteTranscript,
+  getOfficialAcademicTranscript, auditOfficialTranscriptExport,
 
   // Attendance
   getAttendance, saveAttendance, addAttendance, updateAttendance, deleteAttendance,
@@ -1087,10 +1662,16 @@ export const CampusDatabase = {
   getAttendanceSessions, getAttendanceSession, getActiveAttendanceSessions, openAttendanceSession, closeAttendanceSession, checkInAttendance,
 
   // Library Resources
-  getLibraryResources, saveLibraryResources, addLibraryResource, updateLibraryResource, deleteLibraryResource,
+  getLibraryResources, saveLibraryResources, addLibraryResource, updateLibraryResource, deleteLibraryResource, downloadLibraryResource,
 
   // Payments
   getPayments, savePayments, addPayment, updatePayment, deletePayment,
+  getManualPayments, submitManualPayment, getManualPaymentReviewQueue,
+  approveManualPayment, rejectManualPayment, fetchManualPaymentReceipt,
+  downloadManualPaymentReceipt,
+  getRegistrationSlips, createRegistrationSlips, sendRegistrationSlipToStudent,
+  submitRegistrationSlipToRegistrar, approveRegistrationSlip,
+  rejectRegistrationSlip, setSemesterRegistrationLock,
 
   // Scholarships
   getScholarships, saveScholarships, addScholarship, updateScholarship, deleteScholarship,

@@ -1,6 +1,6 @@
 import { useState, useEffect, FormEvent } from "react";
 import type { User, PaymentTransaction, Scholarship } from "../types";
-import { CampusDatabase } from "../services/api";
+import { CampusDatabase, type ManualPayment } from "../services/api";
 import { UniversityTopBar, AcademicFooter, UniversitySeal } from "./UniversityHeader";
 import {
   CreditCard,
@@ -37,6 +37,19 @@ export function FinanceOfficerDashboard({ user, onLogout }: FinanceOfficerDashbo
   const [payments, setPayments] = useState<PaymentTransaction[]>([]);
   const [scholarships, setScholarships] = useState<Scholarship[]>([]);
   const [students, setStudents] = useState<User[]>([]);
+  const [manualPayments, setManualPayments] = useState<ManualPayment[]>([]);
+  const [manualPaymentQueueLoading, setManualPaymentQueueLoading] = useState(false);
+  const [manualPaymentStatusFilter, setManualPaymentStatusFilter] = useState("ALL");
+  const [manualPaymentSearch, setManualPaymentSearch] = useState("");
+  const [manualPaymentActionId, setManualPaymentActionId] = useState<string | null>(null);
+  const [rejectingManualPayment, setRejectingManualPayment] = useState<ManualPayment | null>(null);
+  const [manualPaymentRejectionReason, setManualPaymentRejectionReason] = useState("");
+  const [manualReceiptLoadingId, setManualReceiptLoadingId] = useState<string | null>(null);
+  const [manualReceiptPreview, setManualReceiptPreview] = useState<{
+    url: string;
+    filename: string;
+    isImage: boolean;
+  } | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedMethodFilter, setSelectedMethodFilter] = useState<string>("ALL");
   const [selectedStatusFilter, setSelectedStatusFilter] = useState<string>("ALL");
@@ -56,6 +69,7 @@ export function FinanceOfficerDashboard({ user, onLogout }: FinanceOfficerDashbo
 
   useEffect(() => {
     loadData();
+    void loadManualPaymentQueue();
   }, []);
 
   const loadData = async () => {
@@ -81,6 +95,120 @@ export function FinanceOfficerDashboard({ user, onLogout }: FinanceOfficerDashbo
       setLoading(false);
     }
   };
+
+  const loadManualPaymentQueue = async () => {
+    setManualPaymentQueueLoading(true);
+    try {
+      const manualPaymentData = await CampusDatabase.getManualPaymentReviewQueue();
+      setManualPayments(Array.isArray(manualPaymentData) ? manualPaymentData : []);
+    } catch (error: any) {
+      console.error("Failed to load manual payment review queue:", error);
+      alert(
+        "Failed to load manual payment review queue: " +
+          (error?.response?.data
+            ? JSON.stringify(error.response.data)
+            : error?.message || "Unknown error")
+      );
+    } finally {
+      setManualPaymentQueueLoading(false);
+    }
+  };
+
+  const handleApproveManualPayment = async (payment: ManualPayment) => {
+    setManualPaymentActionId(payment.id);
+    try {
+      const updatedPayment = await CampusDatabase.approveManualPayment(payment.id);
+      setManualPayments((previous) =>
+        previous.map((item) => item.id === updatedPayment.id ? updatedPayment : item)
+      );
+      if (payment.feeType === "Course Fee" || payment.feeType === "Due Date Fee") {
+        setStudents((previous) =>
+          previous.map((student) =>
+            String(student.id).replace(/^U_/, "") === payment.studentPk
+              ? {
+                  ...student,
+                  outstandingFees: Math.max(
+                    0,
+                    (student.outstandingFees || 0) - Number(payment.amount)
+                  ),
+                }
+              : student
+          )
+        );
+      }
+    } catch (error: any) {
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      alert("Failed to approve manual payment: " + detail);
+    } finally {
+      setManualPaymentActionId(null);
+    }
+  };
+
+  const handleRejectManualPayment = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!rejectingManualPayment || !manualPaymentRejectionReason.trim()) return;
+
+    setManualPaymentActionId(rejectingManualPayment.id);
+    try {
+      const updatedPayment = await CampusDatabase.rejectManualPayment(
+        rejectingManualPayment.id,
+        manualPaymentRejectionReason.trim()
+      );
+      setManualPayments((previous) =>
+        previous.map((item) => item.id === updatedPayment.id ? updatedPayment : item)
+      );
+      setRejectingManualPayment(null);
+      setManualPaymentRejectionReason("");
+    } catch (error: any) {
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      alert("Failed to reject manual payment: " + detail);
+    } finally {
+      setManualPaymentActionId(null);
+    }
+  };
+
+  const handlePreviewManualPaymentReceipt = async (payment: ManualPayment) => {
+    setManualReceiptLoadingId(payment.id);
+    try {
+      const { blob, filename } = await CampusDatabase.fetchManualPaymentReceipt(payment.id);
+      const url = URL.createObjectURL(blob);
+      setManualReceiptPreview({
+        url,
+        filename,
+        isImage: /\.(jpe?g|png|webp)$/i.test(filename),
+      });
+    } catch (error: any) {
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      alert("Failed to open receipt: " + detail);
+    } finally {
+      setManualReceiptLoadingId(null);
+    }
+  };
+
+  const handleDownloadManualPaymentReceipt = async (payment: ManualPayment) => {
+    setManualReceiptLoadingId(payment.id);
+    try {
+      await CampusDatabase.downloadManualPaymentReceipt(payment.id);
+    } catch (error: any) {
+      const detail = error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error";
+      alert("Failed to download receipt: " + detail);
+    } finally {
+      setManualReceiptLoadingId(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!manualReceiptPreview) return;
+    return () => URL.revokeObjectURL(manualReceiptPreview.url);
+  }, [manualReceiptPreview]);
 
   const handleVerifyPayment = async (paymentId: string) => {
     const receiptNum = "MAU-REC-" + Math.floor(Math.random() * 90000 + 10000);
@@ -297,6 +425,19 @@ export function FinanceOfficerDashboard({ user, onLogout }: FinanceOfficerDashbo
       })
     : [];
 
+  const filteredManualPayments = manualPayments.filter((payment) => {
+    const query = manualPaymentSearch.trim().toLowerCase();
+    const matchesStatus =
+      manualPaymentStatusFilter === "ALL" || payment.status === manualPaymentStatusFilter;
+    const matchesSearch =
+      !query ||
+      payment.studentName.toLowerCase().includes(query) ||
+      payment.studentId.toLowerCase().includes(query) ||
+      payment.feeType.toLowerCase().includes(query) ||
+      payment.transactionReference.toLowerCase().includes(query);
+    return matchesStatus && matchesSearch;
+  });
+
   const totalVerified = payments
     .filter((p) => p.status === "VERIFIED")
     .reduce((sum, p) => sum + (p.amount || 0), 0);
@@ -454,6 +595,157 @@ export function FinanceOfficerDashboard({ user, onLogout }: FinanceOfficerDashbo
                   </div>
                 </div>
               </div>
+
+              <section className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
+                <div className="p-4 sm:p-5 border-b border-slate-100 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-lg font-display font-bold text-slate-900">
+                        Manual Payment Review Queue
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        {filteredManualPayments.length} of {manualPayments.length} submissions
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadManualPaymentQueue()}
+                      disabled={manualPaymentQueueLoading}
+                      className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-wait disabled:opacity-50"
+                    >
+                      {manualPaymentQueueLoading ? "Refreshing…" : "Refresh queue"}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <label className="sr-only" htmlFor="manual-payment-review-search">
+                      Search manual payment submissions
+                    </label>
+                    <input
+                      id="manual-payment-review-search"
+                      type="search"
+                      value={manualPaymentSearch}
+                      onChange={(event) => setManualPaymentSearch(event.target.value)}
+                      placeholder="Search student, fee type, or transaction reference"
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-primary/30"
+                    />
+                    <label className="sr-only" htmlFor="manual-payment-status-filter">
+                      Filter manual payments by status
+                    </label>
+                    <select
+                      id="manual-payment-status-filter"
+                      value={manualPaymentStatusFilter}
+                      onChange={(event) => setManualPaymentStatusFilter(event.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-primary/30"
+                    >
+                      <option value="ALL">All statuses</option>
+                      <option value="Pending">Pending</option>
+                      <option value="Approved">Approved</option>
+                      <option value="Rejected">Rejected</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[980px] text-left text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-mono uppercase tracking-wider text-slate-500">
+                        <th className="p-3">Student</th>
+                        <th className="p-3">Fee type</th>
+                        <th className="p-3">Reference</th>
+                        <th className="p-3">Amount</th>
+                        <th className="p-3">Submitted</th>
+                        <th className="p-3">Status</th>
+                        <th className="p-3 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {manualPaymentQueueLoading && (
+                        <tr>
+                          <td colSpan={7} className="p-8 text-center text-slate-500" role="status">
+                            Loading manual payment submissions…
+                          </td>
+                        </tr>
+                      )}
+                      {!manualPaymentQueueLoading && filteredManualPayments.length === 0 && (
+                        <tr>
+                          <td colSpan={7} className="p-8 text-center text-slate-500">
+                            No manual payment submissions match these filters.
+                          </td>
+                        </tr>
+                      )}
+                      {!manualPaymentQueueLoading && filteredManualPayments.map((payment) => (
+                        <tr key={payment.id} className="hover:bg-slate-50/60">
+                          <td className="p-3">
+                            <span className="block font-semibold text-slate-900">{payment.studentName}</span>
+                            <span className="text-[10px] text-slate-500">{payment.studentId || payment.studentPk}</span>
+                          </td>
+                          <td className="p-3">{payment.feeType}</td>
+                          <td className="p-3 font-mono">{payment.transactionReference}</td>
+                          <td className="p-3 font-mono font-semibold">{Number(payment.amount).toLocaleString()} ETB</td>
+                          <td className="p-3 text-slate-500">
+                            {new Date(payment.createdAt).toLocaleString()}
+                          </td>
+                          <td className="p-3">
+                            <span
+                              className={`inline-flex rounded-full border px-2 py-1 text-[10px] font-semibold ${
+                                payment.status === "Approved"
+                                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                  : payment.status === "Rejected"
+                                  ? "border-rose-200 bg-rose-50 text-rose-700"
+                                  : "border-amber-200 bg-amber-50 text-amber-700"
+                              }`}
+                            >
+                              {payment.status}
+                            </span>
+                          </td>
+                          <td className="p-3 text-right">
+                            <div className="inline-flex flex-wrap justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handlePreviewManualPaymentReceipt(payment)}
+                                disabled={manualReceiptLoadingId === payment.id}
+                                className="rounded-md border border-slate-200 px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                              >
+                                {manualReceiptLoadingId === payment.id ? "Opening…" : "Preview"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDownloadManualPaymentReceipt(payment)}
+                                disabled={manualReceiptLoadingId === payment.id}
+                                className="rounded-md border border-slate-200 px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                              >
+                                Download
+                              </button>
+                              {payment.status === "Pending" && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleApproveManualPayment(payment)}
+                                    disabled={manualPaymentActionId === payment.id}
+                                    className="rounded-md bg-emerald-600 px-2.5 py-1.5 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                                  >
+                                    Approve
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRejectingManualPayment(payment);
+                                      setManualPaymentRejectionReason("");
+                                    }}
+                                    disabled={manualPaymentActionId === payment.id}
+                                    className="rounded-md bg-rose-600 px-2.5 py-1.5 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                                  >
+                                    Reject
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
 
               {/* TOOLBAR */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1089,6 +1381,86 @@ export function FinanceOfficerDashboard({ user, onLogout }: FinanceOfficerDashbo
           )}
         </main>
       </div>
+
+      {rejectingManualPayment && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/60 p-4" role="dialog" aria-modal="true" aria-labelledby="manual-payment-reject-title">
+          <form
+            onSubmit={handleRejectManualPayment}
+            className="w-full max-w-lg rounded-2xl bg-white p-5 sm:p-6 shadow-2xl space-y-4"
+          >
+            <div>
+              <h2 id="manual-payment-reject-title" className="font-display text-lg font-bold text-slate-900">
+                Reject manual payment
+              </h2>
+              <p className="mt-1 text-xs text-slate-500">
+                Add a clear reason for {rejectingManualPayment.studentName}'s {rejectingManualPayment.feeType} submission.
+              </p>
+            </div>
+            <label htmlFor="manual-payment-rejection-reason" className="block text-xs font-semibold text-slate-700">
+              Rejection reason
+            </label>
+            <textarea
+              id="manual-payment-rejection-reason"
+              required
+              minLength={1}
+              rows={4}
+              value={manualPaymentRejectionReason}
+              onChange={(event) => setManualPaymentRejectionReason(event.target.value)}
+              className="w-full resize-y rounded-lg border border-slate-200 p-3 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/30"
+              placeholder="Explain what needs to be corrected."
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRejectingManualPayment(null)}
+                disabled={manualPaymentActionId === rejectingManualPayment.id}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!manualPaymentRejectionReason.trim() || manualPaymentActionId === rejectingManualPayment.id}
+                className="rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {manualPaymentActionId === rejectingManualPayment.id ? "Rejecting…" : "Reject payment"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {manualReceiptPreview && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/70 p-3 sm:p-6" role="dialog" aria-modal="true" aria-label="Manual payment receipt preview">
+          <div className="flex max-h-[95vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
+              <h2 className="truncate text-sm font-semibold text-slate-900">{manualReceiptPreview.filename}</h2>
+              <button
+                type="button"
+                onClick={() => setManualReceiptPreview(null)}
+                className="shrink-0 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Close preview
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-auto bg-slate-100 p-2 sm:p-4">
+              {manualReceiptPreview.isImage ? (
+                <img
+                  src={manualReceiptPreview.url}
+                  alt={`Receipt ${manualReceiptPreview.filename}`}
+                  className="mx-auto max-h-[80vh] max-w-full object-contain"
+                />
+              ) : (
+                <iframe
+                  title={`Receipt ${manualReceiptPreview.filename}`}
+                  src={manualReceiptPreview.url}
+                  className="h-[80vh] w-full rounded-lg bg-white"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* RECEIPT MODAL */}
       <AnimatePresence>

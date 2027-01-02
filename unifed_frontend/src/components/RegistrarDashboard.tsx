@@ -1,6 +1,10 @@
-import { useState, useEffect, useRef } from "react";
-import type { User, Grade, SystemSettings } from "../types";
-import { CampusDatabase } from "../services/api";
+import { useState, useEffect, useRef, useCallback, type FormEvent } from "react";
+import type { User, Course, Grade, SystemSettings, OfficialSemesterGradeReport, OfficialAcademicTranscript } from "../types";
+import {
+  CampusDatabase,
+  type AcademicCalendarEvent,
+  type RegistrationSlip,
+} from "../services/api";
 import { UniversityTopBar, AcademicFooter } from "./UniversityHeader";
 import { SmartClearancePortal } from "./SmartClearancePortal";
 import { SmartCampusAlerts } from "./SmartCampusAlerts";
@@ -38,6 +42,8 @@ import {
   markRead,
   markAllRead,
 } from "../utils/notifications";
+
+const STUDENT_PROGRAM_OPTIONS = ["Regular", "Extension", "Distance", "Remedial"] as const;
 
 /**
  * Small animated count-up used by the hero + stat cards.
@@ -115,12 +121,27 @@ function StatCard({
 
 export function RegistrarDashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
 const [activeTab, setActiveTab] = useState<
-  "overview" | "records" | "grades" | "calendar" | "clearance" | "alerts"
+  "overview" | "records" | "grades" | "calendar" | "clearance" | "alerts" | "registration" | "add_drop"
 >("overview");
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [students, setStudents] = useState<User[]>([]);
+  const [courses, setCourses] = useState<Course[]>([]);
   const [grades, setGrades] = useState<Grade[]>([]);
+  const [enrollmentStudentId, setEnrollmentStudentId] = useState("");
+  const [enrollmentCourseId, setEnrollmentCourseId] = useState("");
+  const [submittingEnrollment, setSubmittingEnrollment] = useState(false);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
+  const [calendarEvents, setCalendarEvents] = useState<AcademicCalendarEvent[]>([]);
+  const [calendarForm, setCalendarForm] = useState({
+    title: "",
+    eventType: "SEMESTER",
+    startDate: "",
+    endDate: "",
+    academicYear: String(user.academicYear || new Date().getFullYear()),
+    semester: String(user.semester === 2 ? 2 : 1),
+  });
+  const [editingCalendarEventId, setEditingCalendarEventId] = useState<string | null>(null);
+  const [submittingCalendarEvent, setSubmittingCalendarEvent] = useState(false);
 const [searchQuery, setSearchQuery] = useState("");
 const searchInputRef = useRef<HTMLInputElement>(null);
 const [currentPage, setCurrentPage] = useState(1);
@@ -136,6 +157,157 @@ const [bulkBusy, setBulkBusy] = useState(false);
 const [studentsPerPage, setStudentsPerPage] = useState(10);
 const [jumpToPage, setJumpToPage] = useState("");
 const [editingStudent, setEditingStudent] = useState<User | null>(null);
+const [registrationSlips, setRegistrationSlips] = useState<RegistrationSlip[]>([]);
+const [rejectingRegistrationSlip, setRejectingRegistrationSlip] = useState<RegistrationSlip | null>(null);
+const [registrationRejectionReason, setRegistrationRejectionReason] = useState("");
+const [processingRegistrationSlipId, setProcessingRegistrationSlipId] = useState<string | null>(null);
+const [officialStudentId, setOfficialStudentId] = useState("");
+const [officialAcademicYear, setOfficialAcademicYear] = useState(String(new Date().getFullYear()));
+const [officialSemester, setOfficialSemester] = useState("1");
+const [officialReportMode, setOfficialReportMode] = useState<"semester" | "transcript">("semester");
+const [officialSemesterReport, setOfficialSemesterReport] = useState<OfficialSemesterGradeReport | null>(null);
+const [officialTranscriptReport, setOfficialTranscriptReport] = useState<OfficialAcademicTranscript | null>(null);
+const [loadingOfficialReport, setLoadingOfficialReport] = useState(false);
+const [officialReportError, setOfficialReportError] = useState<string | null>(null);
+
+const refreshRegistrationSlips = useCallback(async () => {
+  try {
+    setRegistrationSlips(await CampusDatabase.getRegistrationSlips());
+  } catch (error: any) {
+    console.error("Could not load registration slip queue:", error);
+    toast.error("Couldn't load registration slip queue", {
+      description: error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error",
+    });
+  }
+}, []);
+
+useEffect(() => {
+  void refreshRegistrationSlips();
+}, [refreshRegistrationSlips]);
+
+useEffect(() => {
+  if (activeTab === "registration") void refreshRegistrationSlips();
+}, [activeTab, refreshRegistrationSlips]);
+
+const approveSlip = async (slip: RegistrationSlip) => {
+  setProcessingRegistrationSlipId(slip.id);
+  try {
+    const updated = await CampusDatabase.approveRegistrationSlip(slip.id);
+    setRegistrationSlips((current) => current.map((item) => item.id === updated.id ? updated : item));
+    toast.success("Registration slip approved.");
+  } catch (error: any) {
+    console.error("Could not approve registration slip:", error);
+    toast.error("Couldn't approve registration slip", {
+      description: error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error",
+    });
+  } finally {
+    setProcessingRegistrationSlipId(null);
+  }
+};
+
+const loadOfficialRecord = async () => {
+  if (!officialStudentId) {
+    setOfficialReportError("Select a student to view their official academic record.");
+    return;
+  }
+  const academicYear = Number(officialAcademicYear);
+  if (!Number.isInteger(academicYear) || academicYear < 1) {
+    setOfficialReportError("Enter a valid academic year.");
+    return;
+  }
+  setLoadingOfficialReport(true);
+  setOfficialReportError(null);
+  try {
+    if (officialReportMode === "semester") {
+      setOfficialSemesterReport(await CampusDatabase.getOfficialSemesterGradeReport({
+        studentId: officialStudentId,
+        academicYear,
+        semester: Number(officialSemester),
+      }));
+      setOfficialTranscriptReport(null);
+    } else {
+      setOfficialTranscriptReport(await CampusDatabase.getOfficialAcademicTranscript({
+        studentId: officialStudentId,
+        academicYear,
+      }));
+      setOfficialSemesterReport(null);
+    }
+  } catch (error: any) {
+    setOfficialReportError(
+      error?.response?.data?.detail
+      || error?.response?.data?.academic_year
+      || error?.message
+      || "Could not load the official academic record.",
+    );
+    setOfficialSemesterReport(null);
+    setOfficialTranscriptReport(null);
+  } finally {
+    setLoadingOfficialReport(false);
+  }
+};
+
+const printOfficialRecord = async () => {
+  const academicYear = Number(officialAcademicYear);
+  try {
+    if (officialReportMode === "semester" && officialSemesterReport?.signature) {
+      await CampusDatabase.auditOfficialSemesterReportExport({
+        studentId: officialStudentId,
+        academicYear,
+        semester: Number(officialSemester),
+      });
+    } else if (officialReportMode === "transcript" && officialTranscriptReport?.signature) {
+      await CampusDatabase.auditOfficialTranscriptExport({
+        studentId: officialStudentId,
+        academicYear,
+      });
+    } else {
+      setOfficialReportError("The record is locked and cannot be exported.");
+      return;
+    }
+    document.body.classList.add("print-official-registrar-record");
+    window.addEventListener("afterprint", () => {
+      document.body.classList.remove("print-official-registrar-record");
+    }, { once: true });
+    window.print();
+    document.body.classList.remove("print-official-registrar-record");
+  } catch (error: any) {
+    setOfficialReportError(
+      error?.response?.data?.reason
+      || error?.response?.data?.detail
+      || error?.message
+      || "Could not audit the report export.",
+    );
+  }
+};
+
+const rejectSlip = async (event: FormEvent<HTMLFormElement>) => {
+  event.preventDefault();
+  if (!rejectingRegistrationSlip || !registrationRejectionReason.trim()) return;
+  setProcessingRegistrationSlipId(rejectingRegistrationSlip.id);
+  try {
+    const updated = await CampusDatabase.rejectRegistrationSlip(
+      rejectingRegistrationSlip.id,
+      registrationRejectionReason.trim(),
+    );
+    setRegistrationSlips((current) => current.map((item) => item.id === updated.id ? updated : item));
+    setRejectingRegistrationSlip(null);
+    setRegistrationRejectionReason("");
+    toast.success("Registration slip rejected with feedback.");
+  } catch (error: any) {
+    console.error("Could not reject registration slip:", error);
+    toast.error("Couldn't reject registration slip", {
+      description: error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error",
+    });
+  } finally {
+    setProcessingRegistrationSlipId(null);
+  }
+};
 const [saving, setSaving] = useState(false);
 const [deletingStudent, setDeletingStudent] = useState<User | null>(null);
 const [deleteConfirmText, setDeleteConfirmText] = useState("");
@@ -177,17 +349,20 @@ const loadData = async () => {
   setLoading(true);
   setLoadError(null);
   try {
-    const [usersData, gradesData, settingsData] = await Promise.all([
+    const [usersData, gradesData, settingsData, coursesData] = await Promise.all([
       CampusDatabase.getUsers(),
       CampusDatabase.getGrades(),
       CampusDatabase.getSettings().catch(() => null),
+      CampusDatabase.getCourses(),
     ]);
 
     setStudents(
       Array.isArray(usersData) ? usersData.filter((u) => u.role === "STUDENT") : []
     );
     setGrades(Array.isArray(gradesData) ? gradesData : []);
+    setCourses(Array.isArray(coursesData) ? coursesData : []);
     setSettings(settingsData || null);
+    void refreshCalendarEvents();
     setLastUpdated(new Date());
   } catch (error: any) {
     console.error("Failed to load registrar data:", error);
@@ -196,6 +371,153 @@ const loadData = async () => {
     // if this is a refresh, keep showing last-known-good data.
   } finally {
     setLoading(false);
+  }
+};
+
+const addEnrollment = async (event: FormEvent<HTMLFormElement>) => {
+  event.preventDefault();
+  if (!enrollmentStudentId || !enrollmentCourseId) return;
+  setSubmittingEnrollment(true);
+  try {
+    const enrollment = await CampusDatabase.addRegistrarEnrollment({
+      studentId: enrollmentStudentId,
+      courseId: enrollmentCourseId,
+    });
+    setGrades((current) => [...current, enrollment]);
+    setCourses((current) => current.map((course) =>
+      course.id === enrollmentCourseId
+        ? { ...course, enrolledStudentsCount: course.enrolledStudentsCount + 1 }
+        : course
+    ));
+    setEnrollmentStudentId("");
+    setEnrollmentCourseId("");
+    toast.success("Student added to course", {
+      description: "The Student, Instructor, and Department Head were notified.",
+    });
+  } catch (error: any) {
+    toast.error("Could not add student to course", {
+      description: error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error",
+    });
+  } finally {
+    setSubmittingEnrollment(false);
+  }
+};
+
+const dropEnrollment = async (enrollment: Grade) => {
+  try {
+    await CampusDatabase.dropRegistrarEnrollment({
+      studentId: enrollment.studentId,
+      courseId: enrollment.courseId,
+    });
+    setGrades((current) => current.filter((item) => item.id !== enrollment.id));
+    setCourses((current) => current.map((course) =>
+      course.id === enrollment.courseId
+        ? { ...course, enrolledStudentsCount: Math.max(0, course.enrolledStudentsCount - 1) }
+        : course
+    ));
+    toast.success("Student dropped from course", {
+      description: "The Student, Instructor, and Department Head were notified.",
+    });
+  } catch (error: any) {
+    toast.error("Could not drop student from course", {
+      description: error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error",
+    });
+  }
+};
+
+const refreshCalendarEvents = async () => {
+  try {
+    setCalendarEvents(await CampusDatabase.getAcademicCalendarEvents());
+  } catch (error: any) {
+    console.error("Could not load academic calendar events:", error);
+    toast.error("Couldn't load academic calendar events", {
+      description: error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error",
+    });
+  }
+};
+
+const resetCalendarForm = () => {
+  setCalendarForm({
+    title: "",
+    eventType: "SEMESTER",
+    startDate: "",
+    endDate: "",
+    academicYear: String(user.academicYear || new Date().getFullYear()),
+    semester: String(user.semester === 2 ? 2 : 1),
+  });
+  setEditingCalendarEventId(null);
+};
+
+const submitCalendarEvent = async (event: FormEvent<HTMLFormElement>) => {
+  event.preventDefault();
+  setSubmittingCalendarEvent(true);
+  const toastId = toast.loading("Submitting calendar event…");
+  try {
+    const payload = {
+      title: calendarForm.title.trim(),
+      eventType: calendarForm.eventType,
+      startDate: calendarForm.startDate,
+      endDate: calendarForm.endDate,
+      academicYear: Number(calendarForm.academicYear),
+      semester: Number(calendarForm.semester),
+    };
+    const saved = editingCalendarEventId
+      ? await CampusDatabase.updateAcademicCalendarEvent(editingCalendarEventId, payload)
+      : await CampusDatabase.createAcademicCalendarEvent(payload);
+    const published = saved.isPublished
+      ? saved
+      : await CampusDatabase.broadcastAcademicCalendarEvent(saved.id);
+    setCalendarEvents((current) => [
+      published,
+      ...current.filter((item) => item.id !== published.id),
+    ].sort((a, b) => a.startDate.localeCompare(b.startDate)));
+    resetCalendarForm();
+    toast.success("Calendar event submitted and broadcast", { id: toastId });
+  } catch (error: any) {
+    console.error("Could not submit calendar event:", error);
+    toast.error("Couldn't submit calendar event", {
+      id: toastId,
+      description: error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error",
+    });
+  } finally {
+    setSubmittingCalendarEvent(false);
+  }
+};
+
+const editCalendarEvent = (event: AcademicCalendarEvent) => {
+  setCalendarForm({
+    title: event.title,
+    eventType: event.eventType,
+    startDate: event.startDate,
+    endDate: event.endDate,
+    academicYear: String(event.academicYear),
+    semester: String(event.semester),
+  });
+  setEditingCalendarEventId(event.id);
+};
+
+const removeCalendarEvent = async (event: AcademicCalendarEvent) => {
+  if (!window.confirm(`Delete "${event.title}" and its bulletin announcements?`)) return;
+  try {
+    await CampusDatabase.deleteAcademicCalendarEvent(event.id);
+    setCalendarEvents((current) => current.filter((item) => item.id !== event.id));
+    if (editingCalendarEventId === event.id) resetCalendarForm();
+    toast.success("Calendar event deleted");
+  } catch (error: any) {
+    console.error("Could not delete calendar event:", error);
+    toast.error("Couldn't delete calendar event", {
+      description: error?.response?.data
+        ? JSON.stringify(error.response.data)
+        : error?.message || "Unknown error",
+    });
   }
 };
 
@@ -327,6 +649,13 @@ const loadData = async () => {
       toast.error("Student ID is required");
       return;
     }
+    const selectedProgram = STUDENT_PROGRAM_OPTIONS.find(
+      (program) => program === newStudentDraft.program
+    );
+    if (!selectedProgram) {
+      toast.error("Select a program");
+      return;
+    }
 
     setSaving(true);
     const tId = toast.loading("Creating student record…");
@@ -349,7 +678,7 @@ const loadData = async () => {
         password: tempPassword,
         role: "STUDENT",
         student_id: newStudentDraft.studentId.trim(),
-        program: newStudentDraft.program || null,
+        program: selectedProgram,
         academic_year: newStudentDraft.academicYear ?? null,
         semester: newStudentDraft.semester ?? null,
         outstanding_fees: newStudentDraft.outstandingFees ?? 0,
@@ -587,6 +916,9 @@ const filteredStudents = Array.isArray(students)
   const studentsWithFees = students.filter((s) => (s.outstandingFees ?? 0) > 0).length;
   const pendingGrades = grades.filter((g) => g.status === "SUBMITTED").length;
   const approvedGrades = grades.filter((g) => g.status === "APPROVED").length;
+  const finalizedGrades = grades.filter(
+    (g) => g.status === "SUBMITTED" || g.status === "APPROVED"
+  );
 
   // animated hero + stat-card values (run once on first load)
   const animTotal = useCountUp(totalStudents);
@@ -597,7 +929,7 @@ const filteredStudents = Array.isArray(students)
   // ── Grades grouped by course (for the grades tab) ─────────────
   const gradeGroups = (() => {
     const map = new Map<string, Grade[]>();
-    for (const g of grades) {
+    for (const g of finalizedGrades) {
       const key = g.courseCode || "—";
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(g);
@@ -676,9 +1008,14 @@ const navItems = [
   { id: "records", label: "Student Records", shortLabel: "Records", Icon: Users },
   { id: "grades", label: "Verify Instructor Grades", shortLabel: "Grades", Icon: FileText },
   { id: "calendar", label: "Academic Calendar", shortLabel: "Calendar", Icon: Calendar },
+  { id: "registration", label: "Registration Slip", shortLabel: "Registration", Icon: FileText },
+  { id: "add_drop", label: "Add & Drop Management", shortLabel: "Add & Drop", Icon: GraduationCap },
   { id: "clearance", label: "Digital Clearance", shortLabel: "Clearance", Icon: ShieldCheck },
   { id: "alerts", label: "Broadcast Circulars", shortLabel: "Alerts", Icon: Radio },
 ] as const;
+const registrationBadge = registrationSlips.filter(
+  (slip) => slip.status === "submitted_to_registrar"
+).length;
 
   const goToTab = (id: string) => {
     setActiveTab(id as any);
@@ -792,6 +1129,9 @@ const navItems = [
                   >
                     <Icon className="w-4 h-4 text-amber-400" />
                     <span>{label}</span>
+                    {id === "registration" && registrationBadge > 0 && (
+                      <span className="ml-auto min-w-5 rounded-full bg-rose-500 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">{registrationBadge}</span>
+                    )}
                   </button>
                 ))}
               </nav>
@@ -814,6 +1154,9 @@ const navItems = [
           >
             <Icon className={`w-3.5 h-3.5 ${activeTab === id ? "text-amber-300" : "text-amber-400/80"}`} />
             <span>{shortLabel}</span>
+            {id === "registration" && registrationBadge > 0 && (
+              <span className="rounded-full bg-rose-500 px-1.5 text-[9px] font-bold text-white">{registrationBadge}</span>
+            )}
           </button>
         ))}
       </div>
@@ -852,6 +1195,9 @@ const navItems = [
                   }`}
                 />
                 <span>{label}</span>
+                {id === "registration" && registrationBadge > 0 && (
+                  <span className="ml-auto rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white">{registrationBadge}</span>
+                )}
               </button>
             ))}
           </nav>
@@ -1831,13 +2177,29 @@ const navItems = [
                               <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                                 Program
                               </label>
-                              <input
-                                type="text"
-                                className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
-                                value={current.program || ""}
-                                onChange={(e) => setCurrent({ program: e.target.value })}
-                                placeholder="Software Engineering"
-                              />
+                              {isCreating ? (
+                                <select
+                                  required
+                                  className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
+                                  value={current.program || ""}
+                                  onChange={(e) => setCurrent({ program: e.target.value })}
+                                >
+                                  <option value="">Select a program</option>
+                                  {STUDENT_PROGRAM_OPTIONS.map((program) => (
+                                    <option key={program} value={program}>
+                                      {program}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <input
+                                  type="text"
+                                  className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
+                                  value={current.program || ""}
+                                  onChange={(e) => setCurrent({ program: e.target.value })}
+                                  placeholder="Software Engineering"
+                                />
+                              )}
                             </div>
                             <div>
                               <label className="block text-[11px] font-semibold text-slate-600 mb-1">
@@ -1871,23 +2233,25 @@ const navItems = [
                                 placeholder="2"
                               />
                             </div>
-                            <div className="sm:col-span-2">
-                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                                CGPA (0.00 – 4.00)
-                              </label>
-                              <input
-                                type="number"
-                                step="0.01"
-                                min={0}
-                                max={4}
-                                className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-900 font-mono placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
-                                value={current.cgpa ?? ""}
-                                onChange={(e) =>
-                                  setCurrent({ cgpa: parseFloat(e.target.value) || undefined })
-                                }
-                                placeholder="3.50"
-                              />
-                            </div>
+                            {!isCreating && (
+                              <div className="sm:col-span-2">
+                                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                                  CGPA (0.00 – 4.00)
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min={0}
+                                  max={4}
+                                  className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-900 font-mono placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
+                                  value={current.cgpa ?? ""}
+                                  onChange={(e) =>
+                                    setCurrent({ cgpa: parseFloat(e.target.value) || undefined })
+                                  }
+                                  placeholder="3.50"
+                                />
+                              </div>
+                            )}
                           </div>
                         </section>
 
@@ -2175,6 +2539,110 @@ const navItems = [
                 </p>
               </div>
 
+              <section className="official-registrar-record rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
+                <style>{`
+                  @media print {
+                    body.print-official-registrar-record * { visibility: hidden !important; }
+                    body.print-official-registrar-record .official-registrar-record,
+                    body.print-official-registrar-record .official-registrar-record * { visibility: visible !important; }
+                    body.print-official-registrar-record .official-registrar-record {
+                      position: absolute; inset: 0; width: 100%; padding: 1.5rem; background: white;
+                    }
+                  }
+                `}</style>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="font-display text-xl font-bold text-slate-900">Official Academic Record</h3>
+                    <p className="mt-1 text-xs text-slate-500">Check semester release status or the two-semester transcript lock.</p>
+                  </div>
+                  <button type="button" onClick={() => void printOfficialRecord()}
+                    disabled={!(officialSemesterReport || officialTranscriptReport) || Boolean(officialSemesterReport?.locked ?? officialTranscriptReport?.locked)}
+                    className="print:hidden rounded-lg border border-slate-300 px-3 py-2 text-xs font-bold text-slate-700 disabled:opacity-50">
+                    Print signed report
+                  </button>
+                </div>
+                <div className="print:hidden grid grid-cols-1 gap-3 md:grid-cols-4">
+                  <label className="text-xs font-semibold text-slate-600">
+                    Student
+                    <select value={officialStudentId} onChange={(event) => {
+                      const selected = students.find((student) => student.id === event.target.value);
+                      setOfficialStudentId(event.target.value);
+                      if (selected?.academicYear) setOfficialAcademicYear(String(selected.academicYear));
+                    }} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-normal">
+                      <option value="">Select a student</option>
+                      {students.map((student) => (
+                        <option key={student.id} value={student.id}>{student.fullName} · {student.studentId || student.id}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="text-xs font-semibold text-slate-600">
+                    Report
+                    <select value={officialReportMode} onChange={(event) => {
+                      setOfficialReportMode(event.target.value as "semester" | "transcript");
+                      setOfficialSemesterReport(null);
+                      setOfficialTranscriptReport(null);
+                    }} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-normal">
+                      <option value="semester">Semester grade report</option>
+                      <option value="transcript">Academic-year transcript</option>
+                    </select>
+                  </label>
+                  <label className="text-xs font-semibold text-slate-600">
+                    Academic year
+                    <input type="number" min="1" value={officialAcademicYear}
+                      onChange={(event) => setOfficialAcademicYear(event.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-normal" />
+                  </label>
+                  {officialReportMode === "semester" ? (
+                    <label className="text-xs font-semibold text-slate-600">
+                      Semester
+                      <select value={officialSemester} onChange={(event) => setOfficialSemester(event.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-normal">
+                        <option value="1">Semester 1</option><option value="2">Semester 2</option>
+                      </select>
+                    </label>
+                  ) : <div />}
+                  <button type="button" onClick={() => void loadOfficialRecord()} disabled={loadingOfficialReport}
+                    className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-bold text-white disabled:opacity-50 md:col-span-4">
+                    {loadingOfficialReport ? "Loading…" : "Load official record"}
+                  </button>
+                </div>
+                {officialReportError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{officialReportError}</p>}
+                {(officialSemesterReport?.locked ?? officialTranscriptReport?.locked) && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                    <strong>Official record locked.</strong> {officialSemesterReport?.reason || officialTranscriptReport?.reason}
+                  </div>
+                )}
+                {(officialSemesterReport?.signature || officialTranscriptReport?.signature) && (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 print:border-emerald-600">
+                    <div className="hidden print:block mb-2">
+                      <h4 className="font-bold">Mekdela Amba University · Official Academic Record</h4>
+                      <p>Student: {students.find((student) => student.id === officialStudentId)?.fullName || officialStudentId}</p>
+                      <p>Academic year {officialAcademicYear}{officialReportMode === "semester" ? ` · Semester ${officialSemester}` : " · Full-year transcript"}</p>
+                    </div>
+                    <strong>Digitally signed by {officialSemesterReport?.signature?.registrarName || officialTranscriptReport?.signature?.registrarName}</strong>
+                    <span className="block text-xs">
+                      Active Registrar · {new Date((officialSemesterReport?.signature || officialTranscriptReport?.signature)!.signedAt).toLocaleString()}
+                    </span>
+                  </div>
+                )}
+                {(officialSemesterReport?.grades || officialTranscriptReport?.grades) && (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-100 text-slate-600 uppercase">
+                        <tr><th className="p-2">Course</th><th className="p-2">Student</th><th className="p-2">Grade</th><th className="p-2">Status</th></tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {(officialSemesterReport?.grades ?? officialTranscriptReport?.grades ?? []).map((grade) => (
+                          <tr key={grade.id}><td className="p-2">{grade.courseCode} · {grade.courseTitle}</td>
+                            <td className="p-2">{grade.studentName}</td><td className="p-2">{grade.letterGrade} ({grade.totalGrade}%)</td>
+                            <td className="p-2">{grade.status}</td></tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
               {/* Stat row */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
                 <StatCard
@@ -2191,7 +2659,7 @@ const navItems = [
                 />
                 <StatCard
                   label="Total Records"
-                  value={grades.length}
+                  value={finalizedGrades.length}
                   icon={FileText}
                   tone="gold"
                 />
@@ -2350,7 +2818,6 @@ const navItems = [
             </motion.div>
           )}
 
-          {/* ============ CALENDAR TAB ============ */}
           {activeTab === "calendar" && (
             <motion.div
               key="calendar-tab"
@@ -2367,235 +2834,333 @@ const navItems = [
                   Academic Calendar
                 </h2>
                 <p className="text-sm text-slate-500 mt-1.5">
-                  Semester dates, registration deadlines, and academic periods.
+                  Create, update, and broadcast dates to students, instructors, and department heads.
                 </p>
               </div>
 
-              {!settings ? (
-                <div className="bg-white border border-slate-200/70 rounded-2xl py-20 text-center">
-                  <div className="inline-flex items-center justify-center w-14 h-14 rounded-full bg-slate-50 border border-slate-100 mb-4">
-                    <Calendar className="w-6 h-6 text-slate-400" />
+              <form onSubmit={submitCalendarEvent} className="bg-white border border-slate-200/70 rounded-2xl p-5 sm:p-6 space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <label className="space-y-1.5 text-xs font-semibold text-slate-600">
+                    Event title
+                    <input
+                      required
+                      maxLength={200}
+                      value={calendarForm.title}
+                      onChange={(e) => setCalendarForm((form) => ({ ...form, title: e.target.value }))}
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </label>
+                  <label className="space-y-1.5 text-xs font-semibold text-slate-600">
+                    Event type
+                    <select
+                      value={calendarForm.eventType}
+                      onChange={(e) => setCalendarForm((form) => ({ ...form, eventType: e.target.value }))}
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                    >
+                      <option value="SEMESTER">Semester</option>
+                      <option value="REGISTRATION">Registration</option>
+                      <option value="EXAM">Examination</option>
+                      <option value="HOLIDAY">Holiday</option>
+                      <option value="OTHER">Other</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1.5 text-xs font-semibold text-slate-600">
+                    Start date
+                    <input
+                      required
+                      type="date"
+                      value={calendarForm.startDate}
+                      onChange={(e) => setCalendarForm((form) => ({ ...form, startDate: e.target.value }))}
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </label>
+                  <label className="space-y-1.5 text-xs font-semibold text-slate-600">
+                    End date
+                    <input
+                      required
+                      type="date"
+                      min={calendarForm.startDate || undefined}
+                      value={calendarForm.endDate}
+                      onChange={(e) => setCalendarForm((form) => ({ ...form, endDate: e.target.value }))}
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </label>
+                  <label className="space-y-1.5 text-xs font-semibold text-slate-600">
+                    Academic year
+                    <input
+                      required
+                      min={1}
+                      type="number"
+                      value={calendarForm.academicYear}
+                      onChange={(e) => setCalendarForm((form) => ({ ...form, academicYear: e.target.value }))}
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </label>
+                  <label className="space-y-1.5 text-xs font-semibold text-slate-600">
+                    Semester
+                    <select
+                      value={calendarForm.semester}
+                      onChange={(e) => setCalendarForm((form) => ({ ...form, semester: e.target.value }))}
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                    >
+                      <option value="1">Semester 1</option>
+                      <option value="2">Semester 2</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="submit"
+                    disabled={submittingCalendarEvent}
+                    className="rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
+                  >
+                    {submittingCalendarEvent ? "Submitting…" : "Submit & Broadcast"}
+                  </button>
+                  {editingCalendarEventId && (
+                    <button
+                      type="button"
+                      onClick={resetCalendarForm}
+                      className="rounded-lg border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600"
+                    >
+                      Cancel edit
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              <section className="space-y-3">
+                <h3 className="font-display text-xl text-slate-900">Calendar events</h3>
+                {calendarEvents.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
+                    No academic calendar events have been created.
                   </div>
-                  <h4 className="font-display text-lg text-slate-900">
-                    No academic calendar configured
-                  </h4>
-                  <p className="text-sm text-slate-500 mt-1.5 max-w-sm mx-auto leading-relaxed">
-                    Create a SystemSettings record in the Django admin to define
-                    semester dates. The timeline will appear here.
-                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {calendarEvents.map((event) => (
+                      <article key={event.id} className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4">
+                        <div>
+                          <h4 className="font-semibold text-slate-900">{event.title}</h4>
+                          <p className="mt-1 text-xs text-slate-500">
+                            {event.eventType.replaceAll("_", " ")} · {new Date(`${event.startDate}T00:00:00`).toLocaleDateString()} – {new Date(`${event.endDate}T00:00:00`).toLocaleDateString()} · Year {event.academicYear}, Semester {event.semester}
+                          </p>
+                          <span className={`mt-2 inline-flex rounded-full px-2.5 py-1 text-[10px] font-bold uppercase ${event.isPublished ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}`}>
+                            {event.isPublished ? "Published" : "Draft"}
+                          </span>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => editCalendarEvent(event)}
+                            className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50"
+                            aria-label={`Edit ${event.title}`}
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void removeCalendarEvent(event)}
+                            className="rounded-lg border border-red-100 p-2 text-red-600 hover:bg-red-50"
+                            aria-label={`Delete ${event.title}`}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </motion.div>
+          )}
+
+          {activeTab === "add_drop" && (
+            <section className="space-y-5">
+              <div>
+                <h2 className="text-2xl font-display font-bold text-slate-900">Add & Drop Course Enrollment</h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  Update the course enrollment records. Each change notifies the Student, course Instructor, and Department Head.
+                </p>
+              </div>
+
+              <form onSubmit={addEnrollment} className="grid gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm md:grid-cols-[1fr_1fr_auto] md:items-end">
+                <label className="block text-xs font-semibold text-slate-600">
+                  Student
+                  <select
+                    required
+                    value={enrollmentStudentId}
+                    onChange={(event) => setEnrollmentStudentId(event.target.value)}
+                    className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white p-3 text-sm"
+                  >
+                    <option value="">Select a student</option>
+                    {students.map((student) => (
+                      <option key={student.id} value={student.id}>
+                        {student.fullName} · {student.studentId || student.username}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block text-xs font-semibold text-slate-600">
+                  Course
+                  <select
+                    required
+                    value={enrollmentCourseId}
+                    onChange={(event) => setEnrollmentCourseId(event.target.value)}
+                    className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white p-3 text-sm"
+                  >
+                    <option value="">Select a course</option>
+                    {courses.map((course) => (
+                      <option key={course.id} value={course.id}>
+                        {course.courseCode} · {course.courseTitle} ({course.enrolledStudentsCount}/{course.capacity})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="submit"
+                  disabled={submittingEnrollment || !enrollmentStudentId || !enrollmentCourseId}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-primary px-5 py-3 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {submittingEnrollment ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+                  Add student
+                </button>
+              </form>
+
+              <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+                <div className="border-b border-slate-100 px-5 py-4">
+                  <h3 className="font-bold text-slate-900">Current course enrollments</h3>
+                  <p className="mt-1 text-xs text-slate-500">{grades.length} enrollment records</p>
+                </div>
+                {grades.length === 0 ? (
+                  <p className="p-8 text-center text-sm text-slate-500">No course enrollments are available.</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[700px] text-left text-sm">
+                      <thead className="bg-slate-50 text-[10px] uppercase tracking-wider text-slate-500">
+                        <tr>
+                          <th className="px-5 py-3">Student</th>
+                          <th className="px-5 py-3">Course</th>
+                          <th className="px-5 py-3">Semester</th>
+                          <th className="px-5 py-3">Result status</th>
+                          <th className="px-5 py-3 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {grades.map((enrollment) => (
+                          <tr key={enrollment.id}>
+                            <td className="px-5 py-3 font-medium text-slate-800">{enrollment.studentName}</td>
+                            <td className="px-5 py-3">{enrollment.courseCode} · {enrollment.courseTitle}</td>
+                            <td className="px-5 py-3">{enrollment.semester}</td>
+                            <td className="px-5 py-3">{enrollment.status}</td>
+                            <td className="px-5 py-3 text-right">
+                              <button
+                                type="button"
+                                disabled={enrollment.status === "SUBMITTED" || enrollment.status === "APPROVED"}
+                                onClick={() => {
+                                  if (window.confirm(`Drop ${enrollment.studentName} from ${enrollment.courseCode}?`)) {
+                                    void dropEnrollment(enrollment);
+                                  }
+                                }}
+                                className="rounded-lg border border-red-200 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                Drop
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {activeTab === "registration" && (
+            <section className="space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-2xl font-display font-bold text-slate-900">Registration Slip Review</h2>
+                  <p className="mt-1 text-sm text-slate-500">Verify submitted courses and credits, then approve or return with a reason.</p>
+                </div>
+                <button type="button" onClick={() => void refreshRegistrationSlips()}
+                  className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700">
+                  Refresh queue
+                </button>
+              </div>
+              {registrationSlips.filter((slip) => slip.status === "submitted_to_registrar").length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
+                  There are no registration slips awaiting review.
                 </div>
               ) : (
-                (() => {
-                  // ── Build the timeline from settings ──
-                  const s: any = settings;
-                  const startRaw = s.semester_start;
-                  const endRaw = s.semester_end;
-                  const regRaw =
-                    s.registration_deadline ?? s.registrationDeadline;
-
-                  const startDate = startRaw ? new Date(startRaw) : null;
-                  const endDate = endRaw ? new Date(endRaw) : null;
-                  const regDate = regRaw ? new Date(regRaw) : null;
-
-                  const now = new Date();
-
-                  // mid-exam = start + 50% of semester
-                  const midDate =
-                    startDate && endDate
-                      ? new Date(
-                          startDate.getTime() +
-                            (endDate.getTime() - startDate.getTime()) * 0.5
-                        )
-                      : null;
-
-                  // finals = last 3 weeks before end
-                  const finalsDate = endDate
-                    ? new Date(endDate.getTime() - 21 * 24 * 60 * 60 * 1000)
-                    : null;
-
-                  const milestones = [
-                    { label: "Semester Start", date: startDate, key: "start" },
-                    { label: "Add/Drop Deadline", date: regDate, key: "reg" },
-                    { label: "Mid-Exam Period", date: midDate, key: "mid" },
-                    { label: "Final Exams Begin", date: finalsDate, key: "finals" },
-                    { label: "Semester End", date: endDate, key: "end" },
-                  ].filter((m) => m.date !== null) as {
-                    label: string;
-                    date: Date;
-                    key: string;
-                  }[];
-
-                  milestones.sort((a, b) => a.date.getTime() - b.date.getTime());
-
-                  // Current milestone = first not yet passed
-                  const currentIdx = milestones.findIndex(
-                    (m) => m.date.getTime() >= now.getTime()
-                  );
-
-                  // Weeks elapsed
-                  let weekInfo: string | null = null;
-                  if (startDate && endDate) {
-                    const daysElapsed = Math.floor(
-                      (now.getTime() - startDate.getTime()) /
-                        (1000 * 60 * 60 * 24)
-                    );
-                    const totalDays = Math.floor(
-                      (endDate.getTime() - startDate.getTime()) /
-                        (1000 * 60 * 60 * 24)
-                    );
-                    if (daysElapsed >= 0 && daysElapsed <= totalDays) {
-                      const currentWeek = Math.floor(daysElapsed / 7) + 1;
-                      const totalWeeks = Math.round(totalDays / 7);
-                      weekInfo = `Week ${currentWeek} of ${totalWeeks}`;
-                    }
-                  }
-
-                  return (
-                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                      {/* Left: timeline */}
-                      <div className="lg:col-span-2 bg-white border border-slate-200/70 rounded-2xl p-6">
-                        <div className="flex items-start justify-between gap-3 mb-6">
-                          <div>
-                            <h3 className="font-display text-lg text-slate-900">
-                              Semester Timeline
-                            </h3>
-                            {weekInfo && (
-                              <p className="text-xs font-mono text-slate-500 mt-1 tabular-nums">
-                                {weekInfo}
-                              </p>
-                            )}
-                          </div>
+                <div className="space-y-4">
+                  {registrationSlips.filter((slip) => slip.status === "submitted_to_registrar").map((slip) => (
+                    <article key={slip.id} className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 p-4 sm:p-5">
+                        <div>
+                          <h3 className="font-bold text-slate-900">{slip.studentName} · {slip.studentIdentifier || "Student"}</h3>
+                          <p className="mt-1 text-xs text-slate-500">Academic year {slip.academicYear}, Semester {slip.semester} · Sent by {slip.deptHeadName}</p>
                         </div>
-
-                        <div className="relative pl-6 border-l-2 border-slate-100 space-y-7">
-                          {milestones.map((m, idx) => {
-                            const isPast = m.date.getTime() < now.getTime();
-                            const isCurrent = idx === currentIdx;
-                            return (
-                              <div key={m.key} className="relative">
-                                <div
-                                  className={`absolute -left-[7px] top-1 w-3 h-3 rounded-full ring-4 ring-white ${
-                                    isCurrent
-                                      ? "bg-[#c59b27]"
-                                      : isPast
-                                      ? "bg-slate-300"
-                                      : "bg-slate-200"
-                                  }`}
-                                />
-                                <div className="flex items-start justify-between gap-3">
-                                  <div>
-                                    <p className="text-[11px] font-mono uppercase tracking-[0.15em] text-slate-500 tabular-nums">
-                                      {m.date.toLocaleDateString("en-US", {
-                                        month: "short",
-                                        day: "numeric",
-                                        year: "numeric",
-                                      })}
-                                    </p>
-                                    <p className="text-sm font-medium text-slate-900 mt-0.5">
-                                      {m.label}
-                                    </p>
-                                  </div>
-                                  {isCurrent && (
-                                    <span className="text-[10px] font-mono uppercase tracking-wider text-[#a8811f] bg-[#c59b27]/10 border border-[#c59b27]/30 px-2 py-0.5 rounded-full font-semibold">
-                                      Current
-                                    </span>
-                                  )}
-                                  {isPast && !isCurrent && (
-                                    <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
+                        <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-800">Awaiting review</span>
+                      </div>
+                      <div className="divide-y divide-slate-100">
+                        {slip.items.map((item) => (
+                          <div key={`${slip.id}-${item.courseId}`} className="flex items-center justify-between gap-3 px-4 py-3 sm:px-5">
+                            <span className="text-sm font-medium text-slate-800">{item.courseCode} · {item.courseTitle}</span>
+                            <span className="shrink-0 text-sm font-semibold text-slate-700">{item.creditHours} credits</span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 px-4 py-4 sm:px-5">
+                        <span className="text-sm font-bold text-slate-900">Total: {slip.totalCredits} credit hours</span>
+                        <div className="flex gap-2">
+                          <button type="button" disabled={processingRegistrationSlipId === slip.id}
+                            onClick={() => void approveSlip(slip)}
+                            className="rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">
+                            {processingRegistrationSlipId === slip.id ? "Processing..." : "Approve"}
+                          </button>
+                          <button type="button" disabled={processingRegistrationSlipId === slip.id}
+                            onClick={() => { setRejectingRegistrationSlip(slip); setRegistrationRejectionReason(""); }}
+                            className="rounded-xl bg-rose-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">
+                            Reject
+                          </button>
                         </div>
                       </div>
-
-                      {/* Right: key dates + deadline editor */}
-                      <div className="space-y-4">
-                        <div className="bg-white border border-slate-200/70 rounded-2xl p-5">
-                          <h4 className="text-[10px] font-mono uppercase tracking-[0.15em] text-slate-500 font-semibold mb-3">
-                            Key Dates
-                          </h4>
-                          <div className="space-y-3">
-                            <div>
-                              <p className="text-[10px] font-mono text-slate-400 uppercase">
-                                Semester Start
-                              </p>
-                              <p className="text-sm text-slate-900 font-mono tabular-nums">
-                                {startDate
-                                  ? startDate.toLocaleDateString("en-US", {
-                                      month: "short",
-                                      day: "numeric",
-                                      year: "numeric",
-                                    })
-                                  : "Not set"}
-                              </p>
-                            </div>
-                            <div className="border-t border-slate-100 pt-3">
-                              <p className="text-[10px] font-mono text-slate-400 uppercase">
-                                Semester End
-                              </p>
-                              <p className="text-sm text-slate-900 font-mono tabular-nums">
-                                {endDate
-                                  ? endDate.toLocaleDateString("en-US", {
-                                      month: "short",
-                                      day: "numeric",
-                                      year: "numeric",
-                                    })
-                                  : "Not set"}
-                              </p>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="bg-white border border-slate-200/70 rounded-2xl p-5">
-                          <h4 className="text-[10px] font-mono uppercase tracking-[0.15em] text-slate-500 font-semibold mb-3">
-                            Add/Drop Deadline
-                          </h4>
-                          <input
-                            type="date"
-                            className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/5 focus:border-slate-900 transition"
-                            value={regRaw?.slice(0, 10) ?? ""}
-                            onChange={async (e) => {
-                              const newDeadline = e.target.value;
-                              const settingsId = s.id ?? s.settings_id ?? 1;
-                              const tId = toast.loading("Updating calendar…");
-                              try {
-                                const updated: any = await (
-                                  CampusDatabase as any
-                                ).updateSettings(String(settingsId), {
-                                  registration_deadline: newDeadline,
-                                });
-                                setSettings(updated ?? settings);
-                                toast.success("Calendar updated", {
-                                  id: tId,
-                                  description: `Registration deadline set to ${newDeadline || "—"}.`,
-                                  duration: 4000,
-                                });
-                              } catch (err: any) {
-                                const detail =
-                                  err?.message ||
-                                  JSON.stringify(err?.response?.data) ||
-                                  "Unknown error";
-                                toast.error("Couldn't update calendar", {
-                                  id: tId,
-                                  description: detail,
-                                  duration: 8000,
-                                });
-                              }
-                            }}
-                          />
-                          <p className="text-[11px] text-slate-400 mt-2 leading-relaxed">
-                            Changing this updates the timeline milestone and the
-                            registration enforcement for students.
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })()
+                    </article>
+                  ))}
+                </div>
               )}
-            </motion.div>
+              {rejectingRegistrationSlip && (
+                <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/60 p-4" role="dialog" aria-modal="true" aria-labelledby="registration-reject-title">
+                  <form onSubmit={rejectSlip} className="w-full max-w-lg space-y-4 rounded-2xl bg-white p-5 shadow-2xl">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h3 id="registration-reject-title" className="text-lg font-bold text-slate-900">Reject registration slip</h3>
+                        <p className="mt-1 text-sm text-slate-500">A clear reason will be shared with {rejectingRegistrationSlip.studentName}.</p>
+                      </div>
+                      <button type="button" onClick={() => setRejectingRegistrationSlip(null)}
+                        className="rounded-lg p-1 text-slate-500 hover:bg-slate-100" aria-label="Close reject dialog">
+                        <X className="h-5 w-5" />
+                      </button>
+                    </div>
+                    <label className="block text-sm font-semibold text-slate-700">
+                      Rejection reason
+                      <textarea required minLength={1} value={registrationRejectionReason}
+                        onChange={(event) => setRegistrationRejectionReason(event.target.value)}
+                        className="mt-2 min-h-28 w-full rounded-xl border border-slate-200 p-3 font-normal"
+                        placeholder="Explain what needs correction..." />
+                    </label>
+                    <div className="flex justify-end gap-2">
+                      <button type="button" onClick={() => setRejectingRegistrationSlip(null)}
+                        className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700">Cancel</button>
+                      <button type="submit" disabled={!registrationRejectionReason.trim() || processingRegistrationSlipId === rejectingRegistrationSlip.id}
+                        className="rounded-xl bg-rose-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">
+                        {processingRegistrationSlipId === rejectingRegistrationSlip.id ? "Rejecting..." : "Confirm rejection"}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              )}
+            </section>
           )}
 
           {activeTab === "clearance" && (
