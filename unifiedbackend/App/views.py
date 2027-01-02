@@ -475,6 +475,7 @@ class StaffRegistrationViewSet(
     serializer_class = StaffRegistrationSerializer
     permission_classes = [IsITAdmin]
     queryset = User.objects.none()
+    generated_password = None
 
     def get_queryset(self):
         return User.objects.filter(role__in=STAFF_REGISTRATION_ROLES).order_by(
@@ -484,6 +485,7 @@ class StaffRegistrationViewSet(
     @transaction.atomic
     def perform_create(self, serializer):
         staff_user = serializer.save()
+        self.generated_password = serializer.generated_password
         AuditLog.objects.create(
             user=self.request.user,
             user_name=self.request.user.full_name or self.request.user.username,
@@ -497,6 +499,16 @@ class StaffRegistrationViewSet(
                 f"({staff_user.role}) in {staff_user.department}."
             ),
         )
+
+    def create(self, request, *args, **kwargs):
+        self.generated_password = None
+        response = super().create(request, *args, **kwargs)
+        if self.generated_password:
+            response.data = {
+                **response.data,
+                'generated_password': self.generated_password,
+            }
+        return response
 
     @action(detail=True, methods=['patch'], url_path='registrar-status')
     @transaction.atomic

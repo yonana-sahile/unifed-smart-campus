@@ -9,18 +9,13 @@ from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 from rest_framework.reverse import reverse
+import secrets
 from .models import *
 from .permissions import mms_scoped_inventory_queryset
 
 STUDENT_PROGRAM_OPTIONS = ('Regular', 'Extension', 'Distance', 'Remedial')
-STAFF_REGISTRATION_ROLES = (
-    'INSTRUCTOR',
-    'REGISTRAR',
-    'DEPARTMENT_HEAD',
-    'FINANCE_OFFICER',
-    'AUDITOR',
-    'LIBRARY_STAFF',
-    'MATERIAL_MANAGER',
+STAFF_REGISTRATION_ROLES = tuple(
+    role for role, _label in User.ROLE_CHOICES if role != 'STUDENT'
 )
 
 
@@ -71,7 +66,10 @@ class UserSerializer(serializers.ModelSerializer):
             is_admin = actor and actor.is_authenticated and (actor.is_superuser or actor.role == 'ADMIN')
             is_it_admin_assignment = (
                 actor and actor.is_authenticated and actor.role == 'IT_ADMIN'
-                and attrs['role'] == 'IT_ADMIN'
+                and attrs['role'] in {
+                    'IT_ADMIN', 'STOREKEEPER', 'PROCUREMENT_FINANCE',
+                    'SAFETY_OFFICER', 'SECURITY_GUARD',
+                }
             )
             is_mms_manager_assignment = (
                 actor and actor.is_authenticated and actor.role == 'MATERIAL_MANAGER'
@@ -79,14 +77,14 @@ class UserSerializer(serializers.ModelSerializer):
             )
             if not (is_admin or is_it_admin_assignment or is_mms_manager_assignment):
                 raise serializers.ValidationError({
-                    'role': 'Only an administrator or Central Material Manager assigning an operational MMS role may change this role.'
+                    'role': 'Only an administrator, IT System Administrator, or Central Material Manager may assign this role.'
                 })
         if assignment_fields & {'mmsUnit', 'mmsAllowedCategories'} and not (
             actor and actor.is_authenticated
-            and (actor.is_superuser or actor.role in {'ADMIN', 'MATERIAL_MANAGER'})
+            and (actor.is_superuser or actor.role in {'ADMIN', 'IT_ADMIN', 'MATERIAL_MANAGER'})
         ):
             raise serializers.ValidationError({
-                'detail': 'Only an administrator or Central Material Manager can change MMS unit or category assignments.'
+                'detail': 'Only an administrator, IT System Administrator, or Central Material Manager can change MMS unit or category assignments.'
             })
 
         unit = attrs.get('mmsUnit', getattr(self.instance, 'mmsUnit', None))
@@ -167,40 +165,84 @@ class UserCreateSerializer(serializers.ModelSerializer):
 
 
 class StaffRegistrationSerializer(serializers.ModelSerializer):
-    full_name = serializers.CharField(max_length=150)
-    temporary_password = serializers.CharField(write_only=True, validators=[validate_password])
+    full_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default='')
+    password = serializers.CharField(
+        write_only=True, required=False, allow_blank=True, validators=[validate_password]
+    )
+    temporary_password = serializers.CharField(
+        write_only=True, required=False, allow_blank=True, validators=[validate_password]
+    )
     role = serializers.ChoiceField(choices=STAFF_REGISTRATION_ROLES)
     is_active_registrar = serializers.BooleanField(required=False, default=False)
+    department = serializers.CharField(required=False, allow_blank=True, default='')
+    mmsUnit = serializers.PrimaryKeyRelatedField(
+        queryset=MMSDepartment.objects.filter(isActive=True), required=False, allow_null=True
+    )
+    mmsUnitCode = serializers.CharField(source='mmsUnit.code', read_only=True, allow_null=True)
+    mmsUnitName = serializers.CharField(source='mmsUnit.name', read_only=True, allow_null=True)
+    mmsDashboardTitle = serializers.CharField(source='mmsUnit.dashboardTitle', read_only=True, allow_null=True)
+    mmsAllowedCategories = serializers.PrimaryKeyRelatedField(
+        queryset=MMSItemCategory.objects.filter(isActive=True), many=True, required=False
+    )
 
     class Meta:
         model = User
         fields = [
-            'id', 'full_name', 'username', 'email', 'temporary_password',
+            'id', 'full_name', 'username', 'email', 'password', 'temporary_password',
             'role', 'department', 'is_active', 'is_active_registrar',
+            'mmsUnit', 'mmsUnitCode', 'mmsUnitName', 'mmsDashboardTitle',
+            'mmsAllowedCategories',
         ]
         read_only_fields = ['id', 'is_active']
 
     def validate(self, attrs):
         name = attrs.get('full_name', '').strip()
-        if not name:
-            raise serializers.ValidationError({'full_name': 'Full name is required.'})
         attrs['full_name'] = name
         attrs['department'] = attrs.get('department', '').strip()
-        if not attrs['department']:
-            raise serializers.ValidationError({'department': 'Department is required.'})
         if attrs.get('role') != 'REGISTRAR' and attrs.get('is_active_registrar'):
             raise serializers.ValidationError({
                 'is_active_registrar': 'Only a Registrar can be designated as active Registrar.'
             })
+        if attrs.get('password') and attrs.get('temporary_password'):
+            raise serializers.ValidationError({
+                'password': 'Provide either password or temporary_password, not both.'
+            })
+
+        unit = attrs.get('mmsUnit')
+        categories = attrs.get('mmsAllowedCategories', [])
+        if categories and not unit:
+            raise serializers.ValidationError({
+                'mmsAllowedCategories': 'Select an operational unit before assigning categories.'
+            })
+        if unit and categories:
+            unit_category_ids = set(unit.categories.values_list('id', flat=True))
+            if not {category.id for category in categories} <= unit_category_ids:
+                raise serializers.ValidationError({
+                    'mmsAllowedCategories': 'Assigned categories must be enabled for the selected operational unit.'
+                })
         return attrs
 
     def create(self, validated_data):
         name = validated_data.pop('full_name')
-        password = validated_data.pop('temporary_password')
+        password = validated_data.pop('password', None)
+        temporary_password = validated_data.pop('temporary_password', None)
+        password = password or temporary_password
+        self.generated_password = None
+        if not password:
+            password = secrets.token_urlsafe(18)
+            self.generated_password = password
+
+        categories = validated_data.pop('mmsAllowedCategories', [])
         names = name.split()
-        validated_data['first_name'] = names[0]
-        validated_data['last_name'] = ' '.join(names[1:])
-        return User.objects.create_user(password=password, **validated_data)
+        if names:
+            validated_data['first_name'] = names[0]
+            validated_data['last_name'] = ' '.join(names[1:])
+        user = User(**validated_data)
+        user.set_password(password)
+        user.save()
+        if categories:
+            user.mmsAllowedCategories.set(categories)
+        return user
 
 
 # ---------- COURSE ----------

@@ -51,23 +51,22 @@ export interface User {
   mmsAllowedCategoryIds?: number[];
 }
 
-export type StaffRegistrationRole =
-  | "INSTRUCTOR"
-  | "REGISTRAR"
-  | "DEPARTMENT_HEAD"
-  | "FINANCE_OFFICER"
-  | "AUDITOR"
-  | "LIBRARY_STAFF"
-  | "MATERIAL_MANAGER";
+export type StaffRegistrationRole = Exclude<UserRole, "STUDENT">;
 
 export interface StaffRegistrationInput {
-  fullName: string;
+  fullName?: string;
   username: string;
-  email: string;
-  temporaryPassword: string;
+  email?: string;
+  password?: string;
   role: StaffRegistrationRole;
-  department: string;
-  isActiveRegistrar: boolean;
+  department?: string;
+  isActiveRegistrar?: boolean;
+  mmsUnitId?: number | null;
+  mmsAllowedCategoryIds?: number[];
+}
+
+export interface StaffRegistrationResult extends User {
+  generatedPassword?: string;
 }
 
 export interface Course {

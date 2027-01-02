@@ -5,7 +5,10 @@ from django.urls import reverse
 from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework.test import APITestCase
 
-from .models import AcademicCalendarEvent, Announcement, AuditLog, Course, CourseMaterial, CourseSchedule, Grade, RegistrationSlip
+from .models import (
+    AcademicCalendarEvent, Announcement, AuditLog, Course, CourseMaterial,
+    CourseSchedule, Grade, MMSDepartment, MMSItemCategory, RegistrationSlip,
+)
 
 
 class CourseMaterialUploadApiTests(APITestCase):
@@ -504,6 +507,9 @@ class StaffRegistrationApiTests(APITestCase):
         self.assertEqual(created.status_code, 201, created.data)
         staff_user = get_user_model().objects.get(username='registrar-example')
         self.assertEqual(staff_user.role, 'REGISTRAR')
+        self.assertTrue(staff_user.check_password('TempPass!2027'))
+        self.assertNotIn('password', created.data)
+        self.assertNotIn('temporary_password', created.data)
         self.assertTrue(staff_user.is_active_registrar)
         self.assertEqual(
             AuditLog.objects.filter(entity_type='User', entity_id=str(staff_user.pk)).count(),
@@ -522,6 +528,78 @@ class StaffRegistrationApiTests(APITestCase):
             AuditLog.objects.filter(entity_type='User', entity_id=str(staff_user.pk)).count(),
             2,
         )
+
+    def test_it_admin_can_create_mms_staff_with_unit_scope_and_one_time_password(self):
+        category = MMSItemCategory.objects.create(code='CLEANING', name='Cleaning supplies')
+        unit = MMSDepartment.objects.create(code='CAFETERIA', name='Cafeteria')
+        unit.categories.add(category)
+        self.client.force_authenticate(self.it_admin)
+
+        payload = self.staff_payload()
+        payload.pop('temporary_password')
+        payload.update({
+            'username': 'cafeteria-storekeeper',
+            'email': '',
+            'full_name': '',
+            'department': '',
+            'role': 'STOREKEEPER',
+            'is_active_registrar': False,
+            'mmsUnit': unit.pk,
+            'mmsAllowedCategories': [category.pk],
+        })
+        created = self.client.post(
+            reverse('staff-registration-list'),
+            payload,
+            format='json',
+        )
+
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data['role'], 'STOREKEEPER')
+        self.assertEqual(created.data['mmsUnit'], unit.pk)
+        self.assertEqual(created.data['mmsAllowedCategories'], [category.pk])
+        self.assertEqual(created.data['mmsUnitName'], unit.name)
+        generated_password = created.data['generated_password']
+        self.assertTrue(generated_password)
+        self.assertNotIn('password', created.data)
+        self.assertNotIn('temporary_password', created.data)
+
+        staff_user = get_user_model().objects.get(username='cafeteria-storekeeper')
+        self.assertTrue(staff_user.check_password(generated_password))
+        self.assertNotEqual(staff_user.password, generated_password)
+
+        staff_list = self.client.get(reverse('staff-registration-list'))
+        self.assertEqual(staff_list.status_code, 200)
+        staff_rows = staff_list.data.get('results', staff_list.data)
+        listed_user = next(row for row in staff_rows if row['username'] == staff_user.username)
+        self.assertNotIn('generated_password', listed_user)
+        self.assertNotIn('password', listed_user)
+        self.assertNotIn('temporary_password', listed_user)
+
+        self.assertEqual(self.client.get(reverse('mms-departments-list')).status_code, 200)
+        self.assertEqual(self.client.get(reverse('mms-item-categories-list')).status_code, 200)
+
+    def test_mms_category_assignment_must_belong_to_selected_unit(self):
+        other_category = MMSItemCategory.objects.create(code='TOOLS', name='Tools')
+        unit = MMSDepartment.objects.create(code='CIVIL', name='Civil')
+        self.client.force_authenticate(self.it_admin)
+        payload = self.staff_payload()
+        payload.update({
+            'username': 'civil-storekeeper',
+            'role': 'STOREKEEPER',
+            'is_active_registrar': False,
+            'mmsUnit': unit.pk,
+            'mmsAllowedCategories': [other_category.pk],
+        })
+
+        response = self.client.post(
+            reverse('staff-registration-list'),
+            payload,
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('mmsAllowedCategories', response.data)
+        self.assertFalse(get_user_model().objects.filter(username='civil-storekeeper').exists())
 
     def test_other_roles_cannot_register_staff_or_publicly_claim_it_admin(self):
         student = get_user_model().objects.create_user(

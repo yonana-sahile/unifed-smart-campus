@@ -41,6 +41,42 @@ import { motion, AnimatePresence } from "motion/react";
 // 👈 ADDED "hardware" and "inventory"
 type Tab = "users" | "staff" | "audit" | "health" | "facilities" | "dormitory" | "alerts" | "clearance" | "media" | "hardware" | "inventory";
 
+const STAFF_ROLE_OPTIONS: { value: StaffRegistrationRole; label: string }[] = [
+  { value: "INSTRUCTOR", label: "Instructor" },
+  { value: "TEACHER", label: "Teacher" },
+  { value: "REGISTRAR", label: "Registrar" },
+  { value: "DEPARTMENT_HEAD", label: "Department Head" },
+  { value: "IT_ADMIN", label: "IT System Administrator" },
+  { value: "ADMIN", label: "System Administrator" },
+  { value: "DEAN", label: "College Dean" },
+  { value: "AUDITOR", label: "Auditor" },
+  { value: "LIBRARY_STAFF", label: "Library Staff" },
+  { value: "FINANCE_OFFICER", label: "Finance Officer" },
+  { value: "MATERIAL_MANAGER", label: "Material Manager" },
+  { value: "STOREKEEPER", label: "Storekeeper" },
+  { value: "PROCUREMENT_FINANCE", label: "Procurement & Finance" },
+  { value: "SAFETY_OFFICER", label: "Safety Officer" },
+  { value: "SECURITY_GUARD", label: "Security Guard" },
+];
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+
+const formatApiError = (error: unknown): string => {
+  const response = isRecord(error) ? error.response : undefined;
+  const data = isRecord(response) ? response.data : undefined;
+  if (isRecord(data)) {
+    return Object.entries(data)
+      .map(([field, detail]) => {
+        const messages = Array.isArray(detail) ? detail.join(" ") : typeof detail === "string" ? detail : JSON.stringify(detail);
+        return `${field}: ${messages}`;
+      })
+      .join("\n");
+  }
+  if (isRecord(error) && typeof error.message === "string") return error.message;
+  return "Unknown error";
+};
+
 export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [activeTab, setActiveTab] = useState<Tab>(user.role === "IT_ADMIN" ? "staff" : "users");
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
@@ -73,6 +109,9 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
   const [staffEmail, setStaffEmail] = useState("");
   const [staffTemporaryPassword, setStaffTemporaryPassword] = useState("");
   const [staffRole, setStaffRole] = useState<StaffRegistrationRole>("INSTRUCTOR");
+  const [staffUnitId, setStaffUnitId] = useState("");
+  const [staffCategoryIds, setStaffCategoryIds] = useState<number[]>([]);
+  const [staffCredential, setStaffCredential] = useState<{ username: string; password?: string } | null>(null);
   const [staffDepartment, setStaffDepartment] = useState("");
   const [staffIsActiveRegistrar, setStaffIsActiveRegistrar] = useState(false);
   const [creatingStaff, setCreatingStaff] = useState(false);
@@ -82,39 +121,38 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
   const [auditSearch, setAuditSearch] = useState("");
 
   const handleRegisterStaff = async () => {
-    if (
-      !staffFullName.trim() || !staffUsername.trim() || !staffEmail.trim()
-      || !staffTemporaryPassword || !staffDepartment.trim()
-    ) {
-      alert("Fill in the name, username, email, temporary password, and department.");
+    if (!staffUsername.trim()) {
+      alert("Username is required.");
       return;
     }
 
     setCreatingStaff(true);
+    setStaffCredential(null);
     try {
-      await CampusDatabase.registerStaff({
+      const created = await CampusDatabase.registerStaff({
         fullName: staffFullName.trim(),
         username: staffUsername.trim(),
         email: staffEmail.trim(),
-        temporaryPassword: staffTemporaryPassword,
+        password: staffTemporaryPassword,
         role: staffRole,
         department: staffDepartment.trim(),
         isActiveRegistrar: staffRole === "REGISTRAR" && staffIsActiveRegistrar,
+        mmsUnitId: staffUnitId ? Number(staffUnitId) : null,
+        mmsAllowedCategoryIds: staffCategoryIds,
       });
+      setStaffCredential({ username: created.username, password: created.generatedPassword });
       setStaffFullName("");
       setStaffUsername("");
       setStaffEmail("");
       setStaffTemporaryPassword("");
       setStaffDepartment("");
+      setStaffUnitId("");
+      setStaffCategoryIds([]);
       setStaffIsActiveRegistrar(false);
-      alert("Staff account created.");
       await loadData();
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error("Failed to register staff:", error);
-      const detail = error?.response?.data
-        ? JSON.stringify(error.response.data)
-        : error?.message || "Unknown error";
-      alert("Failed to register staff: " + detail);
+      alert("Failed to register staff:\n" + formatApiError(error));
     } finally {
       setCreatingStaff(false);
     }
@@ -239,6 +277,7 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
   };
 
   const selectedUnit = mmsDepartments.find((department) => department.id === Number(mmsAssignment.unitId));
+  const staffSelectedUnit = mmsDepartments.find((department) => department.id === Number(staffUnitId));
 
   const handleAddUser = async () => {
     if (!newUserFullName || !newUserEmail) {
@@ -655,12 +694,12 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
                       </div>
                       <div>
                         <h2 className="font-display font-bold text-slate-900">Register Staff</h2>
-                        <p className="text-xs text-slate-500">Provision staff accounts and Registrar designation.</p>
+                        <p className="text-xs text-slate-500">Create staff accounts and optionally scope them to an MMS unit.</p>
                       </div>
                     </div>
                     <label className="block text-xs font-semibold text-slate-600">
                       Full Name
-                      <input required value={staffFullName} onChange={(e) => setStaffFullName(e.target.value)}
+                      <input value={staffFullName} onChange={(e) => setStaffFullName(e.target.value)}
                         className="mt-1.5 w-full rounded-xl border border-slate-200 p-3 text-sm" autoComplete="name" />
                     </label>
                     <label className="block text-xs font-semibold text-slate-600">
@@ -670,12 +709,12 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
                     </label>
                     <label className="block text-xs font-semibold text-slate-600">
                       Email
-                      <input required type="email" value={staffEmail} onChange={(e) => setStaffEmail(e.target.value)}
+                      <input type="email" value={staffEmail} onChange={(e) => setStaffEmail(e.target.value)}
                         className="mt-1.5 w-full rounded-xl border border-slate-200 p-3 text-sm" autoComplete="email" />
                     </label>
                     <label className="block text-xs font-semibold text-slate-600">
-                      Temporary Password
-                      <input required type="password" value={staffTemporaryPassword}
+                      Password <span className="font-normal text-slate-400">(leave blank to generate one)</span>
+                      <input type="password" value={staffTemporaryPassword}
                         onChange={(e) => setStaffTemporaryPassword(e.target.value)}
                         className="mt-1.5 w-full rounded-xl border border-slate-200 p-3 text-sm"
                         autoComplete="new-password" />
@@ -689,20 +728,42 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
                           if (role !== "REGISTRAR") setStaffIsActiveRegistrar(false);
                         }}
                         className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white p-3 text-sm">
-                        <option value="INSTRUCTOR">Instructor</option>
-                        <option value="REGISTRAR">Registrar</option>
-                        <option value="DEPARTMENT_HEAD">Department Head</option>
-                        <option value="FINANCE_OFFICER">Finance Officer</option>
-                        <option value="AUDITOR">Auditor</option>
-                        <option value="LIBRARY_STAFF">Library Staff</option>
-                        <option value="MATERIAL_MANAGER">Material Manager</option>
+                        {STAFF_ROLE_OPTIONS.map(({ value, label }) => (
+                          <option key={value} value={value}>{label} ({value})</option>
+                        ))}
                       </select>
                     </label>
                     <label className="block text-xs font-semibold text-slate-600">
-                      Department
-                      <input required value={staffDepartment} onChange={(e) => setStaffDepartment(e.target.value)}
+                      Department <span className="font-normal text-slate-400">(optional)</span>
+                      <input value={staffDepartment} onChange={(e) => setStaffDepartment(e.target.value)}
                         className="mt-1.5 w-full rounded-xl border border-slate-200 p-3 text-sm" />
                     </label>
+                    <label className="block text-xs font-semibold text-slate-600">
+                      MMS Operational Unit <span className="font-normal text-slate-400">(optional)</span>
+                      <select value={staffUnitId} onChange={(e) => {
+                        setStaffUnitId(e.target.value);
+                        setStaffCategoryIds([]);
+                      }} className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white p-3 text-sm">
+                        <option value="">No unit assignment</option>
+                        {mmsDepartments.filter((unit) => unit.isActive).map((unit) => (
+                          <option key={unit.id} value={unit.id}>{unit.name} ({unit.code})</option>
+                        ))}
+                      </select>
+                    </label>
+                    {staffUnitId && (
+                      <label className="block text-xs font-semibold text-slate-600">
+                        Allowed MMS Categories <span className="font-normal text-slate-400">(optional; blank allows all unit categories)</span>
+                        <select multiple value={staffCategoryIds.map(String)} onChange={(e) => setStaffCategoryIds(
+                          Array.from(e.target.selectedOptions, (option) => Number(option.value)),
+                        )} className="mt-1.5 min-h-24 w-full rounded-xl border border-slate-200 bg-white p-3 text-sm">
+                          {mmsCategories.filter((category) =>
+                            category.isActive && staffSelectedUnit?.categories.includes(category.id),
+                          ).map((category) => (
+                            <option key={category.id} value={category.id}>{category.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
                     {staffRole === "REGISTRAR" && (
                       <label className="flex items-center gap-2 rounded-xl border border-emerald-100 bg-emerald-50 p-3 text-xs font-semibold text-emerald-900">
                         <input type="checkbox" checked={staffIsActiveRegistrar}
@@ -714,15 +775,31 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
                     <button type="submit" disabled={creatingStaff}
                       className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-primary to-indigo-600 py-3 text-sm font-bold text-white disabled:opacity-50">
                       {creatingStaff ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-                      {creatingStaff ? "Registering…" : "Create Staff Account"}
+                      {creatingStaff ? "Creating…" : "Create Staff Account"}
                     </button>
                   </form>
+
+                  {staffCredential && (
+                    <aside className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5 text-sm text-emerald-950 lg:col-span-3" role="status">
+                      <h3 className="font-bold">Account created for {staffCredential.username}</h3>
+                      {staffCredential.password ? (
+                        <>
+                          <p className="mt-1">This generated password is shown once. Copy it now and share it securely.</p>
+                          <p className="mt-3 break-all rounded-lg border border-emerald-200 bg-white p-3 font-mono select-all">
+                            {staffCredential.password}
+                          </p>
+                        </>
+                      ) : (
+                        <p className="mt-1">The account was created using the password you entered.</p>
+                      )}
+                    </aside>
+                  )}
 
                   <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm lg:col-span-2">
                     <div className="flex items-center justify-between border-b border-slate-100 pb-4">
                       <div>
                         <h2 className="font-display font-bold text-slate-900">Staff Directory</h2>
-                        <p className="text-xs text-slate-500">{users.length} staff accounts</p>
+                        <p className="text-xs text-slate-500">{staffUsers.length} staff accounts</p>
                       </div>
                       <button type="button" onClick={() => void loadData()}
                         className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700">
@@ -735,7 +812,10 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
                           <div>
                             <h3 className="font-semibold text-slate-900">{staff.fullName}</h3>
                             <p className="text-xs text-slate-500">{staff.username} · {staff.email}</p>
-                            <p className="mt-1 text-xs text-slate-500">{staff.role.replaceAll("_", " ")} · {staff.department || "No department"}</p>
+                            <p className="mt-1 text-xs text-slate-500">
+                              {staff.role.replaceAll("_", " ")} · {staff.department || "No department"}
+                              {staff.mmsUnitName ? ` · MMS: ${staff.mmsUnitName}` : ""}
+                            </p>
                           </div>
                           {staff.role === "REGISTRAR" && (
                             <div className="flex items-center gap-2">

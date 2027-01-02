@@ -2,6 +2,7 @@ import axios from 'axios';
 import type {
   User,
   StaffRegistrationInput,
+  StaffRegistrationResult,
   Course,
   AcademicAnalyticsFilters,
   AcademicAnalyticsReport,
@@ -423,16 +424,21 @@ export const patchUser = (id: string, patch: any): Promise<User> => api.patch(`/
 export const deleteUser = (id: string): Promise<void> => api.delete(`/users/${numericId(id, 'U_')}/`).then(() => undefined);
 export const getRegisteredStaff = (): Promise<User[]> =>
   api.get('/staff-registration/').then(r => unwrapList<any>(r.data).map(mapUser));
-export const registerStaff = (input: StaffRegistrationInput): Promise<User> =>
+export const registerStaff = (input: StaffRegistrationInput): Promise<StaffRegistrationResult> =>
   api.post('/staff-registration/', {
-    full_name: input.fullName,
+    full_name: input.fullName ?? '',
     username: input.username,
-    email: input.email,
-    temporary_password: input.temporaryPassword,
+    email: input.email ?? '',
+    password: input.password ?? '',
     role: input.role,
-    department: input.department,
-    is_active_registrar: input.isActiveRegistrar,
-  }).then(r => mapUser(r.data));
+    department: input.department ?? '',
+    is_active_registrar: input.isActiveRegistrar ?? false,
+    mmsUnit: input.mmsUnitId ?? null,
+    mmsAllowedCategories: input.mmsAllowedCategoryIds ?? [],
+  }).then(r => ({
+    ...mapUser(r.data),
+    generatedPassword: r.data.generated_password ?? undefined,
+  }));
 export const setActiveRegistrar = (id: string, active: boolean): Promise<User> =>
   api.patch(`/staff-registration/${numericId(id, 'U_')}/registrar-status/`, {
     is_active_registrar: active,
