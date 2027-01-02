@@ -6,6 +6,8 @@ import {
   GoodsReceivingRecord,
   FixedAssetItem,
   MaterialCategory,
+  MMSDepartment,
+  MMSItemCategory,
   InterStoreTransferRecord,
   PropertyReturnRecord,
   CampusGatePassRecord,
@@ -17,7 +19,8 @@ import {
   HazardousMaterialRecord,
   StockBinCardEntry,
   DepartmentStoreBudget,
-  DonationGrantAsset
+  DonationGrantAsset,
+  WarehouseRegistry
 } from "../types";
 import { CampusDatabase } from "../services/api";
 import { UniversityTopBar, AcademicFooter, EthiopianFlag, UniversitySeal } from "./UniversityHeader";
@@ -82,29 +85,50 @@ interface MaterialManagerDashboardProps {
   onLogout: () => void;
 }
 
+type MaterialManagerTab =
+  | "overview"
+  | "catalog"
+  | "requisitions"
+  | "receiving"
+  | "procurement"
+  | "disposals"
+  | "chemicals"
+  | "bin_card"
+  | "budgets"
+  | "transfers"
+  | "returns"
+  | "gate_pass"
+  | "fixed_assets"
+  | "maintenance"
+  | "audit"
+  | "asset_tags"
+  | "warehouses"
+  | "alerts"
+  | "hardware_iot";
+
+const MMS_ROLE_TABS: Record<string, readonly MaterialManagerTab[]> = {
+  STOREKEEPER: ["overview", "catalog", "receiving", "requisitions", "transfers", "returns", "bin_card", "warehouses"],
+  PROCUREMENT_FINANCE: ["procurement", "budgets", "receiving"],
+  SAFETY_OFFICER: ["chemicals", "alerts"],
+  SECURITY_GUARD: ["gate_pass"],
+  AUDITOR: ["audit", "bin_card", "disposals"]
+};
+
 export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDashboardProps) {
-  const [activeTab, setActiveTab] = useState<
-    | "overview"
-    | "catalog"
-    | "requisitions"
-    | "receiving"
-    | "procurement"
-    | "disposals"
-    | "chemicals"
-    | "bin_card"
-    | "budgets"
-    | "transfers"
-    | "returns"
-    | "gate_pass"
-    | "fixed_assets"
-    | "maintenance"
-    | "audit"
-    | "asset_tags"
-    | "warehouses"
-    | "alerts"
-    | "hardware_iot"
-  >("overview");
+  const role = user.role as string;
+  const isGlobalMmsRole = ["ADMIN", "MATERIAL_MANAGER", "AUDITOR"].includes(role);
+  const isUnitScopedUser = Boolean(user.mmsUnitId && !isGlobalMmsRole);
+  const allowedTabs = MMS_ROLE_TABS[role];
+  const firstAllowedTab = allowedTabs?.[0] ?? "overview";
+  const canAccessTab = (tab: MaterialManagerTab) => !allowedTabs || allowedTabs.includes(tab);
+  const [requestedTab, setActiveTabState] = useState<MaterialManagerTab>(firstAllowedTab);
+  const activeTab = canAccessTab(requestedTab) ? requestedTab : firstAllowedTab;
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
+  const setActiveTab = (tab: MaterialManagerTab) => {
+    if (canAccessTab(tab)) setActiveTabState(tab);
+  };
+  const isReadOnlyReceiving = role === "PROCUREMENT_FINANCE";
+  const isReadOnlyAuditor = role === "AUDITOR";
 
   // Core Data
   const [inventory, setInventory] = useState<MaterialInventoryItem[]>([]);
@@ -124,15 +148,30 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
   const [binCardEntries, setBinCardEntries] = useState<StockBinCardEntry[]>([]);
   const [departmentBudgets, setDepartmentBudgets] = useState<DepartmentStoreBudget[]>([]);
   const [donationGrantAssets, setDonationGrantAssets] = useState<DonationGrantAsset[]>([]);
+  const [warehouses, setWarehouses] = useState<WarehouseRegistry[]>([]);
+  const [departments, setDepartments] = useState<MMSDepartment[]>([]);
+  const [itemCategories, setItemCategories] = useState<MMSItemCategory[]>([]);
+  const [mmsUsers, setMmsUsers] = useState<User[]>([]);
+  const [unitCategoryEditorId, setUnitCategoryEditorId] = useState("");
+  const [unitCategoryEditorValues, setUnitCategoryEditorValues] = useState<number[]>([]);
+  const [unitAssignmentForm, setUnitAssignmentForm] = useState({ userId: "", role: "STOREKEEPER", unitId: "", categoryIds: [] as number[] });
+  const [warehouseForm, setWarehouseForm] = useState({ code: "", name: "", campus: "", location: "" });
+  const [savingWarehouse, setSavingWarehouse] = useState(false);
+  const [editingWarehouseId, setEditingWarehouseId] = useState<number | null>(null);
 
   // Search and Filter States
   const [catalogSearch, setCatalogSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
   const [selectedStockFilter, setSelectedStockFilter] = useState<string>("ALL");
   const [selectedWarehouseFilter, setSelectedWarehouseFilter] = useState<string>("ALL");
+  const [selectedDepartmentFilter, setSelectedDepartmentFilter] = useState<string>("ALL");
+  const [alertDepartmentFilter, setAlertDepartmentFilter] = useState<string>("ALL");
+  const [alertCategoryFilter, setAlertCategoryFilter] = useState<string>("ALL");
 
   const [requisitionSearch, setRequisitionSearch] = useState("");
   const [selectedReqStatus, setSelectedReqStatus] = useState<string>("ALL");
+  const [selectedReqDepartment, setSelectedReqDepartment] = useState("ALL");
+  const [selectedReqCategory, setSelectedReqCategory] = useState("ALL");
 
   // Modals
   const [showAddItemModal, setShowAddItemModal] = useState(false);
@@ -151,22 +190,43 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
   const [newItemCode, setNewItemCode] = useState("");
   const [newItemName, setNewItemName] = useState("");
   const [newItemAmharic, setNewItemAmharic] = useState("");
-  const [newItemCategory, setNewItemCategory] = useState<MaterialCategory>("ICT_ELECTRONICS");
+  const [newItemCategory, setNewItemCategory] = useState<MaterialCategory>("");
+  const [newItemDepartment, setNewItemDepartment] = useState("");
   const [newItemDesc, setNewItemDesc] = useState("");
+  const [newItemSpecs, setNewItemSpecs] = useState("");
   const [newItemQty, setNewItemQty] = useState<number>(10);
   const [newItemUnit, setNewItemUnit] = useState("units");
   const [newItemThreshold, setNewItemThreshold] = useState<number>(5);
   const [newItemCost, setNewItemCost] = useState<number>(1500);
-  const [newItemWarehouse, setNewItemWarehouse] = useState("Central Store (Tulu Awulia)");
+  const [newItemWarehouse, setNewItemWarehouse] = useState("");
   const [newItemBin, setNewItemBin] = useState("Shelf A-01");
   const [newItemSupplier, setNewItemSupplier] = useState("");
+  const [newItemSerial, setNewItemSerial] = useState("");
+  const [newItemModel, setNewItemModel] = useState("");
+  const [newItemAssetTag, setNewItemAssetTag] = useState("");
+  const [newItemCalibrationDate, setNewItemCalibrationDate] = useState("");
+  const [newItemWarrantyExpiry, setNewItemWarrantyExpiry] = useState("");
+  const [newItemRoom, setNewItemRoom] = useState("");
+  const [newItemExpiry, setNewItemExpiry] = useState("");
+  const [newItemMsds, setNewItemMsds] = useState("");
+  const [newItemStorageLimit, setNewItemStorageLimit] = useState<number | "">("");
+  const [newItemBatch, setNewItemBatch] = useState("");
+  const [newItemStorageCondition, setNewItemStorageCondition] = useState("");
+  const [newItemHazardClass, setNewItemHazardClass] = useState("");
+  const [newItemCondition, setNewItemCondition] = useState("GOOD");
+  const [departmentRegistryForm, setDepartmentRegistryForm] = useState({ code: "", name: "", parent: "", dashboardTitle: "", isShared: false, categories: [] as number[] });
+  const [categoryRegistryForm, setCategoryRegistryForm] = useState({
+    code: "", name: "", requiresChemicalControls: false, requiresAssetControls: false,
+    requiresExpiryTracking: false, requiresBatchTracking: false,
+    requiresStorageCondition: false, requiresSpecification: false,
+  });
 
   // New Goods Receiving Form (Model 19)
   const [grnPo, setGrnPo] = useState("");
   const [grnInvoice, setGrnInvoice] = useState("");
   const [grnSupplier, setGrnSupplier] = useState("");
   const [grnSupplierTIN, setGrnSupplierTIN] = useState("");
-  const [grnWarehouse, setGrnWarehouse] = useState("Central Store (Tulu Awulia)");
+  const [grnWarehouse, setGrnWarehouse] = useState("");
   const [grnSelectedItemId, setGrnSelectedItemId] = useState("");
   const [grnItemQty, setGrnItemQty] = useState<number>(10);
   const [grnItemCost, setGrnItemCost] = useState<number>(1000);
@@ -176,11 +236,11 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
   const [newAssetTag, setNewAssetTag] = useState(`MAU-FA-2026-${Math.floor(Math.random() * 900 + 100)}`);
   const [newAssetSerial, setNewAssetSerial] = useState("");
   const [newAssetName, setNewAssetName] = useState("");
-  const [newAssetCategory, setNewAssetCategory] = useState<MaterialCategory>("ICT_ELECTRONICS");
+  const [newAssetCategory, setNewAssetCategory] = useState<MaterialCategory>("");
   const [newAssetModel, setNewAssetModel] = useState("");
   const [newAssetCost, setNewAssetCost] = useState<number>(25000);
   const [newAssetCustodian, setNewAssetCustodian] = useState("");
-  const [newAssetDept, setNewAssetDept] = useState("Software Engineering");
+  const [newAssetDept, setNewAssetDept] = useState("");
   const [newAssetLocation, setNewAssetLocation] = useState("Block B, Lab 1");
   const [newAssetCondition, setNewAssetCondition] = useState<FixedAssetItem["condition"]>("EXCELLENT");
 
@@ -229,7 +289,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
     try {
       const [
         inv, reqs, rec, fas, trfs, rets, gps, wos, audits,
-        pos, vnds, disps, haz, bins, budgets, grants
+        pos, vnds, disps, haz, bins, budgets, grants, registeredWarehouses, registeredDepartments, registeredCategories, registeredUsers
       ] = await Promise.all([
         CampusDatabase.getInventoryItems().catch(() => []),
         CampusDatabase.getMaterialRequisitions().catch(() => []),
@@ -247,6 +307,12 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         CampusDatabase.getStockBinCards().catch(() => []),
         CampusDatabase.getDepartmentBudgets().catch(() => []),
         CampusDatabase.getDonationGrantAssets().catch(() => []),
+        CampusDatabase.getWarehouses().catch(() => []),
+        CampusDatabase.getMMSDepartments().catch(() => []),
+        CampusDatabase.getMMSItemCategories().catch(() => []),
+        role === "ADMIN" || role === "MATERIAL_MANAGER"
+          ? CampusDatabase.getUsers().catch(() => [])
+          : Promise.resolve([]),
       ]);
 
       setInventory(Array.isArray(inv) ? inv : []);
@@ -265,8 +331,143 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
       setBinCardEntries(Array.isArray(bins) ? bins : []);
       setDepartmentBudgets(Array.isArray(budgets) ? budgets : []);
       setDonationGrantAssets(Array.isArray(grants) ? grants : []);
+      setWarehouses(Array.isArray(registeredWarehouses) ? registeredWarehouses : []);
+      const activeDepartments = (Array.isArray(registeredDepartments) ? registeredDepartments : []).filter((entry: MMSDepartment) => entry.isActive);
+      const activeCategories = (Array.isArray(registeredCategories) ? registeredCategories : []).filter((entry: MMSItemCategory) => entry.isActive);
+      setDepartments(Array.isArray(registeredDepartments) ? registeredDepartments : []);
+      setItemCategories(Array.isArray(registeredCategories) ? registeredCategories : []);
+      setMmsUsers(Array.isArray(registeredUsers) ? registeredUsers : []);
+      const assignedUnit = activeDepartments.find((entry: MMSDepartment) => entry.id === user.mmsUnitId);
+      const assignedCategoryIds = user.mmsAllowedCategoryIds?.length
+        ? user.mmsAllowedCategoryIds
+        : assignedUnit?.categories || [];
+      const scopedCategories = activeCategories.filter((entry: MMSItemCategory) => assignedCategoryIds.includes(entry.id));
+      if (isUnitScopedUser) {
+        setNewItemDepartment(assignedUnit?.code || user.mmsUnitCode || "");
+        if (!scopedCategories.some((entry: MMSItemCategory) => entry.code === newItemCategory)) {
+          setNewItemCategory(scopedCategories[0]?.code || "");
+        }
+      } else {
+        if (!activeDepartments.some((entry: MMSDepartment) => entry.code === newItemDepartment)) setNewItemDepartment(activeDepartments[0]?.code || "");
+        if (!activeCategories.some((entry: MMSItemCategory) => entry.code === newItemCategory)) setNewItemCategory(activeCategories[0]?.code || "");
+      }
+      if (!activeCategories.some((entry: MMSItemCategory) => entry.code === newAssetCategory)) setNewAssetCategory(activeCategories[0]?.code || "");
+      if (!activeDepartments.some((entry: MMSDepartment) => entry.name === newAssetDept || entry.code === newAssetDept)) setNewAssetDept(activeDepartments[0]?.name || "");
+      const activeWarehouseNames = (Array.isArray(registeredWarehouses) ? registeredWarehouses : [])
+        .filter((warehouse: WarehouseRegistry) => warehouse.isActive)
+        .map((warehouse: WarehouseRegistry) => warehouse.name);
+      if (!activeWarehouseNames.includes(newItemWarehouse)) setNewItemWarehouse(activeWarehouseNames[0] || "");
+      if (!activeWarehouseNames.includes(grnWarehouse)) setGrnWarehouse(activeWarehouseNames[0] || "");
     } catch (err) {
       console.error("[MMS] loadData failed:", err);
+    }
+  };
+
+  const handleCreateWarehouse = async (event: FormEvent) => {
+    event.preventDefault();
+    if (savingWarehouse) return;
+    setSavingWarehouse(true);
+    try {
+      const payload = {
+        ...warehouseForm,
+        code: warehouseForm.code.trim().toUpperCase(),
+        name: warehouseForm.name.trim(),
+        campus: warehouseForm.campus.trim(),
+        location: warehouseForm.location.trim(),
+      };
+
+      if (editingWarehouseId !== null) {
+        await CampusDatabase.updateWarehouse(editingWarehouseId, payload);
+      } else {
+        await CampusDatabase.addWarehouse({ ...payload, isActive: true });
+      }
+      setWarehouseForm({ code: "", name: "", campus: "", location: "" });
+      setEditingWarehouseId(null);
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to register warehouse.");
+    } finally {
+      setSavingWarehouse(false);
+    }
+  };
+
+  const handleWarehouseActiveChange = async (warehouse: WarehouseRegistry) => {
+    try {
+      await CampusDatabase.updateWarehouse(warehouse.id, { isActive: !warehouse.isActive });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to update warehouse.");
+    }
+  };
+
+  const handleCreateDepartment = async (event: FormEvent) => {
+    event.preventDefault();
+    try {
+      await CampusDatabase.addMMSDepartment({ ...departmentRegistryForm, isActive: true });
+      setDepartmentRegistryForm({ code: "", name: "", parent: "", dashboardTitle: "", isShared: false, categories: [] });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to register department.");
+    }
+  };
+
+  const handleCreateCategory = async (event: FormEvent) => {
+    event.preventDefault();
+    try {
+      await CampusDatabase.addMMSItemCategory({ ...categoryRegistryForm, isActive: true });
+      setCategoryRegistryForm({
+        code: "", name: "", requiresChemicalControls: false, requiresAssetControls: false,
+        requiresExpiryTracking: false, requiresBatchTracking: false,
+        requiresStorageCondition: false, requiresSpecification: false,
+      });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to register item category.");
+    }
+  };
+
+  const toggleDepartment = async (department: MMSDepartment) => {
+    try {
+      await CampusDatabase.updateMMSDepartment(department.id, { isActive: !department.isActive });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to update department status.");
+    }
+  };
+
+  const toggleCategory = async (category: MMSItemCategory) => {
+    try {
+      await CampusDatabase.updateMMSItemCategory(category.id, { isActive: !category.isActive });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to update category status.");
+    }
+  };
+
+  const saveUnitCategoryAssignments = async () => {
+    if (!unitCategoryEditorId) return;
+    try {
+      await CampusDatabase.updateMMSDepartment(Number(unitCategoryEditorId), { categories: unitCategoryEditorValues });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to update operational unit categories.");
+    }
+  };
+
+  const assignOperationalUser = async (event: FormEvent) => {
+    event.preventDefault();
+    const assignedUser = mmsUsers.find((entry) => entry.id === unitAssignmentForm.userId);
+    if (!assignedUser || !unitAssignmentForm.unitId) return;
+    try {
+      await CampusDatabase.patchUser(assignedUser.id, {
+        role: unitAssignmentForm.role,
+        mmsUnit: Number(unitAssignmentForm.unitId),
+        mmsAllowedCategories: unitAssignmentForm.categoryIds,
+      });
+      await loadData();
+      alert(`Assigned ${assignedUser.fullName} to the selected MMS operational unit.`);
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to assign MMS user.");
     }
   };
 
@@ -275,6 +476,34 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
   const totalCatalogSKUs = inventory.length;
   const lowStockItems = inventory.filter((item) => item.status === "LOW_STOCK" || item.quantityInStock <= item.minThreshold);
   const outOfStockItems = inventory.filter((item) => item.status === "OUT_OF_STOCK" || item.quantityInStock === 0);
+  const now = new Date();
+  const todayDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const expiryHorizon = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 90);
+  const expiryHorizonDate = `${expiryHorizon.getFullYear()}-${String(expiryHorizon.getMonth() + 1).padStart(2, "0")}-${String(expiryHorizon.getDate()).padStart(2, "0")}`;
+  const chemicalAlerts = hazardousMaterials
+    .filter((item) => item.inspectionStatus !== "SAFE")
+    .sort((a, b) => a.expirationDate.localeCompare(b.expirationDate));
+  const filteredChemicalAlerts = chemicalAlerts.filter((alert) => {
+    const inventoryItem = inventory.find((entry) => String(entry.id) === String(alert.itemId));
+    return (alertDepartmentFilter === "ALL" || alert.department === alertDepartmentFilter)
+      && (alertCategoryFilter === "ALL" || inventoryItem?.category === alertCategoryFilter);
+  });
+  const filteredInventoryExpiryAlerts = inventory.filter((item) =>
+    Boolean(item.expiryDate && item.expiryDate <= expiryHorizonDate)
+      && (alertDepartmentFilter === "ALL" || item.department === alertDepartmentFilter)
+      && (alertCategoryFilter === "ALL" || item.category === alertCategoryFilter)
+  );
+  const filteredInventoryStorageAlerts = inventory.filter((item) =>
+    item.maxStorageQuantity != null
+      && item.quantityInStock > item.maxStorageQuantity
+      && (alertDepartmentFilter === "ALL" || item.department === alertDepartmentFilter)
+      && (alertCategoryFilter === "ALL" || item.category === alertCategoryFilter)
+  );
+  const filteredLowStockAlerts = inventory.filter((item) =>
+    (item.status === "OUT_OF_STOCK" || item.status === "LOW_STOCK" || item.quantityInStock <= item.minThreshold)
+      && (alertDepartmentFilter === "ALL" || item.department === alertDepartmentFilter)
+      && (alertCategoryFilter === "ALL" || item.category === alertCategoryFilter)
+  );
   const pendingRequisitions = requisitions.filter((r) => r.status === "PENDING_APPROVAL");
   const approvedRequisitions = requisitions.filter((r) => r.status === "APPROVED" || r.status === "DISPATCHED");
 
@@ -293,6 +522,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
       name: newItemName.trim(),
       amharicName: newItemAmharic.trim() || undefined,
       category: newItemCategory,
+      department: newItemDepartment,
       description: newItemDesc.trim() || newItemName.trim(),
       quantityInStock: Number(newItemQty),
       unit: newItemUnit,
@@ -303,7 +533,21 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
       shelfBin: newItemBin.trim() || "Unassigned",
       status: Number(newItemQty) === 0 ? "OUT_OF_STOCK" : Number(newItemQty) <= Number(newItemThreshold) ? "LOW_STOCK" : "IN_STOCK",
       lastRestocked: new Date().toISOString().split("T")[0],
-      supplier: newItemSupplier.trim() || undefined
+      supplier: newItemSupplier.trim() || undefined,
+      specs: newItemSpecs.trim() || undefined,
+      serialNumber: newItemSerial.trim() || undefined,
+      modelNumber: newItemModel.trim() || undefined,
+      assetTag: newItemAssetTag.trim() || undefined,
+      calibrationDueDate: newItemCalibrationDate || undefined,
+      warrantyExpiry: newItemWarrantyExpiry || undefined,
+      roomLocation: newItemRoom.trim() || undefined,
+      expiryDate: newItemExpiry || undefined,
+      msdsUrl: newItemMsds.trim() || undefined,
+      maxStorageQuantity: newItemStorageLimit === "" ? undefined : Number(newItemStorageLimit),
+      batchNumber: newItemBatch.trim() || undefined,
+      storageCondition: newItemStorageCondition.trim() || undefined,
+      hazardClass: newItemHazardClass.trim() || undefined,
+      condition: newItemCondition
     };
 
     try {
@@ -317,6 +561,20 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
       setNewItemAmharic("");
       setNewItemDesc("");
       setNewItemSupplier("");
+      setNewItemSpecs("");
+      setNewItemSerial("");
+      setNewItemModel("");
+      setNewItemAssetTag("");
+      setNewItemCalibrationDate("");
+      setNewItemWarrantyExpiry("");
+      setNewItemRoom("");
+      setNewItemExpiry("");
+      setNewItemMsds("");
+      setNewItemStorageLimit("");
+      setNewItemBatch("");
+      setNewItemStorageCondition("");
+      setNewItemHazardClass("");
+      setNewItemCondition("GOOD");
 
       await CampusDatabase.addAuditLog(
         user.id,
@@ -417,8 +675,8 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
     e.preventDefault();
     console.log("🚀 [GRN] Submit button clicked!");
 
-    if (!grnSupplier.trim() || !grnSelectedItemId) {
-      alert("Please select an item and provide supplier details.");
+    if (!grnPo.trim() || !grnSupplier.trim() || !grnSupplierTIN.trim() || !grnSelectedItemId || grnItemQty <= 0) {
+      alert("Select a valid purchase order and item, and provide supplier TIN and a positive quantity.");
       return;
     }
 
@@ -432,7 +690,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
     const totalCost = Number(grnItemQty) * Number(grnItemCost);
 
     const newGRN = {
-      poNumber: grnPo.trim() || `PO-MAU-2026-${Math.floor(Math.random() * 900 + 100)}`,
+      poNumber: grnPo.trim(),
       invoiceNumber: grnInvoice.trim() || `INV-${Math.floor(Math.random() * 90000 + 10000)}`,
       supplierName: grnSupplier.trim(),
       supplierTIN: grnSupplierTIN.trim() || undefined,
@@ -543,13 +801,14 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
       item.itemCode.toLowerCase().includes(catalogSearch.toLowerCase()) ||
       item.description.toLowerCase().includes(catalogSearch.toLowerCase());
     const matchesCategory = selectedCategory === "ALL" || item.category === selectedCategory;
+    const matchesDepartment = selectedDepartmentFilter === "ALL" || item.department === selectedDepartmentFilter;
     const matchesStock =
       selectedStockFilter === "ALL" ||
       (selectedStockFilter === "LOW_STOCK" && (item.status === "LOW_STOCK" || item.quantityInStock <= item.minThreshold)) ||
       (selectedStockFilter === "OUT_OF_STOCK" && (item.status === "OUT_OF_STOCK" || item.quantityInStock === 0)) ||
       (selectedStockFilter === "IN_STOCK" && item.status === "IN_STOCK" && item.quantityInStock > item.minThreshold);
     const matchesWarehouse = selectedWarehouseFilter === "ALL" || item.warehouseLocation === selectedWarehouseFilter;
-    return matchesSearch && matchesCategory && matchesStock && matchesWarehouse;
+    return matchesSearch && matchesCategory && matchesDepartment && matchesStock && matchesWarehouse;
   });
 
   const filteredRequisitions = requisitions.filter((req) => {
@@ -559,7 +818,14 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
       req.department.toLowerCase().includes(requisitionSearch.toLowerCase()) ||
       req.purpose.toLowerCase().includes(requisitionSearch.toLowerCase());
     const matchesStatus = selectedReqStatus === "ALL" || req.status === selectedReqStatus;
-    return matchesSearch && matchesStatus;
+    const selectedDepartment = departments.find((department) => department.code === selectedReqDepartment);
+    const matchesDepartment = selectedReqDepartment === "ALL"
+      || req.department === selectedReqDepartment
+      || req.department === selectedDepartment?.name;
+    const matchesCategory = selectedReqCategory === "ALL" || (req.items || []).some((line) =>
+      inventory.some((item) => String(item.id) === String(line.itemId) && item.category === selectedReqCategory)
+    );
+    return matchesSearch && matchesStatus && matchesDepartment && matchesCategory;
   });
 
   const navigationItems = [
@@ -583,6 +849,11 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
     { id: "warehouses", label: "Warehouses", icon: Warehouse },
     { id: "alerts", label: "Campus Alerts", icon: Radio }
   ];
+  const visibleNavigationItems = navigationItems.filter((item) => canAccessTab(item.id as MaterialManagerTab));
+  const assignedOperationalUnit = departments.find((unit) => unit.id === user.mmsUnitId);
+  const dashboardTitle = isUnitScopedUser
+    ? assignedOperationalUnit?.dashboardTitle || `${assignedOperationalUnit?.name || user.mmsUnitName || "Operational Unit"} Store Dashboard`
+    : "Material Management System";
 
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-[#071322] flex flex-col font-sans transition-colors duration-200">
@@ -590,9 +861,11 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
       <UniversityTopBar
         user={user}
         onLogout={onLogout}
-        portalTitle="Material Management System"
-        portalSubtitle="Property Administration & Store Directorate • የንብረት እና ዕቃ አስተዳደር ዳይሬክቶሬት"
-        badgeText="PROPERTY & STORE MANAGER"
+        portalTitle={dashboardTitle}
+        portalSubtitle={isUnitScopedUser
+          ? `${assignedOperationalUnit?.name || user.mmsUnitName || "Assigned operational unit"} • ${user.mmsAllowedCategoryIds?.length || assignedOperationalUnit?.categories?.length || 0} assigned material categories`
+          : "Property Administration & Store Directorate • የንብረት እና ዕቃ አስተዳደር ዳይሬክቶሬት"}
+        badgeText={isUnitScopedUser ? assignedOperationalUnit?.name || user.mmsUnitName || "UNIT STAFF" : "PROPERTY & STORE MANAGER"}
         badgeType="faculty"
         onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)}
         isMobileNavOpen={isMobileNavOpen}
@@ -636,14 +909,14 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
               </div>
 
               <nav className="p-3 flex-1 overflow-y-auto space-y-1">
-                {navigationItems.map((item) => {
+                {visibleNavigationItems.map((item) => {
                   const Icon = item.icon;
                   const isActive = activeTab === item.id;
                   return (
                     <button
                       key={item.id}
                       onClick={() => {
-                        setActiveTab(item.id as any);
+                        setActiveTab(item.id as MaterialManagerTab);
                         setIsMobileNavOpen(false);
                       }}
                       className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-medium transition ${
@@ -684,13 +957,13 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* Desktop Quick Horizontal Sub-Navigation Tab Bar */}
         <div className="hidden md:flex items-center justify-between bg-white dark:bg-slate-900 p-1.5 rounded-2xl border border-slate-200 dark:border-slate-800 mb-6 shadow-xs overflow-x-auto no-scrollbar">
           <div className="flex items-center space-x-1">
-            {navigationItems.map((item) => {
+            {visibleNavigationItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
                 <button
                   key={item.id}
-                  onClick={() => setActiveTab(item.id as any)}
+                  onClick={() => setActiveTab(item.id as MaterialManagerTab)}
                   className={`flex items-center space-x-2 px-3.5 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap cursor-pointer ${
                     isActive
                       ? "bg-slate-900 text-white dark:bg-amber-400 dark:text-slate-950 shadow-xs"
@@ -716,20 +989,22 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
           </div>
 
           <div className="flex items-center space-x-2 pl-2">
-            <button
-              onClick={() => setShowAddItemModal(true)}
-              className="bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold px-3.5 py-2 rounded-xl transition flex items-center space-x-1.5 shadow-xs cursor-pointer whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Catalog New Item</span>
-            </button>
+            {canAccessTab("catalog") && (
+              <button
+                onClick={() => setShowAddItemModal(true)}
+                className="bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold px-3.5 py-2 rounded-xl transition flex items-center space-x-1.5 shadow-xs cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Catalog New Item</span>
+              </button>
+            )}
           </div>
         </div>
 
         {/* ------------------------------------------------------------- */}
         {/* TAB 1: EXECUTIVE OVERVIEW & STOCK TELEMETRY                   */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "overview" && (
+        {canAccessTab("overview") && activeTab === "overview" && (
           <div className="space-y-6">
             {/* Top 4 KPI Metrics */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -745,7 +1020,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                 </div>
                 <div className="text-[11px] text-slate-500 flex items-center space-x-1">
                   <span className="font-semibold text-emerald-600">Audited</span>
-                  <span>· Across 4 Central Warehouses</span>
+                  <span>· {warehouses.filter((warehouse) => warehouse.isActive).length} active registered warehouses</span>
                 </div>
               </div>
 
@@ -1010,28 +1285,23 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                 </div>
 
                 <div className="space-y-3">
-                  {[
-                    { name: "Central Store (Tulu Awulia)", type: "General Supplies & Paper", itemsCount: 4, manager: "Solomon Kassa" },
-                    { name: "ICT & Electronics Store (Main)", type: "Workstations, Switches & Projectors", itemsCount: 3, manager: "Teklu A." },
-                    { name: "Science & Engineering Lab Store", type: "Microcontrollers, Sensors & Test Equipment", itemsCount: 4, manager: "Girma W." },
-                    { name: "Chemical & Hazardous Material Store", type: "Acids, Solvents & Reagents", itemsCount: 2, manager: "Dr. Aster T." }
-                  ].map((wh, idx) => (
+                  {warehouses.map((wh) => (
                     <div
-                      key={idx}
+                      key={wh.id}
                       className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200/80 dark:border-slate-800 flex items-center justify-between"
                     >
                       <div className="space-y-0.5 min-w-0">
-                        <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">{wh.name}</h4>
-                        <p className="text-[11px] text-slate-500 truncate">{wh.type}</p>
-                        <p className="text-[10px] text-slate-400 font-mono">Keeper: {wh.manager}</p>
+                        <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">{wh.code} · {wh.name}</h4>
+                        <p className="text-[11px] text-slate-500 truncate">{wh.campus}{wh.location ? ` · ${wh.location}` : ""}</p>
                       </div>
                       <div className="text-right shrink-0">
                         <span className="text-xs font-bold font-mono text-slate-900 dark:text-slate-100">
-                          {wh.itemsCount} SKUs
+                          {inventory.filter((item) => item.warehouseLocation === wh.name).length} tagged SKUs
                         </span>
                       </div>
                     </div>
                   ))}
+                  {warehouses.length === 0 && <p className="text-xs text-slate-500">No warehouses registered yet.</p>}
                 </div>
 
                 <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
@@ -1136,7 +1406,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 2: INVENTORY CATALOG & STOCK CONTROL                     */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "catalog" && (
+        {canAccessTab("catalog") && activeTab === "catalog" && (
           <div className="space-y-5">
             {/* Control Strip: Search, Filters, Add Item, Export */}
             <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-3">
@@ -1176,28 +1446,27 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
               <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
                 <span className="text-[11px] font-mono text-slate-400 uppercase font-bold mr-1">Categories:</span>
                 {[
-                  { key: "ALL", label: "All Items" },
-                  { key: "ICT_ELECTRONICS", label: "ICT & Hardware" },
-                  { key: "LAB_APPARATUS", label: "Lab Equipment" },
-                  { key: "CHEMICALS_REAGENTS", label: "Chemicals & Reagents" },
-                  { key: "OFFICE_STATIONERY", label: "Stationery" },
-                  { key: "ENGINEERING_TOOLS", label: "Tools" },
-                  { key: "FURNITURE", label: "Furniture" },
-                  { key: "DORMITORY_SUPPLIES", label: "Dorm Supplies" },
-                  { key: "CLINICAL_MEDICAL", label: "Clinic & Med" }
+                  { code: "ALL", name: "All Items" },
+                  ...itemCategories.filter((category) => category.isActive)
                 ].map((cat) => (
                   <button
-                    key={cat.key}
-                    onClick={() => setSelectedCategory(cat.key)}
+                    key={cat.code}
+                    onClick={() => setSelectedCategory(cat.code)}
                     className={`px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
-                      selectedCategory === cat.key
+                      selectedCategory === cat.code
                         ? "bg-slate-900 text-white dark:bg-amber-400 dark:text-slate-950 font-bold"
                         : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200"
                     }`}
                   >
-                    {cat.label}
+                    {cat.name}
                   </button>
                 ))}
+
+                <label className="text-[11px] font-mono text-slate-400 uppercase font-bold">Department / Lab:</label>
+                <select value={selectedDepartmentFilter} onChange={(event) => setSelectedDepartmentFilter(event.target.value)} className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800">
+                  <option value="ALL">All departments</option>
+                  {departments.filter((department) => department.isActive).map((department) => <option key={department.id} value={department.code}>{department.name}</option>)}
+                </select>
 
                 <span className="text-[11px] font-mono text-slate-400 uppercase font-bold ml-auto mr-1">Health:</span>
                 {[
@@ -1219,6 +1488,64 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                 ))}
               </div>
             </div>
+
+            {(role === "ADMIN" || role === "MATERIAL_MANAGER") && (
+              <div className="grid gap-4 lg:grid-cols-2">
+                <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+                  <h3 className="mb-3 text-xs font-bold uppercase tracking-wide">Department & Lab Registry</h3>
+                  <form onSubmit={handleCreateDepartment} className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <input required placeholder="Code (e.g. PHYSICS)" value={departmentRegistryForm.code} onChange={(event) => setDepartmentRegistryForm({ ...departmentRegistryForm, code: event.target.value.trim().toUpperCase() })} className="rounded-lg border px-2 py-2 text-xs dark:bg-slate-800" />
+                    <input required placeholder="Department or lab name" value={departmentRegistryForm.name} onChange={(event) => setDepartmentRegistryForm({ ...departmentRegistryForm, name: event.target.value })} className="rounded-lg border px-2 py-2 text-xs dark:bg-slate-800" />
+                    <input placeholder="Dashboard title (optional)" value={departmentRegistryForm.dashboardTitle} onChange={(event) => setDepartmentRegistryForm({ ...departmentRegistryForm, dashboardTitle: event.target.value })} className="rounded-lg border px-2 py-2 text-xs dark:bg-slate-800" />
+                    <button className="rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white">Add Department</button>
+                    <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={departmentRegistryForm.isShared} onChange={(event) => setDepartmentRegistryForm({ ...departmentRegistryForm, isShared: event.target.checked })} />Available to all departments as a shared store</label>
+                    <label className="space-y-1 text-xs sm:col-span-3"><span>Categories available to this operational unit</span><select multiple value={departmentRegistryForm.categories.map(String)} onChange={(event) => setDepartmentRegistryForm({ ...departmentRegistryForm, categories: Array.from(event.target.selectedOptions, (option) => Number(option.value)) })} className="min-h-20 w-full rounded-lg border px-2 py-2 dark:bg-slate-800">{itemCategories.filter((category) => category.isActive).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
+                  </form>
+                  <div className="max-h-36 space-y-1 overflow-y-auto">
+                    {departments.map((department) => <div key={department.id} className="flex items-center justify-between text-xs"><span>{department.name} {department.dashboardTitle && <span className="text-slate-500">— {department.dashboardTitle}</span>} <span className="text-slate-400">({department.code})</span></span><button type="button" onClick={() => void toggleDepartment(department)} className="font-bold text-amber-700">{department.isActive ? "Deactivate" : "Activate"}</button></div>)}
+                  </div>
+                  <div className="mt-3 flex gap-2">
+                    <select value={unitCategoryEditorId} onChange={(event) => {
+                      const department = departments.find((entry) => entry.id === Number(event.target.value));
+                      setUnitCategoryEditorId(event.target.value);
+                      setUnitCategoryEditorValues(department?.categories || []);
+                    }} className="min-w-0 flex-1 rounded-lg border px-2 py-2 text-xs dark:bg-slate-800">
+                      <option value="">Edit operational unit categories</option>
+                      {departments.map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}
+                    </select>
+                    <button type="button" disabled={!unitCategoryEditorId} onClick={() => void saveUnitCategoryAssignments()} className="rounded-lg border px-3 py-2 text-xs font-bold disabled:opacity-50">Save categories</button>
+                  </div>
+                  {unitCategoryEditorId && <select multiple value={unitCategoryEditorValues.map(String)} onChange={(event) => setUnitCategoryEditorValues(Array.from(event.target.selectedOptions, (option) => Number(option.value)))} className="mt-2 min-h-20 w-full rounded-lg border px-2 py-2 text-xs dark:bg-slate-800">{itemCategories.filter((category) => category.isActive).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select>}
+                </section>
+                <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+                  <h3 className="mb-3 text-xs font-bold uppercase tracking-wide">Item Category Registry</h3>
+                  <form onSubmit={handleCreateCategory} className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <input required placeholder="Code (e.g. LAB_APPARATUS)" value={categoryRegistryForm.code} onChange={(event) => setCategoryRegistryForm({ ...categoryRegistryForm, code: event.target.value.trim().toUpperCase() })} className="rounded-lg border px-2 py-2 text-xs dark:bg-slate-800" />
+                    <input required placeholder="Category name" value={categoryRegistryForm.name} onChange={(event) => setCategoryRegistryForm({ ...categoryRegistryForm, name: event.target.value })} className="rounded-lg border px-2 py-2 text-xs dark:bg-slate-800" />
+                    <button className="rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white">Add Category</button>
+                    <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={categoryRegistryForm.requiresChemicalControls} onChange={(event) => setCategoryRegistryForm({ ...categoryRegistryForm, requiresChemicalControls: event.target.checked })} />Chemical / clinical controls</label>
+                    <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={categoryRegistryForm.requiresAssetControls} onChange={(event) => setCategoryRegistryForm({ ...categoryRegistryForm, requiresAssetControls: event.target.checked })} />Equipment / asset details</label>
+                    <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={categoryRegistryForm.requiresExpiryTracking} onChange={(event) => setCategoryRegistryForm({ ...categoryRegistryForm, requiresExpiryTracking: event.target.checked })} />Expiry tracking</label>
+                    <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={categoryRegistryForm.requiresBatchTracking} onChange={(event) => setCategoryRegistryForm({ ...categoryRegistryForm, requiresBatchTracking: event.target.checked })} />Batch / lot tracking</label>
+                    <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={categoryRegistryForm.requiresStorageCondition} onChange={(event) => setCategoryRegistryForm({ ...categoryRegistryForm, requiresStorageCondition: event.target.checked })} />Storage condition</label>
+                    <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={categoryRegistryForm.requiresSpecification} onChange={(event) => setCategoryRegistryForm({ ...categoryRegistryForm, requiresSpecification: event.target.checked })} />Specification / size</label>
+                  </form>
+                  <div className="max-h-36 space-y-1 overflow-y-auto">
+                    {itemCategories.map((category) => <div key={category.id} className="flex items-center justify-between text-xs"><span>{category.name} <span className="text-slate-400">({category.code})</span></span><button type="button" onClick={() => void toggleCategory(category)} className="font-bold text-amber-700">{category.isActive ? "Deactivate" : "Activate"}</button></div>)}
+                  </div>
+                </section>
+                <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900 lg:col-span-2">
+                  <h3 className="mb-3 text-xs font-bold uppercase tracking-wide">MMS User Unit Assignment</h3>
+                  <form onSubmit={assignOperationalUser} className="grid gap-3 md:grid-cols-2">
+                    <label className="space-y-1 text-xs"><span className="font-semibold">Existing user</span><select required value={unitAssignmentForm.userId} onChange={(event) => setUnitAssignmentForm({ ...unitAssignmentForm, userId: event.target.value })} className="w-full rounded-lg border px-2 py-2 dark:bg-slate-800"><option value="">Select user</option>{mmsUsers.map((entry) => <option key={entry.id} value={entry.id}>{entry.fullName} ({entry.username}) — {entry.role}</option>)}</select></label>
+                    <label className="space-y-1 text-xs"><span className="font-semibold">MMS platform role</span><select value={unitAssignmentForm.role} onChange={(event) => setUnitAssignmentForm({ ...unitAssignmentForm, role: event.target.value })} className="w-full rounded-lg border px-2 py-2 dark:bg-slate-800">{["STOREKEEPER", "PROCUREMENT_FINANCE", "SAFETY_OFFICER", "SECURITY_GUARD"].map((roleName) => <option key={roleName} value={roleName}>{roleName.replace(/_/g, " ")}</option>)}</select></label>
+                    <label className="space-y-1 text-xs"><span className="font-semibold">Operational unit</span><select required value={unitAssignmentForm.unitId} onChange={(event) => setUnitAssignmentForm({ ...unitAssignmentForm, unitId: event.target.value, categoryIds: [] })} className="w-full rounded-lg border px-2 py-2 dark:bg-slate-800"><option value="">Select active unit</option>{departments.filter((department) => department.isActive).map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}</select></label>
+                    <label className="space-y-1 text-xs"><span className="font-semibold">Optional narrower category scope</span><select multiple value={unitAssignmentForm.categoryIds.map(String)} onChange={(event) => setUnitAssignmentForm({ ...unitAssignmentForm, categoryIds: Array.from(event.target.selectedOptions, (option) => Number(option.value)) })} className="min-h-20 w-full rounded-lg border px-2 py-2 dark:bg-slate-800" disabled={!departments.some((department) => department.id === Number(unitAssignmentForm.unitId))}>{itemCategories.filter((category) => category.isActive && departments.find((department) => department.id === Number(unitAssignmentForm.unitId))?.categories.includes(category.id)).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
+                    <button className="rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white md:col-span-2">Save MMS assignment</button>
+                  </form>
+                </section>
+              </div>
+            )}
 
             {/* Catalog Data Table */}
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
@@ -1253,6 +1580,9 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                           <td className="py-3.5 px-4 max-w-sm">
                             <div className="font-semibold text-slate-800 dark:text-slate-200 truncate">
                               {item.name}
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              {departments.find((department) => department.code === item.department)?.name || item.department}
                             </div>
                             {item.amharicName && (
                               <div className="text-[11px] text-amber-700 dark:text-amber-400/90 font-serif">
@@ -1330,7 +1660,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 3: MATERIAL REQUISITIONS (MODEL 20 & 22)                 */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "requisitions" && (
+        {canAccessTab("requisitions") && activeTab === "requisitions" && (
           <div className="space-y-5">
             {/* Header info & Filter toolbar */}
             <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-3">
@@ -1361,6 +1691,21 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                       {st.replace("_", " ")}
                     </button>
                   ))}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <select value={selectedReqDepartment} onChange={(event) => setSelectedReqDepartment(event.target.value)} className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
+                    <option value="ALL">All departments / labs</option>
+                    {departments.filter((department) => department.isActive).map((department) => <option key={department.id} value={department.code}>{department.name}</option>)}
+                  </select>
+                  <select value={selectedReqCategory} onChange={(event) => setSelectedReqCategory(event.target.value)} className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
+                    <option value="ALL">All item categories</option>
+                    {itemCategories.filter((category) =>
+                      category.isActive
+                      && (!isUnitScopedUser || (user.mmsAllowedCategoryIds?.length
+                        ? user.mmsAllowedCategoryIds.includes(category.id)
+                        : assignedOperationalUnit?.categories.includes(category.id)))
+                    ).map((category) => <option key={category.id} value={category.code}>{category.name}</option>)}
+                  </select>
                 </div>
               </div>
             </div>
@@ -1522,7 +1867,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 4: INWARD GOODS RECEIVING (MODEL 19 - GRN)               */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "receiving" && (
+        {canAccessTab("receiving") && activeTab === "receiving" && (
           <div className="space-y-5">
             <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div>
@@ -1535,13 +1880,15 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                 </p>
               </div>
 
-              <button
-                onClick={() => setShowReceivingModal(true)}
-                className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition flex items-center space-x-1.5 shadow-xs cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Receive New Delivery (M19)</span>
-              </button>
+              {!isReadOnlyReceiving && (
+                <button
+                  onClick={() => setShowReceivingModal(true)}
+                  className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition flex items-center space-x-1.5 shadow-xs cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Receive New Delivery (M19)</span>
+                </button>
+              )}
             </div>
 
             {/* GRN Records Table */}
@@ -1616,7 +1963,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* ENTERPRISE TAB: PROCUREMENT & PURCHASE ORDERS (PO)            */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "procurement" && (
+        {canAccessTab("procurement") && activeTab === "procurement" && (
           <ProcurementOrdersTab
             user={user}
             inventory={inventory}
@@ -1629,7 +1976,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* ENTERPRISE TAB: DIGITAL STOCK BIN CARD (ቢን ካርድ) LEDGER       */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "bin_card" && (
+        {canAccessTab("bin_card") && activeTab === "bin_card" && (
           <StockBinCardTab
             user={user}
             inventory={inventory}
@@ -1641,22 +1988,67 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* ENTERPRISE TAB: ASSET DECOMMISSIONING & AUCTION BOARD         */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "disposals" && (
-          <AssetDisposalTab
-            user={user}
-            fixedAssets={fixedAssets}
-            disposals={disposals}
-            onRefresh={loadData}
-          />
+        {canAccessTab("disposals") && activeTab === "disposals" && (
+          isReadOnlyAuditor ? (
+            <div className="space-y-5">
+              <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
+                <h2 className="font-bold text-slate-900 dark:text-slate-100">Disposal & Auction Records</h2>
+                <p className="text-xs text-slate-500 mt-1">Read-only disposal register for audit review.</p>
+              </div>
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-500 font-mono text-[11px] uppercase">
+                    <tr>
+                      <th className="py-3 px-4">Reference</th>
+                      <th className="py-3 px-4">Asset</th>
+                      <th className="py-3 px-4">Method</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4">Approved Date</th>
+                      <th className="py-3 px-4 text-right">Book Value</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {disposals.map((disposal) => (
+                      <tr key={disposal.id}>
+                        <td className="py-3 px-4 font-mono font-bold">{disposal.disposalRef}</td>
+                        <td className="py-3 px-4">
+                          <div className="font-semibold">{disposal.equipmentName}</div>
+                          <div className="text-[11px] text-slate-500">{disposal.assetTag}</div>
+                        </td>
+                        <td className="py-3 px-4">{disposal.disposalMethod.replace(/_/g, " ")}</td>
+                        <td className="py-3 px-4">{disposal.status.replace(/_/g, " ")}</td>
+                        <td className="py-3 px-4">{disposal.committeeApprovedDate}</td>
+                        <td className="py-3 px-4 text-right font-mono">{disposal.bookValueETB.toLocaleString()} ETB</td>
+                      </tr>
+                    ))}
+                    {disposals.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-8 text-center text-slate-500">No disposal records available.</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : (
+            <AssetDisposalTab
+              user={user}
+              fixedAssets={fixedAssets}
+              disposals={disposals}
+              onRefresh={loadData}
+            />
+          )
         )}
 
         {/* ------------------------------------------------------------- */}
         {/* ENTERPRISE TAB: CHEMICAL SAFETY & MSDS REGISTRY               */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "chemicals" && (
+        {canAccessTab("chemicals") && activeTab === "chemicals" && (
           <ChemicalSafetyTab
             user={user}
             inventory={inventory}
+            departments={departments}
+            categories={itemCategories}
             hazardousMaterials={hazardousMaterials}
             onRefresh={loadData}
           />
@@ -1665,7 +2057,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* ENTERPRISE TAB: DEPARTMENT STORE BUDGETS & GRANT ASSETS       */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "budgets" && (
+        {canAccessTab("budgets") && activeTab === "budgets" && (
           <DepartmentBudgetsTab
             user={user}
             budgets={departmentBudgets}
@@ -1677,11 +2069,11 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 4.1: MODEL 21 INTER-STORE TRANSFERS                       */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "transfers" && (
+        {canAccessTab("transfers") && activeTab === "transfers" && (
           <InterStoreTransfersTab
-            user={user}
             inventory={inventory}
             transfers={transfers}
+            warehouses={warehouses}
             onRefresh={loadData}
           />
         )}
@@ -1689,11 +2081,12 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 4.2: MODEL 23 PROPERTY RETURNS & CLEARANCE RECOVERY       */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "returns" && (
+        {canAccessTab("returns") && activeTab === "returns" && (
           <PropertyReturnsTab
             user={user}
             inventory={inventory}
             returns={propertyReturns}
+            warehouses={warehouses}
             onRefresh={loadData}
           />
         )}
@@ -1701,7 +2094,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 4.3: CAMPUS SECURITY GATE PASSES                          */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "gate_pass" && (
+        {canAccessTab("gate_pass") && activeTab === "gate_pass" && (
           <CampusGatePassTab
             user={user}
             gatePasses={gatePasses}
@@ -1712,7 +2105,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 5: FIXED ASSET REGISTRY & DEPRECIATION                    */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "fixed_assets" && (
+        {canAccessTab("fixed_assets") && activeTab === "fixed_assets" && (
           <div className="space-y-5">
             <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div>
@@ -1819,7 +2212,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 5.1: EQUIPMENT MAINTENANCE & REPAIR ORDERS                */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "maintenance" && (
+        {canAccessTab("maintenance") && activeTab === "maintenance" && (
           <MaintenanceOrdersTab
             user={user}
             fixedAssets={fixedAssets}
@@ -1831,7 +2224,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 5.2: PHYSICAL INVENTORY & AUDIT RECONCILIATION            */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "audit" && (
+        {canAccessTab("audit") && activeTab === "audit" && (
           <PhysicalAuditTab
             user={user}
             audits={physicalAudits}
@@ -1842,104 +2235,53 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 5.3: BARCODE & ASSET TAG PRINTING SUITE                   */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "asset_tags" && (
+        {canAccessTab("asset_tags") && activeTab === "asset_tags" && (
           <BarcodeTagPrintingTab assets={fixedAssets} />
         )}
 
         {/* ------------------------------------------------------------- */}
         {/* TAB 6: WAREHOUSES & LOCATIONS                                */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "warehouses" && (
+        {canAccessTab("warehouses") && activeTab === "warehouses" && (
           <div className="space-y-6">
             <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
               <h3 className="font-bold text-slate-900 dark:text-slate-100 text-base flex items-center space-x-2">
                 <Warehouse className="w-5 h-5 text-primary" />
-                <span>University Store Facilities & Storage Depots (መጋዘኖች)</span>
+                <span>Warehouse Registry</span>
               </h3>
               <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-                Real-time tracking of storeroom bin racks, safety compliance, inventory segregation, and authorized storekeepers.
+                Register and maintain university warehouse codes, campuses, locations, and active status.
               </p>
+              <form onSubmit={handleCreateWarehouse} className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                <input required placeholder="Code" value={warehouseForm.code} onChange={(e) => setWarehouseForm({ ...warehouseForm, code: e.target.value })} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
+                <input required placeholder="Warehouse name" value={warehouseForm.name} onChange={(e) => setWarehouseForm({ ...warehouseForm, name: e.target.value })} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
+                <input required placeholder="Campus" value={warehouseForm.campus} onChange={(e) => setWarehouseForm({ ...warehouseForm, campus: e.target.value })} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
+                <input placeholder="Location / building" value={warehouseForm.location} onChange={(e) => setWarehouseForm({ ...warehouseForm, location: e.target.value })} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
+                <button disabled={savingWarehouse} className="rounded-lg bg-primary px-3 py-2 text-xs font-bold text-white disabled:opacity-50">{savingWarehouse ? "Saving..." : editingWarehouseId ? "Save changes" : "Add warehouse"}</button>
+                {editingWarehouseId !== null && <button type="button" onClick={() => { setEditingWarehouseId(null); setWarehouseForm({ code: "", name: "", campus: "", location: "" }); }} className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-bold">Cancel edit</button>}
+              </form>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              {[
-                {
-                  name: "Central Store (Tulu Awulia Main Campus)",
-                  code: "WH-MAU-01",
-                  location: "Block H, Ground Floor",
-                  keeper: "Solomon Kassa (Lead Store Manager)",
-                  itemsCount: inventory.filter((i) => i.warehouseLocation.includes("Central Store")).length,
-                  capacity: "85% Utilized",
-                  type: "General Stationery, Office Furniture, Paper & Transcripts",
-                  safety: "Fire suppression system certified, 24/7 CCTV active"
-                },
-                {
-                  name: "ICT & Electronics Store (Main)",
-                  code: "WH-MAU-02",
-                  location: "Block B, Technology Complex",
-                  keeper: "Teklu Assefa (Hardware Specialist)",
-                  itemsCount: inventory.filter((i) => i.warehouseLocation.includes("ICT")).length,
-                  capacity: "62% Utilized",
-                  type: "Desktops, Managed Switches, Fiber Cables, Projectors",
-                  safety: "Anti-static ESD flooring, humidity & temperature regulated"
-                },
-                {
-                  name: "Science & Engineering Lab Store",
-                  code: "WH-MAU-03",
-                  location: "Block C, Engineering Workshop Wings",
-                  keeper: "Girma Worku (Lab Technician)",
-                  itemsCount: inventory.filter((i) => i.warehouseLocation.includes("Engineering")).length,
-                  capacity: "74% Utilized",
-                  type: "Microcontrollers, Oscilloscopes, Multimeters, Soldering Units",
-                  safety: "Lockers with barcode bin access control"
-                },
-                {
-                  name: "Chemical & Hazardous Material Store",
-                  code: "WH-MAU-04",
-                  location: "Science Complex, Isolated North Bunker",
-                  keeper: "Dr. Aster Tadesse (Chemical Safety Officer)",
-                  itemsCount: inventory.filter((i) => i.warehouseLocation.includes("Chemical")).length,
-                  capacity: "45% Utilized",
-                  type: "Organic Solvents, Mineral Acids, Titration Reagents",
-                  safety: "Explosion-proof ventilation, chemical spill containment kits"
-                }
-              ].map((store, idx) => (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {warehouses.map((store) => (
                 <div
-                  key={idx}
-                  className="p-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-3"
+                  key={store.id}
+                  className="p-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs flex items-center justify-between gap-3"
                 >
-                  <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
-                    <span className="font-mono text-xs font-bold text-amber-600 dark:text-amber-400">
-                      {store.code}
-                    </span>
-                    <span className="text-[10px] font-mono bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded font-bold">
-                      {store.capacity}
-                    </span>
-                  </div>
-
-                  <div>
+                  <div className="min-w-0">
+                    <p className="font-mono text-xs font-bold text-amber-600 dark:text-amber-400">{store.code}</p>
                     <h4 className="font-bold text-slate-900 dark:text-slate-100 text-sm">{store.name}</h4>
-                    <p className="text-xs text-slate-500 mt-0.5">{store.location}</p>
+                    <p className="text-xs text-slate-500">{store.campus}{store.location ? ` · ${store.location}` : ""}</p>
                   </div>
-
-                  <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl space-y-1.5 text-xs">
-                    <div className="flex justify-between">
-                      <span className="text-slate-400">Inventory Items:</span>
-                      <strong className="font-mono text-slate-800 dark:text-slate-200">{store.itemsCount} SKUs</strong>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-400">Storekeeper:</span>
-                      <span className="text-slate-700 dark:text-slate-300 font-medium">{store.keeper}</span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 pt-1 border-t border-slate-200/50 dark:border-slate-700/50">
-                      <strong>Stored:</strong> {store.type}
-                    </div>
-                    <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-mono">
-                      ✓ {store.safety}
-                    </div>
+                  <div className="flex shrink-0 gap-1">
+                    <button type="button" onClick={() => { setEditingWarehouseId(store.id); setWarehouseForm({ code: store.code, name: store.name, campus: store.campus, location: store.location }); }} className="rounded-lg border border-slate-300 px-2.5 py-1 text-[10px] font-bold">Edit</button>
+                    <button type="button" onClick={() => handleWarehouseActiveChange(store)} className={`rounded-lg px-2.5 py-1 text-[10px] font-bold ${store.isActive ? "bg-emerald-100 text-emerald-800" : "bg-slate-200 text-slate-600"}`}>
+                      {store.isActive ? "Deactivate" : "Activate"}
+                    </button>
                   </div>
                 </div>
               ))}
+              {warehouses.length === 0 && <p className="text-xs text-slate-500">No warehouses registered yet.</p>}
             </div>
           </div>
         )}
@@ -1947,21 +2289,100 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
         {/* ------------------------------------------------------------- */}
         {/* TAB 7: CAMPUS ALERTS                                         */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "alerts" && (
+        {canAccessTab("alerts") && activeTab === "alerts" && (
           <div className="space-y-4">
-            {/* <SmartCampusAlerts user={user} /> */}
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center shadow-xs">
-              <Radio className="w-10 h-10 text-amber-500 mx-auto mb-3 opacity-50" />
-              <h3 className="font-bold text-slate-900 dark:text-slate-100">Campus Alerts Module</h3>
-              <p className="text-xs text-slate-500 mt-1">This module is currently being integrated.</p>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-bold text-slate-900 dark:text-slate-100">Inventory Reorder, Expiry & Safety Alerts</h3>
+                  <p className="text-xs text-slate-500 mt-1">Department-scoped reorder thresholds, expiry dates, storage limits and safety records.</p>
+                </div>
+                <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-bold text-amber-800">{filteredChemicalAlerts.length + filteredInventoryExpiryAlerts.length + filteredInventoryStorageAlerts.length + filteredLowStockAlerts.length} active</span>
+              </div>
+              <div className="mt-4 flex flex-wrap gap-3">
+                <select value={alertDepartmentFilter} onChange={(event) => setAlertDepartmentFilter(event.target.value)} className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800">
+                  <option value="ALL">All departments / labs</option>
+                  {departments.filter((department) => department.isActive).map((department) => <option key={department.id} value={department.code}>{department.name}</option>)}
+                </select>
+                <select value={alertCategoryFilter} onChange={(event) => setAlertCategoryFilter(event.target.value)} className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800">
+                  <option value="ALL">All item categories</option>
+                  {itemCategories.filter((category) => category.isActive).map((category) => <option key={category.id} value={category.code}>{category.name}</option>)}
+                </select>
+              </div>
             </div>
+            {filteredChemicalAlerts.length === 0 && filteredInventoryExpiryAlerts.length === 0 && filteredInventoryStorageAlerts.length === 0 && filteredLowStockAlerts.length === 0 ? (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center">
+                <CheckCircle2 className="w-9 h-9 text-emerald-500 mx-auto mb-2" />
+                <p className="text-sm font-bold text-slate-800 dark:text-slate-200">No reorder, expiry or safety alerts match these filters.</p>
+              </div>
+            ) : filteredChemicalAlerts.map((item) => {
+              const isOverLimit = item.currentVolume > item.maxAllowableThreshold;
+              const isExpired = item.expirationDate <= todayDate;
+              const severity = item.inspectionStatus === "CRITICAL_ACTION_REQUIRED" ? "Critical action" : "Expiring within 90 days";
+              const cause = isOverLimit
+                ? `Stored volume ${item.currentVolume} ${item.unit} exceeds the ${item.maxAllowableThreshold} ${item.unit} limit`
+                : isExpired
+                  ? `Expired on ${item.expirationDate}`
+                  : `Expires on ${item.expirationDate}`;
+              return (
+                <div key={item.id} className={`rounded-xl border p-4 ${item.inspectionStatus === "CRITICAL_ACTION_REQUIRED" ? "border-red-300 bg-red-50 dark:border-red-900 dark:bg-red-950/30" : "border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/30"}`}>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <AlertTriangle className={`mt-0.5 h-4 w-4 shrink-0 ${item.inspectionStatus === "CRITICAL_ACTION_REQUIRED" ? "text-red-600" : "text-amber-600"}`} />
+                      <div>
+                        <p className="text-xs font-bold text-slate-900 dark:text-slate-100">{item.chemicalName} · {severity}</p>
+                        <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">{cause}</p>
+                        <p className="mt-1 text-[11px] text-slate-500">{item.itemCode} · {item.storageLocation}</p>
+                      </div>
+                    </div>
+                    <button type="button" onClick={() => setActiveTab("chemicals")} className="shrink-0 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-bold text-slate-700 dark:border-slate-700 dark:text-slate-200">Review chemical record</button>
+                  </div>
+                </div>
+              );
+            })}
+            {filteredInventoryExpiryAlerts.map((item) => {
+             const isExpired = Boolean(item.expiryDate && item.expiryDate <= todayDate);
+             return (
+               <div key={`inventory-expiry-${item.id}`} className={`rounded-xl border p-4 ${isExpired ? "border-red-300 bg-red-50 dark:border-red-900 dark:bg-red-950/30" : "border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/30"}`}>
+                 <div className="flex items-center justify-between gap-3">
+                   <div>
+                     <p className="text-xs font-bold text-slate-900 dark:text-slate-100">{item.name} · {isExpired ? "Expired" : "Expiry due within 90 days"}</p>
+                     <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">{item.itemCode} · {departments.find((department) => department.code === item.department)?.name || item.department}</p>
+                   </div>
+                   <button type="button" onClick={() => setActiveTab("catalog")} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-bold text-slate-700 dark:border-slate-700 dark:text-slate-200">Review catalog item</button>
+                 </div>
+               </div>
+             );
+            })}
+            {filteredInventoryStorageAlerts.map((item) => (
+             <div key={`inventory-storage-${item.id}`} className="rounded-xl border border-red-300 bg-red-50 p-4 dark:border-red-900 dark:bg-red-950/30">
+               <div className="flex items-center justify-between gap-3">
+                 <div>
+                   <p className="text-xs font-bold text-slate-900 dark:text-slate-100">{item.name} · Storage limit exceeded</p>
+                   <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">{item.quantityInStock} {item.unit} on hand; limit {item.maxStorageQuantity} · {departments.find((department) => department.code === item.department)?.name || item.department}</p>
+                 </div>
+                 <button type="button" onClick={() => setActiveTab("catalog")} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-bold text-slate-700 dark:border-slate-700 dark:text-slate-200">Review catalog item</button>
+               </div>
+             </div>
+            ))}
+            {filteredLowStockAlerts.map((item) => (
+             <div key={`inventory-reorder-${item.id}`} className={`rounded-xl border p-4 ${item.quantityInStock === 0 ? "border-red-300 bg-red-50 dark:border-red-900 dark:bg-red-950/30" : "border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/30"}`}>
+               <div className="flex items-center justify-between gap-3">
+                 <div>
+                   <p className="text-xs font-bold text-slate-900 dark:text-slate-100">{item.name} · {item.quantityInStock === 0 ? "Out of stock" : "Reorder threshold reached"}</p>
+                   <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">{item.quantityInStock} {item.unit} on hand; reorder threshold {item.minThreshold} · {departments.find((department) => department.code === item.department)?.name || item.department}</p>
+                 </div>
+                 <button type="button" onClick={() => setActiveTab("catalog")} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-bold text-slate-700 dark:border-slate-700 dark:text-slate-200">Review catalog item</button>
+               </div>
+             </div>
+            ))}
           </div>
         )}
 
         {/* ------------------------------------------------------------- */}
         {/* TAB 8: FIXED ASSET HARDWARE & IOT DEVICES TELEMETRY          */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === "hardware_iot" && <HardwareHubTab user={user} />}
+        {canAccessTab("hardware_iot") && activeTab === "hardware_iot" && <HardwareHubTab user={user} />}
       </div>
 
       {/* ------------------------------------------------------------- */}
@@ -2009,20 +2430,23 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                   <div className="space-y-1">
                     <label className="font-bold text-slate-800 dark:text-slate-200">Category (ምድብ) *</label>
                     <select
+                      required
                       value={newItemCategory}
-                      onChange={(e) => setNewItemCategory(e.target.value as any)}
+                      onChange={(e) => setNewItemCategory(e.target.value)}
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none"
                     >
-                      <option value="ICT_ELECTRONICS">ICT & Electronics</option>
-                      <option value="LAB_APPARATUS">Laboratory Apparatus</option>
-                      <option value="CHEMICALS_REAGENTS">Chemicals & Reagents</option>
-                      <option value="OFFICE_STATIONERY">Office Stationery</option>
-                      <option value="ENGINEERING_TOOLS">Engineering Tools</option>
-                      <option value="FURNITURE">Campus Furniture</option>
-                      <option value="DORMITORY_SUPPLIES">Dormitory & Facilities Supplies</option>
-                      <option value="CLINICAL_MEDICAL">Clinical & Medical Supplies</option>
+                      <option value="">Select registered category</option>
+                      {itemCategories.filter((category) => category.isActive).map((category) => <option key={category.id} value={category.code}>{category.name}</option>)}
                     </select>
                   </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-bold text-slate-800 dark:text-slate-200">Department / Laboratory *</label>
+                  <select required disabled={isUnitScopedUser} value={newItemDepartment} onChange={(event) => setNewItemDepartment(event.target.value)} className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900 disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
+                    <option value="">Select registered department or lab</option>
+                    {departments.filter((department) => department.isActive && (!isUnitScopedUser || department.id === user.mmsUnitId)).map((department) => <option key={department.id} value={department.code}>{department.name}</option>)}
+                  </select>
                 </div>
 
                 <div className="space-y-1">
@@ -2066,11 +2490,15 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                     <input
                       type="text"
                       required
-                      placeholder="units, boxes, reels..."
+                      list="mms-unit-measures"
+                      placeholder="kg, quintal, liter, meter, roll, piece, bag..."
                       value={newItemUnit}
                       onChange={(e) => setNewItemUnit(e.target.value)}
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none"
                     />
+                    <datalist id="mms-unit-measures">
+                      {["kg", "quintal", "liter", "meter", "roll", "piece", "bag", "pack", "box", "unit"].map((unit) => <option key={unit} value={unit} />)}
+                    </datalist>
                   </div>
 
                   <div className="space-y-1">
@@ -2102,14 +2530,15 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                   <div className="space-y-1">
                     <label className="font-bold text-slate-800 dark:text-slate-200">Warehouse Location *</label>
                     <select
+                      required
                       value={newItemWarehouse}
                       onChange={(e) => setNewItemWarehouse(e.target.value)}
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none"
                     >
-                      <option value="Central Store (Tulu Awulia)">Central Store (Tulu Awulia)</option>
-                      <option value="ICT & Electronics Store (Main)">ICT & Electronics Store (Main)</option>
-                      <option value="Science & Engineering Lab Store">Science & Engineering Lab Store</option>
-                      <option value="Chemical & Hazardous Material Store">Chemical & Hazardous Material Store</option>
+                      <option value="">Select an active warehouse</option>
+                      {warehouses.filter((warehouse) => warehouse.isActive).map((warehouse) => (
+                        <option key={warehouse.id} value={warehouse.name}>{warehouse.name}</option>
+                      ))}
                     </select>
                   </div>
                 </div>
@@ -2139,7 +2568,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                 </div>
 
                 <div className="space-y-1">
-                  <label className="font-bold text-slate-800 dark:text-slate-200">Technical Specifications & Notes</label>
+                  <label className="font-bold text-slate-800 dark:text-slate-200">Description & Notes</label>
                   <textarea
                     rows={2}
                     placeholder="Enter detailed technical specs, model numbers, warranty terms..."
@@ -2148,6 +2577,43 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none"
                   />
                 </div>
+
+                {(() => {
+                  const chosenCategory = itemCategories.find((category) => category.code === newItemCategory);
+                  return (
+                    <>
+                      {chosenCategory?.requiresSpecification && (
+                        <label className="block space-y-1">
+                          <span className="font-bold">Specification / Size / Gauge</span>
+                          <textarea rows={2} value={newItemSpecs} onChange={(event) => setNewItemSpecs(event.target.value)} className="w-full rounded-lg border px-2 py-2" placeholder="Size, grade, gauge, rating, dimensions, or material specification" />
+                        </label>
+                      )}
+                      {(chosenCategory?.requiresExpiryTracking || chosenCategory?.requiresBatchTracking || chosenCategory?.requiresChemicalControls) && (
+                        <div className="grid grid-cols-1 gap-3 rounded-xl border border-amber-200 bg-amber-50 p-3 sm:grid-cols-2">
+                          {(chosenCategory?.requiresExpiryTracking || chosenCategory?.requiresChemicalControls) && <label className="space-y-1"><span className="font-bold">Expiry / best-before date</span><input type="date" value={newItemExpiry} onChange={(event) => setNewItemExpiry(event.target.value)} className="w-full rounded-lg border px-2 py-2" /></label>}
+                          {chosenCategory?.requiresBatchTracking && <label className="space-y-1"><span className="font-bold">Batch / lot number</span><input value={newItemBatch} onChange={(event) => setNewItemBatch(event.target.value)} className="w-full rounded-lg border px-2 py-2" /></label>}
+                          {chosenCategory?.requiresChemicalControls && <>
+                            <label className="space-y-1"><span className="font-bold">Hazard class</span><input value={newItemHazardClass} onChange={(event) => setNewItemHazardClass(event.target.value)} className="w-full rounded-lg border px-2 py-2" /></label>
+                            <label className="space-y-1"><span className="font-bold">Maximum storage quantity</span><input type="number" min={0} value={newItemStorageLimit} onChange={(event) => setNewItemStorageLimit(event.target.value === "" ? "" : Number(event.target.value))} className="w-full rounded-lg border px-2 py-2" /></label>
+                            <label className="space-y-1 sm:col-span-2"><span className="font-bold">MSDS URL</span><input type="url" value={newItemMsds} onChange={(event) => setNewItemMsds(event.target.value)} className="w-full rounded-lg border px-2 py-2" /></label>
+                          </>}
+                        </div>
+                      )}
+                      {chosenCategory?.requiresStorageCondition && <label className="block space-y-1"><span className="font-bold">Storage condition</span><select value={newItemStorageCondition} onChange={(event) => setNewItemStorageCondition(event.target.value)} className="w-full rounded-lg border px-2 py-2"><option value="">Select storage condition</option><option value="DRY">Dry</option><option value="COLD">Cold storage</option><option value="ROOM_TEMPERATURE">Room temperature</option><option value="CONTROLLED">Other controlled condition</option></select></label>}
+                      {chosenCategory?.requiresAssetControls && (
+                        <div className="grid grid-cols-1 gap-3 rounded-xl border border-blue-200 bg-blue-50 p-3 sm:grid-cols-2">
+                          <label className="space-y-1"><span className="font-bold">Serial number</span><input value={newItemSerial} onChange={(event) => setNewItemSerial(event.target.value)} className="w-full rounded-lg border px-2 py-2" /></label>
+                          <label className="space-y-1"><span className="font-bold">Model number</span><input value={newItemModel} onChange={(event) => setNewItemModel(event.target.value)} className="w-full rounded-lg border px-2 py-2" /></label>
+                          <label className="space-y-1"><span className="font-bold">Asset tag</span><input value={newItemAssetTag} onChange={(event) => setNewItemAssetTag(event.target.value)} className="w-full rounded-lg border px-2 py-2" /></label>
+                          <label className="space-y-1"><span className="font-bold">Condition</span><select value={newItemCondition} onChange={(event) => setNewItemCondition(event.target.value)} className="w-full rounded-lg border px-2 py-2"><option value="NEW">New</option><option value="GOOD">Good</option><option value="NEEDS_REPAIR">Needs repair</option><option value="DAMAGED">Damaged</option></select></label>
+                          <label className="space-y-1"><span className="font-bold">Calibration due</span><input type="date" value={newItemCalibrationDate} onChange={(event) => setNewItemCalibrationDate(event.target.value)} className="w-full rounded-lg border px-2 py-2" /></label>
+                          <label className="space-y-1"><span className="font-bold">Warranty expiry</span><input type="date" value={newItemWarrantyExpiry} onChange={(event) => setNewItemWarrantyExpiry(event.target.value)} className="w-full rounded-lg border px-2 py-2" /></label>
+                          <label className="space-y-1"><span className="font-bold">Room / lab location</span><input value={newItemRoom} onChange={(event) => setNewItemRoom(event.target.value)} className="w-full rounded-lg border px-2 py-2" /></label>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
 
                 <div className="flex justify-end space-x-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                   <button
@@ -2286,7 +2752,7 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
       {/* MODAL: INWARD DELIVERY (MODEL 19 - GRN)                       */}
       {/* ------------------------------------------------------------- */}
       <AnimatePresence>
-        {showReceivingModal && (
+        {showReceivingModal && canAccessTab("receiving") && !isReadOnlyReceiving && (
           <div className="fixed inset-0 z-[999] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
@@ -2351,9 +2817,10 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                   </div>
 
                   <div className="space-y-1">
-                    <label className="font-bold text-slate-800 dark:text-slate-200">Supplier TIN Number</label>
+                    <label className="font-bold text-slate-800 dark:text-slate-200">Supplier TIN Number *</label>
                     <input
                       type="text"
+                      required
                       placeholder="e.g. 0019284109"
                       value={grnSupplierTIN}
                       onChange={(e) => setGrnSupplierTIN(e.target.value)}
@@ -2415,14 +2882,15 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                 <div className="space-y-1">
                   <label className="font-bold text-slate-800 dark:text-slate-200">Destination Warehouse *</label>
                   <select
+                    required
                     value={grnWarehouse}
                     onChange={(e) => setGrnWarehouse(e.target.value)}
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none"
                   >
-                    <option value="Central Store (Tulu Awulia)">Central Store (Tulu Awulia)</option>
-                    <option value="ICT & Electronics Store (Main)">ICT & Electronics Store (Main)</option>
-                    <option value="Science & Engineering Lab Store">Science & Engineering Lab Store</option>
-                    <option value="Chemical & Hazardous Material Store">Chemical & Hazardous Material Store</option>
+                    <option value="">Select an active warehouse</option>
+                    {warehouses.filter((warehouse) => warehouse.isActive).map((warehouse) => (
+                      <option key={warehouse.id} value={warehouse.name}>{warehouse.name}</option>
+                    ))}
                   </select>
                 </div>
 
@@ -2522,6 +2990,14 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                   />
                 </div>
 
+                <div className="space-y-1">
+                  <label className="font-bold text-slate-800 dark:text-slate-200">Asset Category *</label>
+                  <select required value={newAssetCategory} onChange={(event) => setNewAssetCategory(event.target.value)} className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
+                    <option value="">Select registered category</option>
+                    {itemCategories.filter((category) => category.isActive).map((category) => <option key={category.id} value={category.code}>{category.name}</option>)}
+                  </select>
+                </div>
+
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1">
                     <label className="font-bold text-slate-800 dark:text-slate-200">Custodian (ባለአደራ) *</label>
@@ -2536,13 +3012,10 @@ export function MaterialManagerDashboard({ user, onLogout }: MaterialManagerDash
                   </div>
                   <div className="space-y-1">
                     <label className="font-bold text-slate-800 dark:text-slate-200">Department *</label>
-                    <input
-                      type="text"
-                      required
-                      value={newAssetDept}
-                      onChange={(e) => setNewAssetDept(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100"
-                    />
+                    <select required value={newAssetDept} onChange={(e) => setNewAssetDept(e.target.value)} className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
+                      <option value="">Select a registered department</option>
+                      {departments.filter((department) => department.isActive).map((department) => <option key={department.id} value={department.name}>{department.name}</option>)}
+                    </select>
                   </div>
                 </div>
 
