@@ -78,7 +78,8 @@ const formatApiError = (error: unknown): string => {
 };
 
 export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
-  const [activeTab, setActiveTab] = useState<Tab>(user.role === "IT_ADMIN" ? "staff" : "users");
+  const canManageStaff = user.role === "IT_ADMIN" || user.role === "ADMIN";
+  const [activeTab, setActiveTab] = useState<Tab>(canManageStaff ? "staff" : "users");
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [users, setUsers] = useState<User[]>([]);
   const [staffUsers, setStaffUsers] = useState<User[]>([]);
@@ -189,7 +190,7 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
           : Promise.resolve(CampusDatabase.getInventoryItems()), // 👈 ADDED INVENTORY FETCH
         CampusDatabase.getMMSDepartments().catch(() => []),
         CampusDatabase.getMMSItemCategories().catch(() => []),
-        user.role === "IT_ADMIN" ? CampusDatabase.getRegisteredStaff() : Promise.resolve([]),
+        canManageStaff ? CampusDatabase.getRegisteredStaff() : Promise.resolve([]),
       ]);
 
       setUsers(Array.isArray(usersData) ? usersData : []);
@@ -416,8 +417,8 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
     { id: "alerts", label: "Broadcast Alerts", shortLabel: "Alerts", Icon: Radio },
     { id: "media", label: "Video & Media Screen", shortLabel: "Media", Icon: Video },
   ];
-  if (user.role === "IT_ADMIN") {
-    navItems.push({ id: "staff", label: "Staff Registration", shortLabel: "Staff", Icon: UserPlus });
+  if (canManageStaff) {
+    navItems.unshift({ id: "staff", label: "IT Team / User Management", shortLabel: "IT Team", Icon: UserPlus });
   }
 
   const goToTab = (id: string) => {
@@ -619,16 +620,31 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
                   </p>
                 </div>
 
-                <motion.button
-                  onClick={loadData}
-                  disabled={loading}
-                  whileHover={{ scale: 1.03 }}
-                  whileTap={{ scale: 0.97 }}
-                  className="self-start inline-flex items-center space-x-2 px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 backdrop-blur-md text-white text-xs font-bold transition disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
-                  <span>{loading ? "Syncing…" : "Sync Data"}</span>
-                </motion.button>
+                <div className="flex flex-wrap gap-2">
+                  {canManageStaff && (
+                    <motion.button
+                      type="button"
+                      onClick={() => setActiveTab("staff")}
+                      whileHover={{ scale: 1.03 }}
+                      whileTap={{ scale: 0.97 }}
+                      className="self-start inline-flex items-center space-x-2 rounded-xl bg-indigo-500 px-4 py-2.5 text-xs font-bold text-white shadow-lg transition hover:bg-indigo-400"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                      <span>Create Staff Account</span>
+                    </motion.button>
+                  )}
+                  <motion.button
+                    type="button"
+                    onClick={() => void loadData()}
+                    disabled={loading}
+                    whileHover={{ scale: 1.03 }}
+                    whileTap={{ scale: 0.97 }}
+                    className="self-start inline-flex items-center space-x-2 px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 backdrop-blur-md text-white text-xs font-bold transition disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+                    <span>{loading ? "Syncing…" : "Sync Data"}</span>
+                  </motion.button>
+                </div>
               </motion.div>
             </div>
 
@@ -675,7 +691,7 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
 
           <div className="px-4 sm:px-6 md:px-8 py-8 space-y-8">
             <AnimatePresence mode="wait">
-              {activeTab === "staff" && user.role === "IT_ADMIN" && (
+              {activeTab === "staff" && canManageStaff && (
                 <motion.div
                   key="staff-registration"
                   initial={{ opacity: 0, y: 15 }}
@@ -1298,7 +1314,19 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
                     </section>
                   </div>
                   <section className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-                    <h4 className="mb-3 text-xs font-bold uppercase tracking-wide text-slate-800">MMS User Unit Assignment</h4>
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-xs font-bold uppercase tracking-wide text-slate-800">MMS User Unit Assignment</h4>
+                      {canManageStaff && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab("staff")}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-700 hover:bg-indigo-100"
+                        >
+                          <UserPlus className="h-3.5 w-3.5" />
+                          Create Staff Account
+                        </button>
+                      )}
+                    </div>
                     <form onSubmit={assignMMSUser} className="grid gap-3 md:grid-cols-2">
                       <label className="space-y-1 text-xs"><span className="font-semibold">Existing user</span>
                         <select required value={mmsAssignment.userId} onChange={(event) => setMmsAssignment({ ...mmsAssignment, userId: event.target.value })} className="w-full rounded-lg border px-2 py-2">

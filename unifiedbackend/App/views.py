@@ -473,7 +473,7 @@ class StaffRegistrationViewSet(
     viewsets.GenericViewSet,
 ):
     serializer_class = StaffRegistrationSerializer
-    permission_classes = [IsITAdmin]
+    permission_classes = [IsAdminOrITAdmin]
     queryset = User.objects.none()
     generated_password = None
 

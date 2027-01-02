@@ -529,6 +529,35 @@ class StaffRegistrationApiTests(APITestCase):
             2,
         )
 
+    def test_admin_can_use_staff_registration_endpoint(self):
+        admin = get_user_model().objects.create_user(
+            username='staff-provisioning-admin',
+            password='test-password',
+            role='ADMIN',
+        )
+        self.client.force_authenticate(admin)
+
+        payload = self.staff_payload()
+        payload.update({
+            'username': 'admin-created-storekeeper',
+            'role': 'STOREKEEPER',
+            'is_active_registrar': False,
+        })
+        created = self.client.post(
+            reverse('staff-registration-list'),
+            payload,
+            format='json',
+        )
+
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data['role'], 'STOREKEEPER')
+        self.assertTrue(
+            get_user_model().objects.get(username='admin-created-storekeeper').check_password(
+                'TempPass!2027'
+            )
+        )
+        self.assertEqual(self.client.get(reverse('staff-registration-list')).status_code, 200)
+
     def test_it_admin_can_create_mms_staff_with_unit_scope_and_one_time_password(self):
         category = MMSItemCategory.objects.create(code='CLEANING', name='Cleaning supplies')
         unit = MMSDepartment.objects.create(code='CAFETERIA', name='Cafeteria')

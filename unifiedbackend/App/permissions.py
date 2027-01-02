@@ -67,6 +67,11 @@ class IsITAdmin(permissions.BasePermission):
         return request.user.is_authenticated and request.user.role == 'IT_ADMIN'
 
 
+class IsAdminOrITAdmin(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role in {'ADMIN', 'IT_ADMIN'}
+
+
 class IsRegistrar(permissions.BasePermission):
     def has_permission(self, request, view):
         return request.user.is_authenticated and request.user.role == 'REGISTRAR'
