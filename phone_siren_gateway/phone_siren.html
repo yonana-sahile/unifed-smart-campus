@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IoT Siren Simulator</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      text-align: center;
+      padding: 36px 20px;
+      background: #0f172a;
+      color: #f8fafc;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      gap: 18px;
+    }
+    body.alarm {
+      background: #b91c1c;
+      animation: pulse 0.55s infinite alternate;
+    }
+    @keyframes pulse {
+      from { background: #7f1d1d; }
+      to   { background: #ef4444; }
+    }
+    .badge {
+      font-size: 13px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(255,255,255,0.12);
+    }
+    #status {
+      font-size: 32px;
+      font-weight: 800;
+      line-height: 1.2;
+    }
+    #meta {
+      font-size: 14px;
+      opacity: 0.85;
+    }
+    button {
+      font-size: 18px;
+      font-weight: 700;
+      padding: 16px 28px;
+      border-radius: 14px;
+      border: none;
+      cursor: pointer;
+      background: #22c55e;
+      color: #052e16;
+    }
+  </style>
+</head>
+<body>
+  <div class="badge">Unified Smart Campus • Phone IoT Hub</div>
+  <div id="status">STANDBY</div>
+  <div id="meta">Tap once below to arm audio, then control from Dashboard.</div>
+  <button id="arm">Enable Siren Sound</button>
+
+  <script>
+    let ctx = null;
+    let osc = null;
+    let gain = null;
+    let lfo = null;
+    let playing = false;
+    let armed = false;
+
+    const statusEl = document.getElementById('status');
+    const metaEl = document.getElementById('meta');
+    const armBtn = document.getElementById('arm');
+
+    armBtn.addEventListener('click', async () => {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      armed = true;
+      armBtn.style.display = 'none';
+      statusEl.textContent = 'ARMED - WAITING';
+      metaEl.textContent = 'Connected to PC Gateway (polling every 1s)';
+    });
+
+    function startSiren() {
+      if (playing) return;
+      playing = true;
+      document.body.classList.add('alarm');
+      statusEl.textContent = '🚨 SIREN ON';
+      metaEl.textContent = 'Remote control command active';
+
+      if (armed && ctx) {
+        osc = ctx.createOscillator();
+        lfo = ctx.createOscillator();
+        const lfoGain = ctx.createGain();
+        gain = ctx.createGain();
+
+        osc.type = 'sawtooth';
+        osc.frequency.value = 760;
+
+        // Wailing siren modulation
+        lfo.type = 'sine';
+        lfo.frequency.value = 2.5;
+        lfoGain.gain.value = 220;
+        lfo.connect(lfoGain);
+        lfoGain.connect(osc.frequency);
+
+        gain.gain.value = 0.18;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+
+        osc.start();
+        lfo.start();
+      }
+
+      if (navigator.vibrate) {
+        navigator.vibrate([500, 200, 500, 200, 500]);
+      }
+    }
+
+    function stopSiren() {
+      if (!playing) return;
+      playing = false;
+      document.body.classList.remove('alarm');
+      statusEl.textContent = 'ARMED - WAITING';
+      metaEl.textContent = 'Siren stopped';
+
+      try { if (osc) osc.stop(); } catch (e) {}
+      try { if (lfo) lfo.stop(); } catch (e) {}
+      osc = null;
+      lfo = null;
+      gain = null;
+
+      if (navigator.vibrate) {
+        navigator.vibrate(0);
+      }
+    }
+
+    async function pollState() {
+      try {
+        const res = await fetch('/siren-state', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.siren_on) {
+          startSiren();
+        } else {
+          stopSiren();
+        }
+      } catch (err) {
+        if (!playing) {
+          metaEl.textContent = 'Reconnecting to PC gateway...';
+        }
+      }
+    }
+
+    setInterval(pollState, 1000);
+    pollState();
+  </script>
+</body>
+</html>
