@@ -6,6 +6,9 @@ from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import authenticate
 from django.db.models import Avg, Count, Q, F
+from django.forms.models import model_to_dict
+from django.core.serializers.json import DjangoJSONEncoder
+from django.core.exceptions import PermissionDenied
 from django.utils import timezone
 from django.core.mail import send_mail
 from django.conf import settings
@@ -111,6 +114,141 @@ class BaseViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save()
+
+
+class MMSViewSet(BaseViewSet):
+    permission_classes = [MMSRolePermission]
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        return MMSRolePermission.scope_queryset(self.request.user, queryset)
+
+    @staticmethod
+    def _audit_snapshot(instance):
+        return json.loads(json.dumps(model_to_dict(instance), cls=DjangoJSONEncoder))
+
+    def record_mms_event(self, action_name, instance, before=None):
+        actor = self.request.user
+        MMSAuditEvent.objects.create(
+            actor=actor,
+            actor_name=actor.get_full_name() or actor.username,
+            actor_role=actor.role,
+            action=action_name,
+            record_type=instance._meta.label,
+            record_id=str(instance.pk),
+            before=before,
+            after=self._audit_snapshot(instance),
+        )
+
+    def perform_update(self, serializer):
+        if serializer.instance.__class__.__name__ in {
+            'GoodsReceivingRecord', 'StockBinCardEntry',
+            'InterStoreTransferRecord', 'PropertyReturnRecord',
+        }:
+            raise PermissionDenied(
+                'Posted MMS vouchers are immutable; record a documented correction or reversal.'
+            )
+        if serializer.instance.__class__.__name__ == 'CampusGatePassRecord' and self.request.user.role == 'SECURITY_GUARD':
+            if set(serializer.validated_data) != {'status'}:
+                raise DRFValidationError({
+                    'detail': 'Security checkout accepts only the status transition to CHECKED_OUT.'
+                })
+            if serializer.instance.status != 'AUTHORIZED':
+                raise DRFValidationError({'status': 'Only an authorized, not-yet-checked-out pass may exit.'})
+            if serializer.validated_data['status'] != 'CHECKED_OUT':
+                raise DRFValidationError({'status': 'Security may only confirm CHECKED_OUT.'})
+            if serializer.instance.validUntil <= timezone.now():
+                raise DRFValidationError({'status': 'This gate pass has expired.'})
+            before = self._audit_snapshot(serializer.instance)
+            instance = serializer.save(
+                guardName=self.request.user.get_full_name() or self.request.user.username,
+                securityExitTimestamp=timezone.now(),
+            )
+            self.record_mms_event('GATE_PASS_CHECKED_OUT', instance, before)
+            return
+        if serializer.instance.__class__.__name__ == 'CampusGatePassRecord':
+            raise PermissionDenied('Authorized gate passes are immutable; security checkout is the only permitted update.')
+        if (
+            serializer.instance.__class__.__name__ == 'MaterialInventoryItem'
+            and 'quantityInStock' in serializer.validated_data
+        ):
+            raise DRFValidationError({
+                'quantityInStock': 'Use the audited adjust-stock action to change on-hand quantity.'
+            })
+        if serializer.instance.__class__.__name__ == 'PhysicalAuditEntry':
+            entry = serializer.instance
+            before = self._audit_snapshot(entry)
+            actor = self.request.user
+            if entry.auditSession_id is None:
+                raise DRFValidationError({'detail': 'Legacy audit entries are read-only; start a new session snapshot.'})
+            if entry.auditSession.status == PhysicalAuditSession.CLOSED:
+                raise DRFValidationError({'detail': 'Closed audit sessions and their entries are immutable.'})
+            if 'physicalCount' in serializer.validated_data:
+                if set(serializer.validated_data) - {'physicalCount', 'discrepancyReason', 'varianceReasonCode'}:
+                    raise DRFValidationError({'detail': 'Count updates accept only the physical count and variance explanation.'})
+                if actor.role not in {'AUDITOR', 'ADMIN', 'MATERIAL_MANAGER'}:
+                    raise PermissionDenied('Only an auditor or independent manager may record a physical count.')
+                if entry.isCounted:
+                    raise DRFValidationError({'physicalCount': 'Recorded physical counts are immutable; start a new audit cycle to recount.'})
+                physical_count = serializer.validated_data['physicalCount']
+                if physical_count < 0:
+                    raise DRFValidationError({'physicalCount': 'Physical count cannot be negative.'})
+                variance = physical_count - entry.systemStock
+                reason_code = serializer.validated_data.get('varianceReasonCode', '')
+                if variance != 0 and not reason_code:
+                    raise DRFValidationError({'varianceReasonCode': 'Select a reason code for every non-zero variance.'})
+                serializer.save(
+                    physicalCount=physical_count,
+                    variance=variance,
+                    varianceValueETB=variance * entry.unitCostETB,
+                    isCounted=True,
+                    countedBy=actor,
+                    countedAt=timezone.now(),
+                    auditorName=actor.get_full_name() or actor.username,
+                    reconciliationStatus='PENDING_REVIEW',
+                )
+                self.record_mms_event('COUNT_RECORDED', serializer.instance, before)
+                return
+            if 'reconciliationStatus' in serializer.validated_data:
+                if set(serializer.validated_data) - {'reconciliationStatus', 'discrepancyReason'}:
+                    raise DRFValidationError({'detail': 'Reconciliation accepts only its status and approval note.'})
+                if entry.reconciliationStatus != 'PENDING_REVIEW':
+                    raise DRFValidationError({'reconciliationStatus': 'Approved audit entries are immutable.'})
+                if actor.role not in {'ADMIN', 'MATERIAL_MANAGER'}:
+                    raise PermissionDenied('Only an independent manager may approve audit reconciliation.')
+                if not entry.isCounted:
+                    raise DRFValidationError({'reconciliationStatus': 'A physical count must be recorded before reconciliation.'})
+                if entry.countedBy_id == actor.pk:
+                    raise DRFValidationError({'reconciliationStatus': 'The counter cannot approve their own reconciliation.'})
+                if serializer.validated_data['reconciliationStatus'] != 'RECONCILED':
+                    raise DRFValidationError({'reconciliationStatus': 'Audit entries cannot be reopened or overwritten.'})
+                instance = serializer.save()
+                self.record_mms_event('RECONCILED', instance, before)
+                return
+            raise DRFValidationError({'error': 'Audit entries may only record a count or independent reconciliation.'})
+        before = self._audit_snapshot(serializer.instance)
+        instance = serializer.save()
+        self.record_mms_event('UPDATED', instance, before)
+
+    def perform_destroy(self, instance):
+        raise PermissionDenied(
+            'MMS records are retained for auditability; use a documented cancellation or reversal.'
+        )
+
+    def perform_create(self, serializer):
+        if serializer.instance is not None:
+            raise DRFValidationError({'detail': 'This MMS record cannot be recreated.'})
+        model_name = serializer.Meta.model.__name__
+        actor_name = self.request.user.get_full_name() or self.request.user.username
+        if model_name == 'CampusGatePassRecord':
+            if serializer.validated_data.get('status', 'AUTHORIZED') != 'AUTHORIZED':
+                raise DRFValidationError({'status': 'A gate pass must be created as AUTHORIZED; security records checkout separately.'})
+            if serializer.validated_data.get('validUntil') <= timezone.now():
+                raise DRFValidationError({'validUntil': 'A gate pass must have a future expiry time.'})
+            instance = serializer.save(authorizedBy=actor_name)
+        else:
+            instance = serializer.save()
+        self.record_mms_event('CREATED', instance)
 
 
 def _student_course_ids(user):
@@ -2050,10 +2188,11 @@ class DormMaintenanceRequestViewSet(BaseViewSet):
 # MATERIAL MANAGEMENT SYSTEM (MMS) VIEWSETS
 # =====================================================================
 
-class MaterialInventoryItemViewSet(BaseViewSet):
+class MaterialInventoryItemViewSet(MMSViewSet):
     queryset = MaterialInventoryItem.objects.all().order_by('-id')
     serializer_class = MaterialInventoryItemSerializer
 
+    @transaction.atomic
     def perform_create(self, serializer):
         item = serializer.save()
         item.totalValueETB = (item.quantityInStock or 0) * (item.unitCostETB or 0)
@@ -2065,21 +2204,59 @@ class MaterialInventoryItemViewSet(BaseViewSet):
             item.status = 'IN_STOCK'
         item.lastRestocked = timezone.localdate()
         item.save(update_fields=['totalValueETB', 'status', 'lastRestocked'])
+        if item.quantityInStock > 0:
+            StockBinCardEntry.objects.create(
+                itemId=str(item.id),
+                itemCode=item.itemCode,
+                itemName=item.name,
+                voucherType='OPENING_BALANCE',
+                voucherNumber=f"OPEN-{uuid.uuid4().hex[:12].upper()}",
+                warehouseLocation=item.warehouseLocation,
+                quantityIn=item.quantityInStock,
+                balanceStock=item.quantityInStock,
+                performedBy=self.request.user.get_full_name() or self.request.user.username,
+                remarks='Opening balance entered when the stock item was first catalogued.',
+            )
+        self.record_mms_event('CREATED', item)
 
     @action(detail=True, methods=['post'], url_path='adjust-stock')
+    @transaction.atomic
     def adjust_stock(self, request, pk=None):
-        item = self.get_object()
+        item = MaterialInventoryItem.objects.select_for_update().get(pk=pk)
+        self.check_object_permissions(request, item)
+        before = self._audit_snapshot(item)
         try:
             delta = int(request.data.get('delta', 0))
         except (TypeError, ValueError):
             return Response({'error': 'delta must be an integer.'}, status=status.HTTP_400_BAD_REQUEST)
         if delta == 0:
             return Response({'error': 'delta cannot be zero.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not (request.data.get('reason') or '').strip():
+            return Response({'error': 'A documented adjustment reason is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        reason = (request.data.get('reason') or 'Manual adjustment')[:255]
-        performed_by = request.data.get('performed_by') or request.user.full_name
-
-        new_qty = max(0, (item.quantityInStock or 0) + delta)
+        reason = request.data['reason'].strip()[:255]
+        current_qty = item.quantityInStock or 0
+        item_rows = list(StockBinCardEntry.objects.select_for_update().filter(itemId=str(item.id)))
+        location_rows = [entry for entry in item_rows if entry.warehouseLocation == item.warehouseLocation]
+        if location_rows:
+            location_balance = sum(
+                (entry.quantityIn or 0) - (entry.quantityOut or 0)
+                for entry in location_rows
+            )
+        else:
+            location_balance = current_qty if not item_rows else 0
+        new_location_balance = location_balance + delta
+        if new_location_balance < 0:
+            return Response(
+                {'error': f'Adjustment would make warehouse balance negative; current balance is {location_balance}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        new_qty = current_qty + delta
+        if new_qty < 0:
+            return Response(
+                {'error': f'Adjustment would make stock negative; current balance is {current_qty}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         item.quantityInStock = new_qty
         item.totalValueETB = new_qty * (item.unitCostETB or 0)
 
@@ -2089,51 +2266,52 @@ class MaterialInventoryItemViewSet(BaseViewSet):
             item.status = 'LOW_STOCK'
         else:
             item.status = 'IN_STOCK'
-        item.save()
+        item.save(update_fields=['quantityInStock', 'totalValueETB', 'status'])
 
-        try:
-            prev = (
-                StockBinCardEntry.objects
-                .filter(itemId=item.id)
-                .order_by('-timestamp')
-                .first()
-            )
-            prev_balance = prev.balanceStock if prev else (new_qty - delta)
-
-            StockBinCardEntry.objects.create(
-                itemId=item.id,
-                itemCode=item.itemCode,
-                itemName=item.name,
-                voucherType='AUDIT_ADJUSTMENT',
-                voucherNumber=f"ADJ-{int(timezone.now().timestamp())}",
-                warehouseLocation=item.warehouseLocation,
-                quantityIn=max(0, delta),
-                quantityOut=max(0, -delta),
-                balanceStock=prev_balance + delta,
-                performedBy=performed_by,
-                remarks=reason,
-            )
-            print("✅ [adjust_stock] Successfully created Bin Card Entry!")
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            print(f"❌ [adjust_stock] bin-card log failed: {e}")
+        StockBinCardEntry.objects.create(
+            itemId=str(item.id),
+            itemCode=item.itemCode,
+            itemName=item.name,
+            voucherType='AUDIT_ADJUSTMENT',
+            voucherNumber=f"ADJ-{uuid.uuid4().hex[:12].upper()}",
+            warehouseLocation=item.warehouseLocation,
+            quantityIn=max(0, delta),
+            quantityOut=max(0, -delta),
+            balanceStock=new_location_balance,
+            performedBy=request.user.get_full_name() or request.user.username,
+            remarks=reason,
+        )
+        self.record_mms_event('STOCK_ADJUSTED', item, before)
 
         return Response(self.get_serializer(item).data)
 
 
-class MaterialRequisitionViewSet(BaseViewSet):
+class MaterialRequisitionViewSet(MMSViewSet):
     """
     Model 20 / 22 requisitions.
 
-    When a requisition moves from PENDING_APPROVAL to APPROVED (or straight to
-    DISPATCHED), stock is deducted from the catalog and an OUT entry is written
-    to the Stock Bin Card. Stock is deducted only ONCE per requisition.
-    If any requested item has insufficient stock, nothing is changed and a
-    clear validation error is returned.
+    Stock is issued only on dispatch, after a separate approval. Neither state
+    transition can be performed by the requester or by the same approver.
     """
     queryset = MaterialRequisition.objects.all().order_by('-id')
     serializer_class = MaterialRequisitionSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.request.user.role in {'INSTRUCTOR', 'TEACHER'}:
+            return queryset.filter(requesterId=str(self.request.user.pk))
+        return queryset
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        instance = serializer.save(
+            requesterId=str(user.pk),
+            requesterName=user.get_full_name() or user.username,
+            requesterRole=user.role,
+            createdBy=user,
+        )
+        self.record_mms_event('CREATED', instance)
+        return instance
 
     @staticmethod
     def _find_inventory(raw_item_id):
@@ -2145,61 +2323,96 @@ class MaterialRequisitionViewSet(BaseViewSet):
 
     @transaction.atomic
     def perform_update(self, serializer):
-        # Status BEFORE this update
-        old_status = serializer.instance.status
+        requisition = MaterialRequisition.objects.select_for_update().get(pk=serializer.instance.pk)
+        old_status = requisition.status
+        new_status = serializer.validated_data.get('status', old_status)
+        changed_fields = set(serializer.validated_data) - {'status', 'remarks'}
+        if changed_fields:
+            raise DRFValidationError({'error': 'Requisition details are immutable after submission.'})
+        if new_status == old_status:
+            return super().perform_update(serializer)
 
-        # Save the update (e.g. status -> APPROVED)
-        requisition = serializer.save()
-
-        issuing_now = (
-            requisition.status in ("APPROVED", "DISPATCHED")
-            and old_status not in ("APPROVED", "DISPATCHED")
-        )
-        if not issuing_now:
+        actor = self.request.user
+        if old_status == 'PENDING_APPROVAL' and new_status in {'APPROVED', 'REJECTED'}:
+            if requisition.requesterId == str(actor.pk):
+                raise DRFValidationError({'error': 'The requester cannot approve or reject their own requisition.'})
+            if new_status == 'REJECTED' and not (serializer.validated_data.get('remarks') or '').strip():
+                raise DRFValidationError({'remarks': 'A rejection reason is required.'})
+            if new_status == 'APPROVED':
+                instance = serializer.save(
+                    approvedBy=actor.get_full_name() or actor.username,
+                    approvedByUser=actor,
+                )
+                self.record_mms_event('APPROVED', instance)
+            else:
+                super().perform_update(serializer)
             return
 
-        # Official Model 22 issue-note number
-        if hasattr(requisition, 'dispatchVoucherNumber') and not requisition.dispatchVoucherNumber:
-            requisition.dispatchVoucherNumber = f"M22-{timezone.now().year}-{requisition.id:04d}"
-            requisition.save(update_fields=['dispatchVoucherNumber'])
+        if old_status != 'APPROVED' or new_status != 'DISPATCHED':
+            raise DRFValidationError({'status': f'Invalid requisition transition: {old_status} -> {new_status}.'})
+        if requisition.approvedByUser_id is None:
+            raise DRFValidationError({'status': 'This requisition has no recorded approver and requires review before dispatch.'})
+        if requisition.approvedByUser_id == actor.pk:
+            raise DRFValidationError({'status': 'A different authorized user must dispatch an approved requisition.'})
 
-        voucher_number = (
-            getattr(requisition, 'dispatchVoucherNumber', None)
-            or f"M22-{timezone.now().year}-{requisition.id:04d}"
-        )
-        approver = (
-            getattr(requisition, 'approvedBy', None)
-            or getattr(self.request.user, 'full_name', None)
-            or "Store Manager"
-        )
+        # Official Model 22 issue-note number
+        if not requisition.dispatchVoucherNumber:
+            requisition.dispatchVoucherNumber = f"M22-{timezone.now().year}-{requisition.id:04d}"
+        voucher_number = requisition.dispatchVoucherNumber
+
+        requisition.status = 'DISPATCHED'
+        requisition.dispatchedByUser = actor
+        if 'remarks' in serializer.validated_data:
+            requisition.remarks = serializer.validated_data['remarks']
+        requisition.save(update_fields=['status', 'dispatchVoucherNumber', 'dispatchedByUser', 'remarks'])
 
         lines = list(requisition.items.all())
 
         # 1) Validate ALL lines first so we never half-issue a requisition
         shortages = []
         resolved = []
+        requested_by_item = {}
         for line in lines:
             inv = self._find_inventory(line.itemId)
             if inv is None:
-                # Item not found in catalog: skip stock movement for this line
-                continue
-            if (inv.quantityInStock or 0) < line.quantityRequested:
-                shortages.append(
-                    f"{inv.itemCode} - {inv.name}: only {inv.quantityInStock} in stock, "
-                    f"{line.quantityRequested} requested"
-                )
+                raise DRFValidationError({
+                    'items': f'{line.itemCode} is not in the stock catalog. Route this requisition through procurement.'
+                })
+            if line.quantityRequested <= 0:
+                raise DRFValidationError({'items': f'{line.itemCode} must have a positive requested quantity.'})
+            if line.itemCode != inv.itemCode:
+                raise DRFValidationError({'items': f'{line.itemCode} does not match the catalog item.'})
+            requested_by_item[inv.id] = requested_by_item.get(inv.id, 0) + line.quantityRequested
             resolved.append((line, inv))
 
+        warehouse_balances = {}
+        for _, inv in resolved:
+            if inv.id in warehouse_balances:
+                continue
+            item_rows = list(StockBinCardEntry.objects.select_for_update().filter(itemId=str(inv.id)))
+            location_rows = [entry for entry in item_rows if entry.warehouseLocation == inv.warehouseLocation]
+            warehouse_balances[inv.id] = (
+                sum((entry.quantityIn or 0) - (entry.quantityOut or 0) for entry in location_rows)
+                if location_rows else (inv.quantityInStock or 0) if not item_rows else 0
+            )
+            available = warehouse_balances[inv.id]
+            requested = requested_by_item[inv.id]
+            global_available = inv.quantityInStock or 0
+            if available < requested or global_available < requested:
+                shortages.append(
+                    f"{inv.itemCode} - {inv.name}: only {min(available, global_available)} available "
+                    f"in its assigned warehouse and catalog balance, {requested} requested"
+                )
         if shortages:
-            # Raising inside @transaction.atomic rolls back the status change too
             raise DRFValidationError({
-                'error': 'Insufficient stock to issue this requisition.',
+                'error': 'Insufficient stock to issue this requisition. Create a procurement request instead.',
                 'details': shortages,
             })
 
         # 2) Deduct stock + write OUT bin-card entries
         for line, inv in resolved:
             qty = line.quantityRequested
+            warehouse_balances[inv.id] -= qty
             inv.quantityInStock = (inv.quantityInStock or 0) - qty
 
             if inv.quantityInStock <= 0:
@@ -2221,107 +2434,350 @@ class MaterialRequisitionViewSet(BaseViewSet):
                 warehouseLocation=inv.warehouseLocation,
                 quantityIn=0,
                 quantityOut=qty,
-                balanceStock=inv.quantityInStock,
-                performedBy=approver,
+                balanceStock=warehouse_balances[inv.id],
+                performedBy=actor.get_full_name() or actor.username,
                 remarks=f"Issued via Model 22 to {requisition.requesterName}",
             )
+        self.record_mms_event('DISPATCHED', requisition)
 
 
-class FixedAssetItemViewSet(BaseViewSet):
+class FixedAssetItemViewSet(MMSViewSet):
     queryset = FixedAssetItem.objects.all().order_by('-id')
     serializer_class = FixedAssetItemSerializer
 
 
-class GoodsReceivingRecordViewSet(BaseViewSet):
+class GoodsReceivingRecordViewSet(MMSViewSet):
     queryset = GoodsReceivingRecord.objects.all().order_by('-id')
     serializer_class = GoodsReceivingRecordSerializer
 
+    @transaction.atomic
+    def perform_create(self, serializer):
+        actor = self.request.user
+        if actor.role not in {'STOREKEEPER', 'ADMIN'} and not actor.is_superuser:
+            raise PermissionDenied('Model 19 receipt must be recorded by a storekeeper independent of procurement.')
+        po = PurchaseOrder.objects.select_for_update().filter(
+            poNumber=serializer.validated_data.get('poNumber')
+        ).first()
+        if po is None:
+            raise DRFValidationError({'poNumber': 'A valid purchase order is required for receiving.'})
+        lifecycle_events = {
+            event.action: event
+            for event in MMSAuditEvent.objects.filter(
+                record_type=po._meta.label,
+                record_id=str(po.pk),
+                action__in=['CREATED', 'PO_APPROVED', 'PO_ISSUED'],
+            )
+        }
+        if set(lifecycle_events) != {'CREATED', 'PO_APPROVED', 'PO_ISSUED'}:
+            raise DRFValidationError({
+                'poNumber': 'Purchase-order maker, approver, and issuer must be identifiable before receipt.'
+            })
+        if any(event.actor_id is None or event.actor_id == actor.pk for event in lifecycle_events.values()):
+            raise PermissionDenied('The receiver must be distinct from the purchase-order maker, approver, and issuer.')
+        record = serializer.save(receivedBy=self.request.user.get_full_name() or self.request.user.username)
+        self.record_mms_event('POSTED', record)
 
-class UniversityVendorViewSet(BaseViewSet):
+
+class UniversityVendorViewSet(MMSViewSet):
     queryset = UniversityVendor.objects.all().order_by('-id')
     serializer_class = UniversityVendorSerializer
 
 
-class PurchaseOrderViewSet(BaseViewSet):
+class PurchaseOrderViewSet(MMSViewSet):
     queryset = PurchaseOrder.objects.all().order_by('-id')
     serializer_class = PurchaseOrderSerializer
 
+    @transaction.atomic
+    def perform_create(self, serializer):
+        if serializer.validated_data.get('status', 'DRAFT') != 'DRAFT':
+            raise DRFValidationError({'status': 'Purchase orders must be created as DRAFT.'})
+        serializer.save(status='DRAFT')
+        self.record_mms_event('CREATED', serializer.instance)
 
-class AssetDisposalRecordViewSet(BaseViewSet):
+    @transaction.atomic
+    def perform_update(self, serializer):
+        po = PurchaseOrder.objects.select_for_update().get(pk=serializer.instance.pk)
+        actor = self.request.user
+        requested_status = serializer.validated_data.get('status')
+        if requested_status is None or requested_status == po.status:
+            if po.status != 'DRAFT':
+                raise DRFValidationError({
+                    'status': 'Only draft purchase orders may be edited; issued orders require a formal amendment.'
+                })
+            return super().perform_update(serializer)
+
+        if set(serializer.validated_data) != {'status'}:
+            raise DRFValidationError({
+                'detail': 'Purchase-order state transitions cannot be combined with document edits.'
+            })
+
+        creator_event = MMSAuditEvent.objects.filter(
+            record_type=po._meta.label,
+            record_id=str(po.pk),
+            action='CREATED',
+        ).order_by('timestamp', 'id').first()
+        if creator_event is None:
+            raise DRFValidationError({
+                'status': 'This legacy purchase order has no recorded maker; its transition requires independent review.'
+            })
+        if creator_event.actor_id is None:
+            raise DRFValidationError({
+                'status': 'This purchase order has no identifiable maker; its transition requires independent review.'
+            })
+        if requested_status == 'FINANCE_APPROVED' and po.status == 'DRAFT':
+            if actor.role not in {'PROCUREMENT_FINANCE', 'ADMIN'}:
+                raise PermissionDenied('Only Procurement & Finance may approve a draft purchase order.')
+            if creator_event.actor_id == actor.pk:
+                raise PermissionDenied('The purchase-order maker cannot approve their own order.')
+            instance = serializer.save(approvedBy=actor.get_full_name() or actor.username)
+            self.record_mms_event('PO_APPROVED', instance, self._audit_snapshot(po))
+            return
+
+        if requested_status == 'ISSUED_TO_VENDOR' and po.status == 'FINANCE_APPROVED':
+            if actor.role not in {'MATERIAL_MANAGER', 'ADMIN'}:
+                raise PermissionDenied('Only the authorized purchasing manager may issue an approved purchase order.')
+            approval_event = MMSAuditEvent.objects.filter(
+                record_type=po._meta.label,
+                record_id=str(po.pk),
+                action='PO_APPROVED',
+            ).order_by('-timestamp', '-id').first()
+            if approval_event is None:
+                raise DRFValidationError({'status': 'The purchase order has no recorded finance approval.'})
+            if approval_event.actor_id is None:
+                raise DRFValidationError({'status': 'The finance approver is not identifiable; the order cannot be issued.'})
+            if actor.pk in {creator_event.actor_id, approval_event.actor_id}:
+                raise PermissionDenied('The issuer must differ from both the purchase-order maker and approver.')
+            instance = serializer.save()
+            self.record_mms_event('PO_ISSUED', instance, self._audit_snapshot(po))
+            return
+
+        raise DRFValidationError({
+            'status': f'Invalid purchase-order transition: {po.status} -> {requested_status}.'
+        })
+
+
+class AssetDisposalRecordViewSet(MMSViewSet):
     queryset = AssetDisposalRecord.objects.all().order_by('-id')
     serializer_class = AssetDisposalRecordSerializer
 
 
-class HazardousMaterialRecordViewSet(BaseViewSet):
+class HazardousMaterialRecordViewSet(MMSViewSet):
     queryset = HazardousMaterialRecord.objects.all().order_by('-id')
     serializer_class = HazardousMaterialRecordSerializer
 
 
-class StockBinCardEntryViewSet(BaseViewSet):
+class StockBinCardEntryViewSet(MMSViewSet):
     queryset = StockBinCardEntry.objects.all().order_by('-timestamp')
     serializer_class = StockBinCardEntrySerializer
 
 
-class DepartmentStoreBudgetViewSet(BaseViewSet):
+class DepartmentStoreBudgetViewSet(MMSViewSet):
     queryset = DepartmentStoreBudget.objects.all().order_by('-id')
     serializer_class = DepartmentStoreBudgetSerializer
 
 
-class DonationGrantAssetViewSet(BaseViewSet):
+class DonationGrantAssetViewSet(MMSViewSet):
     queryset = DonationGrantAsset.objects.all().order_by('-id')
     serializer_class = DonationGrantAssetSerializer
 
 
-class InterStoreTransferRecordViewSet(BaseViewSet):
+class WarehouseViewSet(MMSViewSet):
+    queryset = Warehouse.objects.all().order_by('campus', 'name')
+    serializer_class = WarehouseSerializer
+
+    def perform_update(self, serializer):
+        warehouse = serializer.instance
+        if serializer.validated_data.get('name', warehouse.name) != warehouse.name:
+            referenced = (
+                MaterialInventoryItem.objects.filter(warehouseLocation=warehouse.name).exists()
+                or StockBinCardEntry.objects.filter(warehouseLocation=warehouse.name).exists()
+                or InterStoreTransferRecord.objects.filter(
+                    Q(sourceWarehouse=warehouse.name) | Q(destinationWarehouse=warehouse.name)
+                ).exists()
+                or PropertyReturnRecord.objects.filter(warehouseLocation=warehouse.name).exists()
+            )
+            if referenced:
+                raise DRFValidationError({
+                    'name': 'Warehouse names cannot change after ledger or voucher records reference them.'
+                })
+        if warehouse.isActive and serializer.validated_data.get('isActive') is False:
+            pending_transfer = InterStoreTransferRecord.objects.filter(status='IN_TRANSIT').filter(
+                Q(sourceWarehouse=warehouse.name) | Q(destinationWarehouse=warehouse.name)
+            ).exists()
+            if pending_transfer:
+                raise DRFValidationError({
+                    'isActive': 'Complete or cancel pending transfers before deactivating this warehouse.'
+                })
+        super().perform_update(serializer)
+
+
+class MMSDepartmentViewSet(MMSViewSet):
+    queryset = MMSDepartment.objects.all()
+    serializer_class = MMSDepartmentSerializer
+
+    def perform_update(self, serializer):
+        department = serializer.instance
+        code = serializer.validated_data.get('code', department.code)
+        name = serializer.validated_data.get('name', department.name)
+        if (code != department.code or name != department.name) and (
+            MaterialInventoryItem.objects.filter(department=department.code).exists()
+            or HazardousMaterialRecord.objects.filter(department=department.code).exists()
+            or MaterialRequisition.objects.filter(department__in=[department.code, department.name]).exists()
+            or User.objects.filter(department__in=[department.code, department.name]).exists()
+        ):
+            raise DRFValidationError({
+                'code': 'Department code and name cannot change while user or MMS records reference them.'
+            })
+        super().perform_update(serializer)
+
+
+class MMSItemCategoryViewSet(MMSViewSet):
+    queryset = MMSItemCategory.objects.all()
+    serializer_class = MMSItemCategorySerializer
+
+    def perform_update(self, serializer):
+        category = serializer.instance
+        if serializer.validated_data.get('code', category.code) != category.code and MaterialInventoryItem.objects.filter(
+            category=category.code
+        ).exists():
+            raise DRFValidationError({
+                'code': 'Category codes cannot change while inventory records reference them.'
+            })
+        super().perform_update(serializer)
+
+
+class InterStoreTransferRecordViewSet(MMSViewSet):
     queryset = InterStoreTransferRecord.objects.all().order_by('-id')
     serializer_class = InterStoreTransferRecordSerializer
 
     @transaction.atomic
     def perform_create(self, serializer):
-        transfer = serializer.save()
+        actor = self.request.user
+        actor_name = actor.get_full_name() or actor.username
+        transfer = serializer.save(
+            initiatedBy=actor_name,
+            status='IN_TRANSIT',
+        )
+        self.record_mms_event('CREATED', transfer)
 
-        # Loop through the items being transferred
+    @action(detail=True, methods=['post'])
+    @transaction.atomic
+    def receive(self, request, pk=None):
+        self.get_object()
+        transfer = InterStoreTransferRecord.objects.select_for_update().get(pk=pk)
+        if transfer.status != 'IN_TRANSIT':
+            raise DRFValidationError({'status': 'Only in-transit transfers can be received.'})
+        creator_event = MMSAuditEvent.objects.filter(
+            record_type=transfer._meta.label,
+            record_id=str(transfer.pk),
+            action='CREATED',
+        ).order_by('timestamp', 'id').first()
+        if creator_event is None or creator_event.actor_id is None:
+            raise DRFValidationError({'status': 'Transfer initiator is not identifiable; receipt is blocked.'})
+        if creator_event.actor_id == request.user.pk:
+            raise PermissionDenied('The transfer initiator cannot confirm receipt at the destination.')
+
+        source = Warehouse.objects.filter(name=transfer.sourceWarehouse, isActive=True).first()
+        destination = Warehouse.objects.filter(name=transfer.destinationWarehouse, isActive=True).first()
+        if source is None or destination is None:
+            raise DRFValidationError({'detail': 'Both transfer warehouses must remain active to post receipt.'})
+
+        requested_by_item = {}
         for item in transfer.items.all():
-            inv = MaterialInventoryItem.objects.filter(id=item.itemId).first()
-            if inv:
-                # 1. Log the OUT transaction (Source Warehouse)
+            requested_by_item[item.itemId] = requested_by_item.get(item.itemId, 0) + item.quantity
+
+        for item_id, quantity in requested_by_item.items():
+            inventory = MaterialInventoryItem.objects.select_for_update().get(pk=item_id)
+            item_rows = list(StockBinCardEntry.objects.select_for_update().filter(itemId=str(inventory.id)))
+            source_rows = [row for row in item_rows if row.warehouseLocation == transfer.sourceWarehouse]
+            if source_rows:
+                source_balance = sum((row.quantityIn or 0) - (row.quantityOut or 0) for row in source_rows)
+            elif not item_rows and inventory.warehouseLocation == transfer.sourceWarehouse:
+                source_balance = inventory.quantityInStock or 0
                 StockBinCardEntry.objects.create(
-                    itemId=str(inv.id),
-                    itemCode=inv.itemCode,
-                    itemName=inv.name,
-                    voucherType='MODEL_21_TRANSFER_OUT',
-                    voucherNumber=transfer.transferNumber,
+                    itemId=str(inventory.id),
+                    itemCode=inventory.itemCode,
+                    itemName=inventory.name,
+                    voucherType='OPENING_BALANCE_CARRY_FORWARD',
+                    voucherNumber=f'OPENING-{inventory.id}',
                     warehouseLocation=transfer.sourceWarehouse,
-                    quantityIn=0,
-                    quantityOut=item.quantity,
-                    balanceStock=inv.quantityInStock,  # Global stock stays the same
-                    performedBy=transfer.initiatedBy,
-                    remarks=f"Transferred to {transfer.destinationWarehouse}",
-                )
-
-                # 2. Log the IN transaction (Destination Warehouse)
-                StockBinCardEntry.objects.create(
-                    itemId=str(inv.id),
-                    itemCode=inv.itemCode,
-                    itemName=inv.name,
-                    voucherType='MODEL_21_TRANSFER_IN',
-                    voucherNumber=transfer.transferNumber,
-                    warehouseLocation=transfer.destinationWarehouse,
-                    quantityIn=item.quantity,
+                    quantityIn=source_balance,
                     quantityOut=0,
-                    balanceStock=inv.quantityInStock,
-                    performedBy=transfer.initiatedBy,
-                    remarks=f"Transferred from {transfer.sourceWarehouse}",
+                    balanceStock=source_balance,
+                    performedBy=request.user.get_full_name() or request.user.username,
+                    remarks='Legacy catalog quantity recorded as the opening warehouse-ledger balance.',
                 )
+            else:
+                source_balance = 0
+            if source_balance < quantity:
+                raise DRFValidationError({
+                    'items': f'Insufficient source balance for {inventory.itemCode}: '
+                    f'{source_balance} available, {quantity} requested.'
+                })
+
+            destination_rows = [row for row in item_rows if row.warehouseLocation == transfer.destinationWarehouse]
+            destination_balance = sum(
+                (row.quantityIn or 0) - (row.quantityOut or 0)
+                for row in destination_rows
+            )
+            if not item_rows and inventory.warehouseLocation == transfer.destinationWarehouse:
+                destination_balance = inventory.quantityInStock or 0
+                StockBinCardEntry.objects.create(
+                    itemId=str(inventory.id),
+                    itemCode=inventory.itemCode,
+                    itemName=inventory.name,
+                    voucherType='OPENING_BALANCE_CARRY_FORWARD',
+                    voucherNumber=f'OPENING-{inventory.id}',
+                    warehouseLocation=transfer.destinationWarehouse,
+                    quantityIn=destination_balance,
+                    quantityOut=0,
+                    balanceStock=destination_balance,
+                    performedBy=request.user.get_full_name() or request.user.username,
+                    remarks='Legacy catalog quantity recorded as the opening warehouse-ledger balance.',
+                )
+            common = {
+                'itemId': str(inventory.id),
+                'itemCode': inventory.itemCode,
+                'itemName': inventory.name,
+                'voucherNumber': transfer.transferNumber,
+                'performedBy': request.user.get_full_name() or request.user.username,
+            }
+            StockBinCardEntry.objects.create(
+                **common,
+                voucherType='MODEL_21_TRANSFER_OUT',
+                warehouseLocation=transfer.sourceWarehouse,
+                quantityIn=0,
+                quantityOut=quantity,
+                balanceStock=source_balance - quantity,
+                remarks=f'Transferred to {transfer.destinationWarehouse}',
+            )
+            StockBinCardEntry.objects.create(
+                **common,
+                voucherType='MODEL_21_TRANSFER_IN',
+                warehouseLocation=transfer.destinationWarehouse,
+                quantityIn=quantity,
+                quantityOut=0,
+                balanceStock=destination_balance + quantity,
+                remarks=f'Transferred from {transfer.sourceWarehouse}',
+            )
+        before = self._audit_snapshot(transfer)
+        transfer.status = 'COMPLETED'
+        transfer.receivedBy = request.user.get_full_name() or request.user.username
+        transfer.receivedDate = timezone.localdate()
+        transfer.save(update_fields=['status', 'receivedBy', 'receivedDate'])
+        self.record_mms_event('TRANSFER_POSTED', transfer, before)
+        return Response(self.get_serializer(transfer).data)
 
 
-class PropertyReturnRecordViewSet(BaseViewSet):
+class PropertyReturnRecordViewSet(MMSViewSet):
     queryset = PropertyReturnRecord.objects.all().order_by('-id')
     serializer_class = PropertyReturnRecordSerializer
 
     @transaction.atomic
     def perform_create(self, serializer):
-        record = serializer.save()
+        record = serializer.save(
+            receivedBy=self.request.user.get_full_name() or self.request.user.username
+        )
         items = list(record.items.all())
 
         if not items:
@@ -2346,9 +2802,22 @@ class PropertyReturnRecordViewSet(BaseViewSet):
                 inv = MaterialRequisitionViewSet._find_inventory(item.itemId)
                 if inv is None:
                     raise DRFValidationError({'items': f"Item in row {index} was not found in the catalog."})
+                if inv.itemCode != item.itemCode:
+                    raise DRFValidationError({'items': f"Item code in row {index} does not match the catalog item."})
                 if item.quantity <= 0:
                     raise DRFValidationError({'items': f"Quantity must be above 0 in row {index}."})
 
+                item_rows = list(StockBinCardEntry.objects.select_for_update().filter(itemId=str(inv.id)))
+                location_rows = [entry for entry in item_rows if entry.warehouseLocation == record.warehouseLocation]
+                if location_rows:
+                    location_balance = sum(
+                        (entry.quantityIn or 0) - (entry.quantityOut or 0)
+                        for entry in location_rows
+                    )
+                elif not item_rows and inv.warehouseLocation == record.warehouseLocation:
+                    location_balance = inv.quantityInStock or 0
+                else:
+                    location_balance = 0
                 inv.quantityInStock = (inv.quantityInStock or 0) + item.quantity
                 inv.status = 'IN_STOCK' if inv.quantityInStock > (inv.minThreshold or 0) else 'LOW_STOCK'
                 inv.totalValueETB = inv.quantityInStock * (inv.unitCostETB or 0)
@@ -2363,27 +2832,31 @@ class PropertyReturnRecordViewSet(BaseViewSet):
                     warehouseLocation=record.warehouseLocation,
                     quantityIn=item.quantity,
                     quantityOut=0,
-                    balanceStock=inv.quantityInStock,
+                    balanceStock=location_balance + item.quantity,
                     performedBy=record.receivedBy,
                     remarks=f"Returned by {record.returnerName}",
                 )
+        self.record_mms_event('RETURN_POSTED', record)
 
 
 
-class CampusGatePassRecordViewSet(BaseViewSet):
+class CampusGatePassRecordViewSet(MMSViewSet):
     queryset = CampusGatePassRecord.objects.all().order_by('-id')
     serializer_class = CampusGatePassRecordSerializer
 
 
-class MaintenanceWorkOrderViewSet(BaseViewSet):
+class MaintenanceWorkOrderViewSet(MMSViewSet):
     queryset = MaintenanceWorkOrder.objects.all().order_by('-id')
     serializer_class = MaintenanceWorkOrderSerializer
 
 
 
-class PhysicalAuditEntryViewSet(BaseViewSet):
+class PhysicalAuditEntryViewSet(MMSViewSet):
     queryset = PhysicalAuditEntry.objects.all().order_by('-id')
     serializer_class = PhysicalAuditEntrySerializer
+
+    def create(self, request, *args, **kwargs):
+        raise PermissionDenied('Audit entries are created only as part of a server-generated session snapshot.')
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())
@@ -2406,28 +2879,89 @@ class PhysicalAuditEntryViewSet(BaseViewSet):
         return obj
 
     @action(detail=False, methods=['post'])
+    @transaction.atomic
     def generate_audit(self, request):
-        # Loop through all inventory and create a pending audit entry for each
-        items = MaterialInventoryItem.objects.all()
-        created_count = 0
-        for item in items:
-            # Only create if there isn't already a pending audit for this item
-            if not PhysicalAuditEntry.objects.filter(itemId=str(item.id), reconciliationStatus="PENDING_REVIEW").exists():
-                PhysicalAuditEntry.objects.create(
-                    itemId=str(item.id),
-                    itemCode=item.itemCode,
-                    itemName=item.name,
-                    warehouse=item.warehouseLocation,
-                    systemStock=item.quantityInStock,
-                    physicalCount=item.quantityInStock, # Default to system stock for now
-                    variance=0,
-                    unitCostETB=item.unitCostETB,
-                    varianceValueETB=0,
-                    auditorName=request.user.full_name or "Store Manager",
-                    reconciliationStatus="PENDING_REVIEW"
-                )
-                created_count += 1
-        return Response({'message': f'{created_count} audit entries generated.'})
+        now = timezone.now()
+        session, created = PhysicalAuditSession.objects.get_or_create(
+            status=PhysicalAuditSession.OPEN,
+            defaults={
+                'sessionCode': f"PA-{now:%Y%m%d-%H%M%S%f}",
+                'title': f"Physical Inventory Count - {now:%Y-%m-%d}",
+                'openedBy': request.user,
+            },
+        )
+        if not created:
+            return Response(PhysicalAuditSessionSerializer(session).data)
+        entries = [
+            PhysicalAuditEntry(
+                auditSession=session,
+                itemId=str(item.id),
+                itemCode=item.itemCode,
+                itemName=item.name,
+                warehouse=item.warehouseLocation,
+                systemStock=item.quantityInStock or 0,
+                physicalCount=0,
+                variance=0,
+                unitCostETB=item.unitCostETB or 0,
+                varianceValueETB=0,
+                auditorName=request.user.get_full_name() or request.user.username,
+                reconciliationStatus='PENDING_REVIEW',
+                isCounted=False,
+            )
+            for item in MaterialInventoryItem.objects.all()
+        ]
+        PhysicalAuditEntry.objects.bulk_create(entries)
+        self.record_mms_event('AUDIT_SESSION_OPENED', session)
+        return Response(PhysicalAuditSessionSerializer(session).data, status=status.HTTP_201_CREATED)
+
+    def get_queryset(self):
+        queryset = super().get_queryset().select_related('auditSession', 'countedBy')
+        session_id = self.request.query_params.get('session_id')
+        if session_id:
+            return queryset.filter(auditSession_id=session_id)
+        active_session = PhysicalAuditSession.objects.filter(status=PhysicalAuditSession.OPEN).first()
+        if active_session:
+            return queryset.filter(auditSession=active_session)
+        latest_session = PhysicalAuditSession.objects.first()
+        if latest_session:
+            return queryset.filter(auditSession=latest_session)
+        return queryset.filter(auditSession__isnull=True)
+
+
+class PhysicalAuditSessionViewSet(MMSViewSet):
+    queryset = PhysicalAuditSession.objects.all()
+    serializer_class = PhysicalAuditSessionSerializer
+    http_method_names = ['get', 'post', 'head', 'options']
+
+    def create(self, request, *args, **kwargs):
+        raise PermissionDenied('Open audit sessions through the inventory snapshot action.')
+
+    @action(detail=True, methods=['post'])
+    @transaction.atomic
+    def close(self, request, pk=None):
+        session = PhysicalAuditSession.objects.select_for_update().get(pk=pk)
+        if session.status == PhysicalAuditSession.CLOSED:
+            raise DRFValidationError({'status': 'This audit session is already closed.'})
+        entries = session.entries.all()
+        if entries.filter(isCounted=False).exists():
+            raise DRFValidationError({'detail': 'Count every snapshot entry before closing this session.'})
+        if entries.exclude(reconciliationStatus='RECONCILED').exists():
+            raise DRFValidationError({'detail': 'Independently reconcile every counted entry before closing.'})
+        before = self._audit_snapshot(session)
+        session.status = PhysicalAuditSession.CLOSED
+        session.closedAt = timezone.now()
+        session.closedBy = request.user
+        session.save(update_fields=['status', 'closedAt', 'closedBy'])
+        self.record_mms_event('AUDIT_SESSION_CLOSED', session, before)
+        return Response(self.get_serializer(session).data)
+
+
+class MMSAuditEventViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = MMSAuditEvent.objects.select_related('actor').all()
+    serializer_class = MMSAuditEventSerializer
+    permission_classes = [MMSRolePermission]
+
+
 # =====================================================================
 # HARDWARE & IOT VIEWSETS
 # =====================================================================
