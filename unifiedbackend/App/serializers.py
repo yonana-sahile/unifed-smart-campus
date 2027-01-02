@@ -1,8 +1,11 @@
+from datetime import timedelta
 from rest_framework import serializers
 from django.contrib.auth.password_validation import validate_password
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 from .models import *
+from .permissions import mms_scoped_inventory_queryset
 
 
 # ---------- USER ----------
@@ -11,6 +14,15 @@ class UserSerializer(serializers.ModelSerializer):
         write_only=True,
         required=False,
         allow_blank=True,
+    )
+    mmsUnitCode = serializers.CharField(source='mmsUnit.code', read_only=True, allow_null=True)
+    mmsUnitName = serializers.CharField(source='mmsUnit.name', read_only=True, allow_null=True)
+    mmsDashboardTitle = serializers.CharField(source='mmsUnit.dashboardTitle', read_only=True, allow_null=True)
+    mmsUnit = serializers.PrimaryKeyRelatedField(
+        queryset=MMSDepartment.objects.filter(isActive=True), required=False, allow_null=True
+    )
+    mmsAllowedCategories = serializers.PrimaryKeyRelatedField(
+        queryset=MMSItemCategory.objects.filter(isActive=True), many=True, required=False
     )
 
     class Meta:
@@ -21,7 +33,8 @@ class UserSerializer(serializers.ModelSerializer):
             'semester', 'program', 'gpa', 'cgpa', 'outstanding_fees',
             'cost_sharing_balance', 'instructor_id', 'department',
             'specialization', 'office_hours', 'staff_id', 'library_section',
-            'officer_id', 'bio',
+            'officer_id', 'bio', 'mmsUnit', 'mmsUnitCode', 'mmsUnitName',
+            'mmsDashboardTitle', 'mmsAllowedCategories',
             'password',
         ]
         read_only_fields = ['id']
@@ -29,15 +42,58 @@ class UserSerializer(serializers.ModelSerializer):
             'avatar_url': {'required': False, 'allow_blank': True, 'allow_null': True},
         }
 
+    def validate(self, attrs):
+        request = self.context.get('request')
+        actor = getattr(request, 'user', None)
+        assignment_fields = {'role', 'mmsUnit', 'mmsAllowedCategories'} & set(attrs)
+        if 'role' in assignment_fields:
+            is_admin = actor and actor.is_authenticated and (actor.is_superuser or actor.role == 'ADMIN')
+            is_mms_manager_assignment = (
+                actor and actor.is_authenticated and actor.role == 'MATERIAL_MANAGER'
+                and attrs['role'] in {'STOREKEEPER', 'PROCUREMENT_FINANCE', 'SAFETY_OFFICER', 'SECURITY_GUARD'}
+            )
+            if not (is_admin or is_mms_manager_assignment):
+                raise serializers.ValidationError({
+                    'role': 'Only an administrator or Central Material Manager assigning an operational MMS role may change this role.'
+                })
+        if assignment_fields & {'mmsUnit', 'mmsAllowedCategories'} and not (
+            actor and actor.is_authenticated
+            and (actor.is_superuser or actor.role in {'ADMIN', 'MATERIAL_MANAGER'})
+        ):
+            raise serializers.ValidationError({
+                'detail': 'Only an administrator or Central Material Manager can change MMS unit or category assignments.'
+            })
+
+        unit = attrs.get('mmsUnit', getattr(self.instance, 'mmsUnit', None))
+        categories = attrs.get(
+            'mmsAllowedCategories',
+            list(self.instance.mmsAllowedCategories.all()) if self.instance else [],
+        )
+        if unit and categories:
+            unit_category_ids = set(unit.categories.values_list('id', flat=True))
+            if not {category.id for category in categories} <= unit_category_ids:
+                raise serializers.ValidationError({
+                    'mmsAllowedCategories': 'Assigned categories must be enabled for the selected operational unit.'
+                })
+        if attrs.get('mmsUnit') is None and 'mmsUnit' in attrs and categories:
+            raise serializers.ValidationError({
+                'mmsAllowedCategories': 'Clear the category assignments when removing the operational unit.'
+            })
+        return attrs
+
     def create(self, validated_data):
         password = validated_data.pop('password', None) or 'password'
+        categories = validated_data.pop('mmsAllowedCategories', [])
         validated_data.pop('full_name', None)
         validated_data.pop('id', None)
         user = User.objects.create_user(password=password, **validated_data)
+        if categories:
+            user.mmsAllowedCategories.set(categories)
         return user
 
     def update(self, instance, validated_data):
         password = validated_data.pop('password', None)
+        categories = validated_data.pop('mmsAllowedCategories', serializers.empty)
         if password:
             instance.set_password(password)
 
@@ -48,6 +104,8 @@ class UserSerializer(serializers.ModelSerializer):
             setattr(instance, attr, value)
 
         instance.save()
+        if categories is not serializers.empty:
+            instance.mmsAllowedCategories.set(categories)
         return instance
 
 
@@ -617,6 +675,33 @@ class DormMaintenanceRequestSerializer(serializers.ModelSerializer):
 # =====================================================================
 
 class MaterialInventoryItemSerializer(serializers.ModelSerializer):
+    def validate(self, attrs):
+        category_code = attrs.get('category', getattr(self.instance, 'category', None))
+        department_code = attrs.get('department', getattr(self.instance, 'department', None))
+        if not MMSItemCategory.objects.filter(code=category_code, isActive=True).exists():
+            raise serializers.ValidationError({'category': 'Select an active registered item category.'})
+        if not MMSDepartment.objects.filter(code=department_code, isActive=True).exists():
+            raise serializers.ValidationError({'department': 'Select an active registered department or lab.'})
+        warehouse = attrs.get('warehouseLocation')
+        if (self.instance is None or 'warehouseLocation' in attrs) and not Warehouse.objects.filter(
+            name=warehouse, isActive=True
+        ).exists():
+            raise serializers.ValidationError({
+                'warehouseLocation': 'Select an active registered warehouse.'
+            })
+        actor = self.context['request'].user
+        scoped_inventory = mms_scoped_inventory_queryset(actor)
+        if scoped_inventory is not None:
+            if department_code != actor.mmsUnit.code:
+                raise serializers.ValidationError({
+                    'department': 'Scoped staff may register or manage inventory only in their assigned operational unit.'
+                })
+            if not scoped_inventory.filter(category=category_code).exists():
+                raise serializers.ValidationError({
+                    'category': 'This category is not enabled for your operational unit assignment.'
+                })
+        return attrs
+
     class Meta:
         model = MaterialInventoryItem
         fields = '__all__'
@@ -624,6 +709,8 @@ class MaterialInventoryItemSerializer(serializers.ModelSerializer):
 
 
 class RequisitionItemSerializer(serializers.ModelSerializer):
+    quantityRequested = serializers.IntegerField(min_value=1)
+
     class Meta:
         model = RequisitionItem
         exclude = ['requisition']
@@ -633,10 +720,51 @@ class RequisitionItemSerializer(serializers.ModelSerializer):
 class MaterialRequisitionSerializer(serializers.ModelSerializer):
     items = RequisitionItemSerializer(many=True, required=False)
 
+    def validate(self, attrs):
+        if self.instance is not None and not {'department', 'items'} & set(attrs):
+            return attrs
+        department_code = attrs.get('department')
+        if department_code is None and self.instance is not None:
+            department_code = self.instance.department
+        department = MMSDepartment.objects.filter(code=department_code, isActive=True).first()
+        if department is None:
+            raise serializers.ValidationError({'department': 'Select an active registered department or lab.'})
+        actor = self.context['request'].user
+        scoped_inventory = mms_scoped_inventory_queryset(actor)
+        if scoped_inventory is not None and department.code != actor.mmsUnit.code:
+            raise serializers.ValidationError({
+                'department': 'Scoped staff may submit requisitions only for their assigned operational unit.'
+            })
+        if actor.role in {'INSTRUCTOR', 'TEACHER'}:
+            actor_department = (actor.department or '').strip().casefold()
+            if actor_department not in {department.code.casefold(), department.name.casefold()}:
+                raise serializers.ValidationError({'department': 'Requisitions must use the requester’s registered department or lab.'})
+        lines = attrs.get('items') or []
+        if not lines:
+            raise serializers.ValidationError({'items': 'A requisition must contain at least one line item.'})
+        for index, line in enumerate(lines, start=1):
+            try:
+                item = MaterialInventoryItem.objects.get(pk=line.get('itemId'))
+            except (MaterialInventoryItem.DoesNotExist, TypeError, ValueError):
+                raise serializers.ValidationError({'items': f'Catalog item in row {index} was not found.'})
+            if item.itemCode != line.get('itemCode') or item.name != line.get('itemName') or item.unit != line.get('unit'):
+                raise serializers.ValidationError({'items': f'Item details in row {index} do not match the catalog.'})
+            if not MMSItemCategory.objects.filter(code=item.category, isActive=True).exists():
+                raise serializers.ValidationError({'items': f'{item.name} belongs to an inactive category and cannot be requested.'})
+            item_department = MMSDepartment.objects.filter(code=item.department, isActive=True).first()
+            if item.department != department.code and not (item_department and item_department.isShared):
+                raise serializers.ValidationError({'items': f'{item.name} is not available to {department.name}; select an item from that department or a shared store.'})
+            if scoped_inventory is not None and not scoped_inventory.filter(pk=item.pk).exists():
+                raise serializers.ValidationError({'items': f'{item.name} is outside your assigned unit or category scope.'})
+        return attrs
+
     class Meta:
         model = MaterialRequisition
         fields = '__all__'
-        read_only_fields = ['id', 'requestedDate']
+        read_only_fields = [
+            'id', 'requestedDate', 'requesterId', 'requesterName', 'requesterRole',
+            'createdBy', 'approvedBy', 'approvedByUser', 'dispatchedByUser',
+        ]
         # ✅ FIX: requisitionNumber is auto-generated in create(), so the
         # client must not be required to send it (DRF validates BEFORE create()).
         extra_kwargs = {
@@ -646,6 +774,8 @@ class MaterialRequisitionSerializer(serializers.ModelSerializer):
     @transaction.atomic
     def create(self, validated_data):
         items_data = validated_data.pop('items', [])
+        if not items_data:
+            raise serializers.ValidationError({'items': 'A requisition must contain at least one line item.'})
 
         if not validated_data.get('requisitionNumber'):
             last = MaterialRequisition.objects.order_by('-id').first()
@@ -668,6 +798,9 @@ class FixedAssetItemSerializer(serializers.ModelSerializer):
 
 
 class GoodsReceivingItemSerializer(serializers.ModelSerializer):
+    quantityReceived = serializers.IntegerField(min_value=1)
+    unitCostETB = serializers.FloatField(min_value=0)
+
     class Meta:
         model = GoodsReceivingItem
         exclude = ['grn']
@@ -681,10 +814,78 @@ class GoodsReceivingItemSerializer(serializers.ModelSerializer):
 class GoodsReceivingRecordSerializer(serializers.ModelSerializer):
     items = GoodsReceivingItemSerializer(many=True, required=False)
 
+    @staticmethod
+    def _validate_po_match(attrs, lock=False):
+        po_number = (attrs.get('poNumber') or '').strip()
+        if not po_number:
+            raise serializers.ValidationError({'poNumber': 'A valid purchase order is required for Model 19 receiving.'})
+        queryset = PurchaseOrder.objects.prefetch_related('items')
+        if lock:
+            queryset = PurchaseOrder.objects.select_for_update().prefetch_related('items')
+        po = queryset.filter(poNumber=po_number).first()
+        if po is None:
+            raise serializers.ValidationError({'poNumber': 'The referenced purchase order does not exist.'})
+        warehouse = attrs.get('warehouseLocation')
+        if not Warehouse.objects.filter(name=warehouse, isActive=True).exists():
+            raise serializers.ValidationError({
+                'warehouseLocation': 'Select an active registered warehouse.'
+            })
+        if po.status not in {'ISSUED_TO_VENDOR', 'PARTIALLY_DELIVERED'}:
+            raise serializers.ValidationError({'poNumber': 'Only an issued purchase order can be received.'})
+        if (attrs.get('supplierTIN') or '').strip() != po.vendorTIN.strip():
+            raise serializers.ValidationError({'supplierTIN': 'Supplier TIN does not match the purchase order.'})
+        if (attrs.get('supplierName') or '').strip().casefold() != po.vendorName.strip().casefold():
+            raise serializers.ValidationError({'supplierName': 'Supplier does not match the purchase order.'})
+
+        receiving_items = attrs.get('items') or []
+        if not receiving_items:
+            raise serializers.ValidationError({'items': 'A receiving note must contain at least one inspected line.'})
+
+        incoming_by_code = {}
+        for item in receiving_items:
+            po_item = po.items.filter(itemCode=item.get('itemCode')).first()
+            if po_item is None:
+                raise serializers.ValidationError({
+                    'items': f"{item.get('itemCode', 'Item')} is not listed on purchase order {po_number}."
+                })
+            if item['unitCostETB'] != po_item.unitPriceETB:
+                raise serializers.ValidationError({
+                    'items': f"Unit cost for {item['itemCode']} does not match the purchase order."
+                })
+            incoming_by_code[item['itemCode']] = incoming_by_code.get(item['itemCode'], 0) + item['quantityReceived']
+
+        for item_code, incoming_quantity in incoming_by_code.items():
+            po_item = po.items.get(itemCode=item_code)
+            received_to_date = GoodsReceivingItem.objects.filter(
+                grn__poNumber=po_number,
+                itemCode=item_code,
+            ).aggregate(total=Sum('quantityReceived'))['total'] or 0
+            if received_to_date + incoming_quantity > po_item.quantityOrdered:
+                raise serializers.ValidationError({
+                    'items': f"Receiving {item_code} would exceed the outstanding PO quantity."
+                })
+        return po
+
+    def validate(self, attrs):
+        po = self._validate_po_match(attrs)
+        actor = self.context['request'].user
+        scoped_inventory = mms_scoped_inventory_queryset(actor)
+        if scoped_inventory is not None:
+            if po.department not in {actor.mmsUnit.code, actor.mmsUnit.name}:
+                raise serializers.ValidationError({
+                    'poNumber': 'Receiving is limited to purchase orders for your assigned operational unit.'
+                })
+            for index, line in enumerate(attrs.get('items') or [], start=1):
+                if not line.get('itemId') or not scoped_inventory.filter(pk=line['itemId']).exists():
+                    raise serializers.ValidationError({
+                        'items': f'Receiving item in row {index} is outside your assigned unit or category scope.'
+                    })
+        return attrs
+
     class Meta:
         model = GoodsReceivingRecord
         fields = '__all__'
-        read_only_fields = ['id', 'receivedDate']
+        read_only_fields = ['id', 'receivedDate', 'receivedBy', 'totalAmountETB']
         extra_kwargs = {
             'grnNumber': {'required': False, 'allow_blank': True},
             'totalAmountETB': {'required': False},
@@ -692,6 +893,7 @@ class GoodsReceivingRecordSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def create(self, validated_data):
+        po = self._validate_po_match(validated_data, lock=True)
         items_data = validated_data.pop('items', [])
 
         if not validated_data.get('grnNumber'):
@@ -714,33 +916,64 @@ class GoodsReceivingRecordSerializer(serializers.ModelSerializer):
             total += line.totalCostETB
 
             # Update Inventory & Create Bin Card Entry
-            inv = MaterialInventoryItem.objects.filter(id=item_data['itemId']).first()
-            if inv:
-                inv.quantityInStock += item_data['quantityReceived']
-                inv.status = (
-                    'OUT_OF_STOCK' if inv.quantityInStock == 0
-                    else 'LOW_STOCK' if inv.quantityInStock <= inv.minThreshold
-                    else 'IN_STOCK'
+            try:
+                inv = MaterialInventoryItem.objects.select_for_update().get(id=item_data['itemId'])
+            except (MaterialInventoryItem.DoesNotExist, ValueError, TypeError) as exc:
+                raise serializers.ValidationError({
+                    'items': f"Received item {item_data['itemCode']} is not in the stock catalog."
+                }) from exc
+            if inv.itemCode != item_data['itemCode']:
+                raise serializers.ValidationError({'items': 'Item ID and item code do not identify the same catalog item.'})
+            item_rows = list(StockBinCardEntry.objects.select_for_update().filter(itemId=str(inv.id)))
+            location_rows = [entry for entry in item_rows if entry.warehouseLocation == record.warehouseLocation]
+            if location_rows:
+                location_balance = sum(
+                    (entry.quantityIn or 0) - (entry.quantityOut or 0)
+                    for entry in location_rows
                 )
-                inv.totalValueETB = inv.quantityInStock * inv.unitCostETB
-                inv.save(update_fields=['quantityInStock', 'status', 'totalValueETB'])
+            elif not item_rows and inv.warehouseLocation == record.warehouseLocation:
+                location_balance = inv.quantityInStock or 0
+            else:
+                location_balance = 0
+            inv.quantityInStock += item_data['quantityReceived']
+            inv.status = (
+                'OUT_OF_STOCK' if inv.quantityInStock == 0
+                else 'LOW_STOCK' if inv.quantityInStock <= inv.minThreshold
+                else 'IN_STOCK'
+            )
+            inv.totalValueETB = inv.quantityInStock * inv.unitCostETB
+            inv.save(update_fields=['quantityInStock', 'status', 'totalValueETB'])
 
-                StockBinCardEntry.objects.create(
-                    itemId=str(inv.id),
-                    itemCode=inv.itemCode,
-                    itemName=inv.name,
-                    voucherType='MODEL_19_RECEIPT',
-                    voucherNumber=record.grnNumber,
-                    warehouseLocation=record.warehouseLocation,
-                    quantityIn=item_data['quantityReceived'],
-                    quantityOut=0,
-                    balanceStock=inv.quantityInStock,
-                    performedBy=record.receivedBy,
-                    remarks=f"Received against {record.poNumber}",
-                )
+            StockBinCardEntry.objects.create(
+                itemId=str(inv.id),
+                itemCode=inv.itemCode,
+                itemName=inv.name,
+                voucherType='MODEL_19_RECEIPT',
+                voucherNumber=record.grnNumber,
+                warehouseLocation=record.warehouseLocation,
+                quantityIn=item_data['quantityReceived'],
+                quantityOut=0,
+                balanceStock=location_balance + item_data['quantityReceived'],
+                performedBy=record.receivedBy,
+                remarks=f"Received against {record.poNumber}",
+            )
 
         record.totalAmountETB = total
         record.save(update_fields=['totalAmountETB'])
+
+        received_by_code = {
+            entry['itemCode']: entry['total']
+            for entry in GoodsReceivingItem.objects.filter(grn__poNumber=po.poNumber)
+            .values('itemCode')
+            .annotate(total=Sum('quantityReceived'))
+        }
+        po.status = (
+            'COMPLETED_M19'
+            if all(received_by_code.get(line.itemCode, 0) >= line.quantityOrdered for line in po.items.all())
+            else 'PARTIALLY_DELIVERED'
+        )
+        po.grnReference = record.grnNumber
+        po.save(update_fields=['status', 'grnReference'])
         return record
 
 
@@ -765,10 +998,28 @@ class PurchaseOrderItemSerializer(serializers.ModelSerializer):
 class PurchaseOrderSerializer(serializers.ModelSerializer):
     items = PurchaseOrderItemSerializer(many=True, required=False)
 
+    def validate(self, attrs):
+        actor = self.context['request'].user
+        scoped_inventory = mms_scoped_inventory_queryset(actor)
+        if scoped_inventory is not None:
+            unit = actor.mmsUnit
+            department = attrs.get('department', getattr(self.instance, 'department', None))
+            if department not in {unit.code, unit.name}:
+                raise serializers.ValidationError({
+                    'department': 'Purchase orders are limited to your assigned operational unit.'
+                })
+            for index, line in enumerate(attrs.get('items') or [], start=1):
+                item_id = line.get('itemId')
+                if item_id and not scoped_inventory.filter(pk=item_id).exists():
+                    raise serializers.ValidationError({
+                        'items': f'Purchase-order item in row {index} is outside your assigned unit or category scope.'
+                    })
+        return attrs
+
     class Meta:
         model = PurchaseOrder
         fields = '__all__'
-        read_only_fields = ['id', 'issueDate']
+        read_only_fields = ['id', 'issueDate', 'approvedBy']
         # ✅ FIX: poNumber and totals are generated/calculated in create()
         extra_kwargs = {
             'poNumber': {'required': False, 'allow_blank': True},
@@ -818,10 +1069,41 @@ class AssetDisposalRecordSerializer(serializers.ModelSerializer):
 
 
 class HazardousMaterialRecordSerializer(serializers.ModelSerializer):
+    inspectionStatus = serializers.SerializerMethodField()
+
+    def validate_department(self, value):
+        if not MMSDepartment.objects.filter(code=value, isActive=True).exists():
+            raise serializers.ValidationError('Select an active registered department or lab.')
+        return value
+
+    def validate(self, attrs):
+        actor = self.context['request'].user
+        scoped_inventory = mms_scoped_inventory_queryset(actor)
+        if scoped_inventory is not None:
+            department = attrs.get('department', getattr(self.instance, 'department', None))
+            if department != actor.mmsUnit.code:
+                raise serializers.ValidationError({
+                    'department': 'Scoped safety staff may manage hazard records only for their assigned unit.'
+                })
+            item_id = attrs.get('itemId', getattr(self.instance, 'itemId', None))
+            if not item_id or not scoped_inventory.filter(pk=item_id).exists():
+                raise serializers.ValidationError({
+                    'itemId': 'Select a linked catalog item within your assigned unit and category scope.'
+                })
+        return attrs
+
     class Meta:
         model = HazardousMaterialRecord
         fields = '__all__'
         read_only_fields = ['id']
+
+    def get_inspectionStatus(self, obj):
+        today = timezone.localdate()
+        if obj.currentVolume > obj.maxAllowableThreshold or obj.expirationDate <= today:
+            return 'CRITICAL_ACTION_REQUIRED'
+        if obj.expirationDate <= today + timedelta(days=90):
+            return 'EXPIRING_SOON'
+        return 'SAFE'
 
 
 class StockBinCardEntrySerializer(serializers.ModelSerializer):
@@ -832,6 +1114,19 @@ class StockBinCardEntrySerializer(serializers.ModelSerializer):
 
 
 class DepartmentStoreBudgetSerializer(serializers.ModelSerializer):
+    def validate(self, attrs):
+        scoped_inventory = mms_scoped_inventory_queryset(self.context['request'].user)
+        if scoped_inventory is not None:
+            unit = self.context['request'].user.mmsUnit
+            department_ids = {unit.code, unit.name}
+            department_id = attrs.get('departmentId', getattr(self.instance, 'departmentId', None))
+            department_name = attrs.get('departmentName', getattr(self.instance, 'departmentName', None))
+            if department_id not in department_ids or department_name not in department_ids:
+                raise serializers.ValidationError({
+                    'departmentId': 'Budgets are limited to your assigned operational unit.'
+                })
+        return attrs
+
     class Meta:
         model = DepartmentStoreBudget
         fields = '__all__'
@@ -839,10 +1134,49 @@ class DepartmentStoreBudgetSerializer(serializers.ModelSerializer):
 
 
 class DonationGrantAssetSerializer(serializers.ModelSerializer):
+    def validate(self, attrs):
+        scoped_inventory = mms_scoped_inventory_queryset(self.context['request'].user)
+        if scoped_inventory is not None:
+            unit = self.context['request'].user.mmsUnit
+            custodian_lab = attrs.get('custodianLab', getattr(self.instance, 'custodianLab', None))
+            if custodian_lab not in {unit.code, unit.name}:
+                raise serializers.ValidationError({
+                    'custodianLab': 'Grant assets are limited to your assigned operational unit.'
+                })
+        return attrs
+
     class Meta:
         model = DonationGrantAsset
         fields = '__all__'
         read_only_fields = ['id']
+
+
+class WarehouseSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Warehouse
+        fields = '__all__'
+        read_only_fields = ['id']
+
+
+class MMSDepartmentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = MMSDepartment
+        fields = '__all__'
+        read_only_fields = ['id']
+
+
+class MMSItemCategorySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = MMSItemCategory
+        fields = '__all__'
+        read_only_fields = ['id']
+
+
+class PhysicalAuditSessionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PhysicalAuditSession
+        fields = '__all__'
+        read_only_fields = ['id', 'sessionCode', 'status', 'openedAt', 'closedAt', 'openedBy', 'closedBy']
 
 
 class InterStoreTransferItemSerializer(serializers.ModelSerializer):
@@ -858,11 +1192,43 @@ class InterStoreTransferRecordSerializer(serializers.ModelSerializer):
     class Meta:
         model = InterStoreTransferRecord
         fields = '__all__'
-        read_only_fields = ['id', 'initiatedDate']
+        read_only_fields = ['id', 'initiatedDate', 'initiatedBy', 'receivedBy', 'receivedDate', 'status']
         # ✅ FIX: transferNumber is auto-generated in create()
         extra_kwargs = {
             'transferNumber': {'required': False, 'allow_blank': True},
         }
+
+    def validate(self, attrs):
+        source = attrs.get('sourceWarehouse')
+        destination = attrs.get('destinationWarehouse')
+        if source == destination:
+            raise serializers.ValidationError({'destinationWarehouse': 'Source and destination must differ.'})
+        for field_name, name in (('sourceWarehouse', source), ('destinationWarehouse', destination)):
+            if not Warehouse.objects.filter(name=name, isActive=True).exists():
+                raise serializers.ValidationError({field_name: 'Select an active registered warehouse.'})
+        items = attrs.get('items') or []
+        if not items:
+            raise serializers.ValidationError({'items': 'At least one transfer item is required.'})
+        for index, item in enumerate(items, start=1):
+            if item.get('quantity', 0) <= 0:
+                raise serializers.ValidationError({'items': f'Quantity in row {index} must be greater than zero.'})
+            try:
+                catalog_item = MaterialInventoryItem.objects.filter(pk=item.get('itemId')).first()
+            except (TypeError, ValueError):
+                catalog_item = None
+            if catalog_item is None:
+                raise serializers.ValidationError({'items': f'Catalog item in row {index} was not found.'})
+            if item.get('itemCode') != catalog_item.itemCode or item.get('itemName') != catalog_item.name or item.get('unit') != catalog_item.unit:
+                raise serializers.ValidationError({'items': f'Item code, name, and unit in row {index} must match the catalog.'})
+            scoped_inventory = mms_scoped_inventory_queryset(self.context['request'].user)
+            if scoped_inventory is not None and (
+                not scoped_inventory.filter(pk=catalog_item.pk).exists()
+                or catalog_item.warehouseLocation != source
+            ):
+                raise serializers.ValidationError({
+                    'items': f'{catalog_item.name} is outside your scope or is not held at the selected source warehouse.'
+                })
+        return attrs
 
     @transaction.atomic
     def create(self, validated_data):
@@ -891,10 +1257,35 @@ class PropertyReturnItemSerializer(serializers.ModelSerializer):
 class PropertyReturnRecordSerializer(serializers.ModelSerializer):
     items = PropertyReturnItemSerializer(many=True, required=False)
 
+    def validate(self, attrs):
+        warehouse = attrs.get('warehouseLocation')
+        if not Warehouse.objects.filter(name=warehouse, isActive=True).exists():
+            raise serializers.ValidationError({
+                'warehouseLocation': 'Select an active registered warehouse.'
+            })
+        actor = self.context['request'].user
+        scoped_inventory = mms_scoped_inventory_queryset(actor)
+        if scoped_inventory is not None:
+            unit = actor.mmsUnit
+            if attrs.get('department') not in {unit.code, unit.name}:
+                raise serializers.ValidationError({
+                    'department': 'Scoped staff may record returns only for their assigned operational unit.'
+                })
+            for index, line in enumerate(attrs.get('items') or [], start=1):
+                if not line.get('itemId'):
+                    raise serializers.ValidationError({'items': f'Catalog item reference is required in row {index}.'})
+                try:
+                    item = MaterialInventoryItem.objects.get(pk=line['itemId'])
+                except (MaterialInventoryItem.DoesNotExist, TypeError, ValueError):
+                    raise serializers.ValidationError({'items': f'Catalog item in row {index} was not found.'})
+                if not scoped_inventory.filter(pk=item.pk).exists():
+                    raise serializers.ValidationError({'items': f'{item.name} is outside your assigned unit or category scope.'})
+        return attrs
+
     class Meta:
         model = PropertyReturnRecord
         fields = '__all__'
-        read_only_fields = ['id', 'returnDate']
+        read_only_fields = ['id', 'returnDate', 'receivedBy', 'status']
         # ✅ FIX: voucherNumber is auto-generated in create()
         extra_kwargs = {
             'voucherNumber': {'required': False, 'allow_blank': True},
@@ -921,7 +1312,9 @@ class CampusGatePassRecordSerializer(serializers.ModelSerializer):
     class Meta:
         model = CampusGatePassRecord
         fields = '__all__'
-        read_only_fields = ['id', 'authorizedDate']
+        read_only_fields = [
+            'id', 'authorizedBy', 'authorizedDate', 'guardName', 'securityExitTimestamp',
+        ]
 
 
 class MaintenanceWorkOrderSerializer(serializers.ModelSerializer):
@@ -932,10 +1325,28 @@ class MaintenanceWorkOrderSerializer(serializers.ModelSerializer):
 
 
 class PhysicalAuditEntrySerializer(serializers.ModelSerializer):
+    sessionCode = serializers.CharField(source='auditSession.sessionCode', read_only=True, allow_null=True)
+    sessionStatus = serializers.CharField(source='auditSession.status', read_only=True, allow_null=True)
+
     class Meta:
         model = PhysicalAuditEntry
         fields = '__all__'
-        read_only_fields = ['id', 'auditDate']
+        read_only_fields = [
+            'id', 'auditDate', 'itemId', 'itemCode', 'itemName', 'warehouse',
+            'systemStock', 'variance', 'unitCostETB', 'varianceValueETB',
+            'auditorName', 'isCounted', 'countedBy', 'countedAt', 'auditSession',
+            'sessionCode', 'sessionStatus',
+        ]
+
+
+class MMSAuditEventSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = MMSAuditEvent
+        fields = '__all__'
+        read_only_fields = [
+            'id', 'actor', 'actor_name', 'actor_role', 'action',
+            'record_type', 'record_id', 'before', 'after', 'timestamp',
+        ]
 
 
 # =====================================================================
