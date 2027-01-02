@@ -13,9 +13,14 @@ class User(AbstractUser):
         ('ADMIN', 'Admin'),
         ('DEAN', 'Dean'),
         ('AUDITOR', 'Auditor'),
+        ('TEACHER', 'Teacher'),
         ('LIBRARY_STAFF', 'Library Staff'),
         ('FINANCE_OFFICER', 'Finance Officer'),
         ('MATERIAL_MANAGER', 'Material Manager'),  # ✅ ADDED FOR MMS
+        ('STOREKEEPER', 'Storekeeper'),
+        ('PROCUREMENT_FINANCE', 'Procurement & Finance'),
+        ('SAFETY_OFFICER', 'Safety Officer'),
+        ('SECURITY_GUARD', 'Security Guard'),
     )
 
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='STUDENT')
@@ -38,6 +43,13 @@ class User(AbstractUser):
 
     instructor_id = models.CharField(max_length=20, blank=True, null=True, unique=True)
     department = models.CharField(max_length=100, blank=True, null=True)
+    mmsUnit = models.ForeignKey(
+        'MMSDepartment', on_delete=models.SET_NULL, blank=True, null=True,
+        related_name='assigned_users'
+    )
+    mmsAllowedCategories = models.ManyToManyField(
+        'MMSItemCategory', blank=True, related_name='assigned_users'
+    )
     specialization = models.CharField(max_length=100, blank=True, null=True)
     office_hours = models.CharField(max_length=100, blank=True, null=True)
 
@@ -1080,6 +1092,7 @@ class MaterialInventoryItem(models.Model):
     name = models.CharField(max_length=255)
     amharicName = models.CharField(max_length=255, blank=True, null=True)
     category = models.CharField(max_length=50)
+    department = models.CharField(max_length=50, default='GENERAL')
     description = models.TextField(blank=True)
     quantityInStock = models.IntegerField(default=0)
     unit = models.CharField(max_length=50)
@@ -1092,6 +1105,19 @@ class MaterialInventoryItem(models.Model):
     lastRestocked = models.DateField(auto_now=True)
     supplier = models.CharField(max_length=255, blank=True, null=True)
     specs = models.TextField(blank=True, null=True)
+    serialNumber = models.CharField(max_length=100, blank=True, null=True)
+    modelNumber = models.CharField(max_length=100, blank=True, null=True)
+    assetTag = models.CharField(max_length=100, blank=True, null=True)
+    calibrationDueDate = models.DateField(blank=True, null=True)
+    warrantyExpiry = models.DateField(blank=True, null=True)
+    roomLocation = models.CharField(max_length=255, blank=True, null=True)
+    expiryDate = models.DateField(blank=True, null=True)
+    msdsUrl = models.URLField(blank=True, null=True)
+    maxStorageQuantity = models.FloatField(blank=True, null=True)
+    batchNumber = models.CharField(max_length=100, blank=True, null=True)
+    storageCondition = models.CharField(max_length=100, blank=True, null=True)
+    hazardClass = models.CharField(max_length=100, blank=True, null=True)
+    condition = models.CharField(max_length=50, blank=True, default='GOOD')
 
     def save(self, *args, **kwargs):
         self.totalValueETB = self.quantityInStock * self.unitCostETB
@@ -1099,6 +1125,40 @@ class MaterialInventoryItem(models.Model):
 
     def __str__(self):
         return f"{self.itemCode} - {self.name}"
+
+
+class MMSDepartment(models.Model):
+    code = models.CharField(max_length=50, unique=True)
+    name = models.CharField(max_length=150, unique=True)
+    parent = models.CharField(max_length=150, blank=True)
+    dashboardTitle = models.CharField(max_length=150, blank=True)
+    isShared = models.BooleanField(default=False)
+    categories = models.ManyToManyField('MMSItemCategory', blank=True, related_name='operational_units')
+    isActive = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return f"{self.code} - {self.name}"
+
+
+class MMSItemCategory(models.Model):
+    code = models.CharField(max_length=50, unique=True)
+    name = models.CharField(max_length=150, unique=True)
+    isActive = models.BooleanField(default=True)
+    requiresChemicalControls = models.BooleanField(default=False)
+    requiresAssetControls = models.BooleanField(default=False)
+    requiresExpiryTracking = models.BooleanField(default=False)
+    requiresBatchTracking = models.BooleanField(default=False)
+    requiresStorageCondition = models.BooleanField(default=False)
+    requiresSpecification = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return f"{self.code} - {self.name}"
 
 
 class MaterialRequisition(models.Model):
@@ -1113,6 +1173,19 @@ class MaterialRequisition(models.Model):
     status = models.CharField(max_length=50, default='PENDING_APPROVAL')
     remarks = models.TextField(blank=True, null=True)
     dispatchVoucherNumber = models.CharField(max_length=50, blank=True, null=True)
+    approvedBy = models.CharField(max_length=255, blank=True, null=True)
+    createdBy = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name='mms_requisitions_created',
+        blank=True, null=True
+    )
+    approvedByUser = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name='mms_requisitions_approved',
+        blank=True, null=True
+    )
+    dispatchedByUser = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name='mms_requisitions_dispatched',
+        blank=True, null=True
+    )
 
     def __str__(self):
         return self.requisitionNumber
@@ -1262,6 +1335,7 @@ class AssetDisposalRecord(models.Model):
 
 class HazardousMaterialRecord(models.Model):
     itemId = models.CharField(max_length=50, blank=True, null=True)
+    department = models.CharField(max_length=50, default='GENERAL')
     itemCode = models.CharField(max_length=50)
     chemicalName = models.CharField(max_length=255)
     amharicName = models.CharField(max_length=255, blank=True, null=True)
@@ -1298,6 +1372,17 @@ class StockBinCardEntry(models.Model):
 
     def __str__(self):
         return f"{self.voucherNumber} - {self.itemName}"
+
+
+class Warehouse(models.Model):
+    code = models.CharField(max_length=50, unique=True)
+    name = models.CharField(max_length=255, unique=True)
+    campus = models.CharField(max_length=255)
+    location = models.CharField(max_length=255, blank=True)
+    isActive = models.BooleanField(default=True)
+
+    def __str__(self):
+        return f"{self.code} - {self.name}"
 
 
 class DepartmentStoreBudget(models.Model):
@@ -1437,6 +1522,20 @@ class MaintenanceWorkOrder(models.Model):
 
 
 class PhysicalAuditEntry(models.Model):
+    VARIANCE_REASON_CODES = [
+        ('DAMAGE', 'Damage'),
+        ('LOSS', 'Loss'),
+        ('RECEIPT_NOT_POSTED', 'Receipt not posted'),
+        ('ISSUE_NOT_POSTED', 'Issue not posted'),
+        ('TRANSFER_IN_TRANSIT', 'Transfer in transit'),
+        ('COUNT_ERROR', 'Count error'),
+        ('OTHER', 'Other'),
+    ]
+
+    auditSession = models.ForeignKey(
+        'PhysicalAuditSession', on_delete=models.PROTECT,
+        related_name='entries', blank=True, null=True
+    )
     itemId = models.CharField(max_length=50)
     itemCode = models.CharField(max_length=50)
     itemName = models.CharField(max_length=255)
@@ -1449,10 +1548,67 @@ class PhysicalAuditEntry(models.Model):
     auditDate = models.DateField(auto_now_add=True)
     auditorName = models.CharField(max_length=255)
     discrepancyReason = models.TextField(blank=True, null=True)
+    varianceReasonCode = models.CharField(max_length=32, choices=VARIANCE_REASON_CODES, blank=True)
     reconciliationStatus = models.CharField(max_length=50, default='PENDING_REVIEW')
+    isCounted = models.BooleanField(default=False)
+    countedBy = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name='mms_audit_counts',
+        blank=True, null=True
+    )
+    countedAt = models.DateTimeField(blank=True, null=True)
 
     def __str__(self):
         return f"{self.itemCode} - {self.auditDate}"
+
+
+class PhysicalAuditSession(models.Model):
+    OPEN = 'OPEN'
+    CLOSED = 'CLOSED'
+    STATUS_CHOICES = [(OPEN, 'Open'), (CLOSED, 'Closed')]
+
+    sessionCode = models.CharField(max_length=50, unique=True)
+    title = models.CharField(max_length=255)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=OPEN)
+    openedAt = models.DateTimeField(auto_now_add=True)
+    closedAt = models.DateTimeField(blank=True, null=True)
+    openedBy = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name='mms_audit_sessions_opened'
+    )
+    closedBy = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name='mms_audit_sessions_closed',
+        blank=True, null=True
+    )
+
+    class Meta:
+        ordering = ['-openedAt', '-id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['status'],
+                condition=models.Q(status='OPEN'),
+                name='one_open_mms_audit_session',
+            ),
+        ]
+
+    def __str__(self):
+        return self.sessionCode
+
+
+class MMSAuditEvent(models.Model):
+    actor = models.ForeignKey(User, on_delete=models.SET_NULL, blank=True, null=True)
+    actor_name = models.CharField(max_length=255)
+    actor_role = models.CharField(max_length=50)
+    action = models.CharField(max_length=50)
+    record_type = models.CharField(max_length=100)
+    record_id = models.CharField(max_length=100)
+    before = models.JSONField(blank=True, null=True)
+    after = models.JSONField(blank=True, null=True)
+    timestamp = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-timestamp', '-id']
+
+    def __str__(self):
+        return f"{self.record_type} {self.record_id}: {self.action}"
 
 
 # =====================================================================
