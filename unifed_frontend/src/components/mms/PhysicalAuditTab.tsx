@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { PhysicalAuditEntry, User } from "../../types";
+import { useState, useEffect } from "react";
+import { PhysicalAuditEntry, PhysicalAuditSession, User } from "../../types";
 import { CampusDatabase } from "../../services/api";
 import { EthiopianFlag, UniversitySeal } from "../UniversityHeader";
 import {
@@ -33,7 +33,34 @@ export function PhysicalAuditTab({
   const [selectedEntryForEdit, setSelectedEntryForEdit] = useState<PhysicalAuditEntry | null>(null);
   const [newPhysicalCount, setNewPhysicalCount] = useState<number>(0);
   const [discrepancyNote, setDiscrepancyNote] = useState("");
+  const [varianceReasonCode, setVarianceReasonCode] = useState("");
   const [showPrintModal, setShowPrintModal] = useState(false);
+  const [activeSession, setActiveSession] = useState<PhysicalAuditSession | null>(null);
+  const sessionIsOpen = activeSession?.status === "OPEN";
+  const canManageSession = user.role === "ADMIN" || user.role === "MATERIAL_MANAGER";
+  const canRecordCount = canManageSession || user.role === "AUDITOR";
+
+  useEffect(() => {
+    let active = true;
+    if (audits[0]?.auditSession && audits[0].sessionCode && audits[0].sessionStatus) {
+      setActiveSession({
+        id: audits[0].auditSession,
+        sessionCode: audits[0].sessionCode,
+        title: "Physical inventory count",
+        status: audits[0].sessionStatus,
+        openedAt: audits[0].auditDate,
+      });
+    } else {
+      CampusDatabase.getPhysicalAuditSessions()
+        .then((sessions: PhysicalAuditSession[]) => {
+          if (active) setActiveSession(sessions[0] || null);
+        })
+        .catch(() => {
+          if (active) setActiveSession(null);
+        });
+    }
+    return () => { active = false; };
+  }, [audits]);
 
   const filteredAudits = audits.filter((a) => {
     const matchesQuery =
@@ -46,16 +73,21 @@ export function PhysicalAuditTab({
   });
 
   const totalSystemValue = audits.reduce((sum, a) => sum + a.systemStock * a.unitCostETB, 0);
-  const totalPhysicalValue = audits.reduce((sum, a) => sum + a.physicalCount * a.unitCostETB, 0);
-  const totalVarianceValue = audits.reduce((sum, a) => sum + a.varianceValueETB, 0);
+  const countedAudits = audits.filter((a) => a.isCounted);
+  const totalPhysicalValue = countedAudits.reduce((sum, a) => sum + a.physicalCount * a.unitCostETB, 0);
+  const totalVarianceValue = countedAudits.reduce((sum, a) => sum + a.varianceValueETB, 0);
   const reconciledCount = audits.filter((a) => a.reconciliationStatus === "RECONCILED").length;
-  const reconciliationRate = audits.length > 0 ? Math.round((reconciledCount / audits.length) * 100) : 100;
+  const reconciliationRate = countedAudits.length > 0 ? Math.round((reconciledCount / countedAudits.length) * 100) : 0;
 
   const handleSaveAuditCount = async () => {
     if (!selectedEntryForEdit) return;
 
     const diff = Number(newPhysicalCount) - selectedEntryForEdit.systemStock;
     const diffValue = diff * selectedEntryForEdit.unitCostETB;
+    if (diff !== 0 && !varianceReasonCode) {
+      alert("Select a variance reason code before submitting a non-zero variance.");
+      return;
+    }
 
     const updated: PhysicalAuditEntry = {
       ...selectedEntryForEdit,
@@ -63,7 +95,9 @@ export function PhysicalAuditTab({
       variance: diff,
       varianceValueETB: diffValue,
       discrepancyReason: discrepancyNote.trim() || selectedEntryForEdit.discrepancyReason,
-      reconciliationStatus: diff === 0 ? "RECONCILED" : "PENDING_REVIEW",
+      varianceReasonCode,
+      isCounted: true,
+      reconciliationStatus: "PENDING_REVIEW",
       auditDate: new Date().toISOString().split("T")[0]
     };
 
@@ -72,6 +106,7 @@ export function PhysicalAuditTab({
       onRefresh();
       setSelectedEntryForEdit(null);
       setDiscrepancyNote("");
+      setVarianceReasonCode("");
       alert(`Physical count updated for ${updated.itemName}! Variance: ${diff > 0 ? `+${diff}` : diff}`);
     } catch (error) {
       alert("Failed to save audit count.");
@@ -79,7 +114,10 @@ export function PhysicalAuditTab({
   };
 
   const handleMarkReconciled = async (entry: PhysicalAuditEntry) => {
-    const reason = prompt("Enter justification for reconciliation approval / adjustment:", "Physical reconciliation accepted per MoE audit inspection.");
+    const reason = prompt(
+      "Enter justification for reconciliation approval / adjustment:",
+      "Physical count reviewed against supporting records."
+    );
     if (reason !== null) {
       const updated: PhysicalAuditEntry = {
         ...entry,
@@ -103,33 +141,54 @@ export function PhysicalAuditTab({
         <div>
           <div className="flex items-center space-x-2">
             <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-              Annual Physical Inventory Count & Audit (የዕቃ ቆጠራ እና ማስታረቂያ)
+              Annual / Periodic Physical Inventory Count (የዕቃ ቆጠራ እና ማስታረቂያ)
             </h3>
             <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 font-bold border border-emerald-200 dark:border-emerald-800">
-              FDRE MoE QA VERIFIED
+              SESSION CONTROLLED
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Reconciliation between system store balances and physical shelf counts. Joint audit with MoE QA Inspector.
+            Counts are recorded against a fixed book-balance snapshot, independently reconciled, then locked when the session closes.
           </p>
         </div>
 
         <div className="flex items-center space-x-2 shrink-0">
-          <button
+          {canManageSession && <button
             type="button"
+            disabled={sessionIsOpen}
             onClick={async () => {
               try {
-                await CampusDatabase.generateAudit();
+                const session = await CampusDatabase.generateAudit();
+                setActiveSession(session);
                 onRefresh();
               } catch (e) {
                 alert("Failed to generate audit sheet.");
               }
             }}
-            className="flex items-center space-x-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
+            className="flex items-center space-x-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            <span>Initiate Annual Audit</span>
-          </button>
+            <span>{sessionIsOpen ? `Session ${activeSession?.sessionCode} Open` : "Start Audit Session"}</span>
+          </button>}
+
+          {canManageSession && sessionIsOpen && activeSession?.id && (
+            <button
+              type="button"
+              onClick={async () => {
+                if (!window.confirm("Close and lock this audit session? All entries must be counted and independently reconciled.")) return;
+                try {
+                  const closed = await CampusDatabase.closePhysicalAuditSession(activeSession.id);
+                  setActiveSession(closed);
+                  onRefresh();
+                } catch (error: any) {
+                  alert(error?.response?.data ? JSON.stringify(error.response.data) : "Unable to close the audit session.");
+                }
+              }}
+              className="px-4 py-2 bg-rose-700 hover:bg-rose-600 text-white rounded-xl text-xs font-bold"
+            >
+              Close & Lock Session
+            </button>
+          )}
 
           <button
             type="button"
@@ -137,7 +196,7 @@ export function PhysicalAuditTab({
             className="flex items-center space-x-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
           >
             <Printer className="w-4 h-4" />
-            <span>Print Audit Sheet</span>
+            <span>Print Count Sheet</span>
           </button>
         </div>
       </div>
@@ -250,10 +309,12 @@ export function PhysicalAuditTab({
                       {entry.systemStock}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 dark:text-slate-100">
-                      {entry.physicalCount}
+                      {entry.isCounted ? entry.physicalCount : "NOT COUNTED"}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-bold">
-                      {entry.variance === 0 ? (
+                      {!entry.isCounted ? (
+                        <span className="text-slate-400">—</span>
+                      ) : entry.variance === 0 ? (
                         <span className="text-emerald-600">0</span>
                       ) : entry.variance > 0 ? (
                         <span className="text-blue-600">+{entry.variance}</span>
@@ -262,7 +323,9 @@ export function PhysicalAuditTab({
                       )}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-bold">
-                      {entry.varianceValueETB === 0 ? (
+                      {!entry.isCounted ? (
+                        <span className="text-slate-400">—</span>
+                      ) : entry.varianceValueETB === 0 ? (
                         <span className="text-slate-400">0 ETB</span>
                       ) : (
                         <span className={entry.varianceValueETB < 0 ? "text-rose-600" : "text-blue-600"}>
@@ -285,18 +348,23 @@ export function PhysicalAuditTab({
                     </td>
                     <td className="py-3 px-4 text-right">
                       <div className="flex items-center justify-end space-x-1.5">
+                        {canRecordCount && sessionIsOpen && !entry.isCounted && (
                         <button
                           type="button"
                           onClick={() => {
                             setSelectedEntryForEdit(entry);
-                            setNewPhysicalCount(entry.physicalCount);
+                            setNewPhysicalCount(0);
                             setDiscrepancyNote(entry.discrepancyReason || "");
+                            setVarianceReasonCode(entry.varianceReasonCode || "");
                           }}
                           className="px-2.5 py-1 text-[11px] font-bold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition"
                         >
-                          Recount
+                          Record Count
                         </button>
-                        {entry.reconciliationStatus === "PENDING_REVIEW" && (
+                          )}
+                        {sessionIsOpen && entry.isCounted && user.role !== "AUDITOR" &&
+                          String(entry.countedBy) !== String(user.id) &&
+                          entry.reconciliationStatus === "PENDING_REVIEW" && (
                           <button
                             type="button"
                             onClick={() => handleMarkReconciled(entry)}
@@ -375,6 +443,26 @@ export function PhysicalAuditTab({
 
                 <div className="space-y-1">
                   <label className="font-bold text-slate-800 dark:text-slate-200">
+                    Variance Reason Code:
+                  </label>
+                  <select
+                    value={varianceReasonCode}
+                    onChange={(e) => setVarianceReasonCode(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">Select a reason code</option>
+                    <option value="DAMAGE">Damage</option>
+                    <option value="LOSS">Loss</option>
+                    <option value="RECEIPT_NOT_POSTED">Receipt not posted</option>
+                    <option value="ISSUE_NOT_POSTED">Issue not posted</option>
+                    <option value="TRANSFER_IN_TRANSIT">Transfer in transit</option>
+                    <option value="COUNT_ERROR">Count error</option>
+                    <option value="OTHER">Other</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-bold text-slate-800 dark:text-slate-200">
                     Discrepancy Justification / Auditor Notes:
                   </label>
                   <textarea
@@ -408,19 +496,19 @@ export function PhysicalAuditTab({
         )}
       </AnimatePresence>
 
-      {/* MODAL: PRINT OFFICIAL MoE AUDIT SHEET */}
+      {/* MODAL: PRINT PHYSICAL INVENTORY COUNT SHEET */}
       <AnimatePresence>
         {showPrintModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs font-sans">
+          <div className="audit-print-overlay fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs font-sans">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-white rounded-3xl max-w-3xl w-full shadow-2xl overflow-hidden border border-slate-300 text-slate-900"
+              className="audit-print-report bg-white rounded-3xl max-w-3xl w-full shadow-2xl overflow-hidden border border-slate-300 text-slate-900"
             >
               <div className="p-4 bg-slate-900 text-white flex items-center justify-between print:hidden">
                 <span className="font-mono text-xs font-bold text-amber-400">
-                  OFFICIAL PHYSICAL INVENTORY AUDIT RECONCILIATION SHEET
+                  UNIVERSITY PHYSICAL INVENTORY COUNT SHEET
                 </span>
                 <div className="flex items-center space-x-2">
                   <button
@@ -429,7 +517,7 @@ export function PhysicalAuditTab({
                     className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-bold flex items-center space-x-1"
                   >
                     <Printer className="w-3.5 h-3.5" />
-                    <span>Print Audit Certificate</span>
+                    <span>Print Count Sheet</span>
                   </button>
                   <button
                     type="button"
@@ -441,7 +529,7 @@ export function PhysicalAuditTab({
                 </div>
               </div>
 
-              <div className="p-8 space-y-6 max-h-[75vh] overflow-y-auto text-xs font-serif">
+              <div className="audit-print-content p-8 space-y-6 max-h-[75vh] overflow-y-auto text-xs font-serif">
                 <div className="text-center space-y-1 border-b-2 border-slate-900 pb-3">
                   <div className="flex items-center justify-center space-x-3 mb-1">
                     <EthiopianFlag className="w-6 h-4 rounded-xs" />
@@ -450,17 +538,18 @@ export function PhysicalAuditTab({
                   <h2 className="font-bold text-[11px] uppercase tracking-wide">Federal Democratic Republic of Ethiopia</h2>
                   <h3 className="font-bold text-base text-slate-900">MEKDELA AMBA UNIVERSITY</h3>
                   <div className="inline-block border border-slate-900 px-3 py-0.5 rounded mt-1 font-mono font-bold text-xs bg-emerald-50">
-                    ANNUAL PHYSICAL INVENTORY AUDIT & RECONCILIATION REPORT (የዕቃ ቆጠራ ማጠቃለያ)
+                    PHYSICAL INVENTORY COUNT & RECONCILIATION REPORT (የዕቃ ቆጠራ ማጠቃለያ)
                   </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-4 text-xs font-sans">
                   <div>
                     <p><strong>Auditing Directorate:</strong> Property Administration & Store Management</p>
-                    <p><strong>External QA Oversight:</strong> Ministry of Education (FDRE MoE QA Team)</p>
+                    <p><strong>Session:</strong> {activeSession?.sessionCode || "Legacy audit entries"}</p>
                   </div>
                   <div className="text-right">
-                    <p><strong>Audit Date:</strong> 2026-06-25</p>
+                    <p><strong>Audit Date:</strong> {audits[0]?.auditDate || new Date().toISOString().slice(0, 10)}</p>
+                    <p><strong>Session Status:</strong> {activeSession?.status || "LEGACY"}</p>
                     <p><strong>Reconciliation Rate:</strong> {reconciliationRate}%</p>
                   </div>
                 </div>
@@ -474,6 +563,7 @@ export function PhysicalAuditTab({
                       <th className="py-2 px-2 border-r border-slate-300 text-right">System</th>
                       <th className="py-2 px-2 border-r border-slate-300 text-right">Physical</th>
                       <th className="py-2 px-2 border-r border-slate-300 text-right">Variance</th>
+                      <th className="py-2 px-2 border-r border-slate-300">Reason Code</th>
                       <th className="py-2 px-2 border-r border-slate-300 text-right">Net Value</th>
                       <th className="py-2 px-2">Status</th>
                     </tr>
@@ -485,12 +575,13 @@ export function PhysicalAuditTab({
                         <td className="py-2 px-2 border-r border-slate-300">{a.itemName}</td>
                         <td className="py-2 px-2 border-r border-slate-300">{a.warehouse}</td>
                         <td className="py-2 px-2 border-r border-slate-300 text-right font-mono">{a.systemStock}</td>
-                        <td className="py-2 px-2 border-r border-slate-300 text-right font-mono">{a.physicalCount}</td>
+                        <td className="py-2 px-2 border-r border-slate-300 text-right font-mono">{a.isCounted ? a.physicalCount : "NOT COUNTED"}</td>
                         <td className="py-2 px-2 border-r border-slate-300 text-right font-mono font-bold">
-                          {a.variance === 0 ? "0" : a.variance > 0 ? `+${a.variance}` : a.variance}
+                          {!a.isCounted ? "—" : a.variance === 0 ? "0" : a.variance > 0 ? `+${a.variance}` : a.variance}
                         </td>
+                        <td className="py-2 px-2 border-r border-slate-300">{a.isCounted ? a.varianceReasonCode || "—" : "—"}</td>
                         <td className="py-2 px-2 border-r border-slate-300 text-right font-mono font-bold">
-                          {a.varianceValueETB.toLocaleString()} ETB
+                          {a.isCounted ? `${a.varianceValueETB.toLocaleString()} ETB` : "—"}
                         </td>
                         <td className="py-2 px-2 font-mono text-[10px]">{a.reconciliationStatus}</td>
                       </tr>
@@ -501,6 +592,7 @@ export function PhysicalAuditTab({
                       <td colSpan={3} className="py-2 px-2 text-right">Audited Valuation Totals:</td>
                       <td className="py-2 px-2 text-right font-mono">{totalSystemValue.toLocaleString()} ETB</td>
                       <td className="py-2 px-2 text-right font-mono">{totalPhysicalValue.toLocaleString()} ETB</td>
+                      <td className="py-2 px-2"></td>
                       <td colSpan={2} className="py-2 px-2 text-right font-mono font-black text-rose-700">
                         Net: {totalVarianceValue.toLocaleString()} ETB
                       </td>
@@ -509,20 +601,18 @@ export function PhysicalAuditTab({
                   </tfoot>
                 </table>
 
-                <div className="grid grid-cols-2 gap-8 pt-8 text-[11px] font-sans text-center border-t border-slate-200">
+                <div className="grid grid-cols-3 gap-6 pt-8 text-[11px] font-sans text-center border-t border-slate-200">
                   <div className="space-y-6">
-                    <p className="font-semibold text-slate-700">University Property Administration Officer:</p>
-                    <div className="border-t border-slate-400 pt-1">
-                      <p className="font-bold">Solomon Kassa (Store Officer)</p>
-                      <p className="text-[10px] text-slate-400">Signature & Official University Stamp</p>
-                    </div>
+                    <p className="font-semibold text-slate-700">Inventory Counter</p>
+                    <div className="border-t border-slate-400 pt-1"><p>Name / Signature / Date</p></div>
                   </div>
                   <div className="space-y-6">
-                    <p className="font-semibold text-slate-700">Federal MoE External Quality Auditor:</p>
-                    <div className="border-t border-slate-400 pt-1">
-                      <p className="font-bold">Dr. Tolossa Seme (MoE Auditor)</p>
-                      <p className="text-[10px] text-slate-400">External Audit Certification</p>
-                    </div>
+                    <p className="font-semibold text-slate-700">Independent Reconciler</p>
+                    <div className="border-t border-slate-400 pt-1"><p>Name / Signature / Date</p></div>
+                  </div>
+                  <div className="space-y-6">
+                    <p className="font-semibold text-slate-700">University Custodian</p>
+                    <div className="border-t border-slate-400 pt-1"><p>Name / Signature / Date</p></div>
                   </div>
                 </div>
               </div>
@@ -540,6 +630,26 @@ export function PhysicalAuditTab({
           </div>
         )}
       </AnimatePresence>
+      <style>{`
+        @media print {
+          @page { size: A4 portrait; margin: 12mm; }
+          body * { visibility: hidden !important; }
+          .audit-print-overlay, .audit-print-overlay * { visibility: visible !important; }
+          .audit-print-overlay {
+            position: fixed !important; inset: 0 !important; display: block !important;
+            padding: 0 !important; background: #fff !important; overflow: visible !important;
+          }
+          .audit-print-report {
+            position: static !important; width: 100% !important; max-width: none !important;
+            border: 0 !important; border-radius: 0 !important; box-shadow: none !important;
+            overflow: visible !important;
+          }
+          .audit-print-content { max-height: none !important; overflow: visible !important; padding: 0 !important; }
+          .audit-print-overlay .print\\:hidden { display: none !important; }
+          .audit-print-report table { width: 100% !important; border-collapse: collapse !important; }
+          .audit-print-report tr { break-inside: avoid; }
+        }
+      `}</style>
     </div>
   );
 }

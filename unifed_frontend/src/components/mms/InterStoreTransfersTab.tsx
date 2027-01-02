@@ -1,8 +1,8 @@
-import { useState, FormEvent } from "react";
+import { useState, useEffect, FormEvent } from "react";
 import {
   InterStoreTransferRecord,
   MaterialInventoryItem,
-  User
+  WarehouseRegistry
 } from "../../types";
 import { CampusDatabase } from "../../services/api"; // 👈 UPDATED THIS LINE
 import { EthiopianFlag, UniversitySeal } from "../UniversityHeader";
@@ -11,7 +11,6 @@ import {
   Plus,
   Search,
   CheckCircle2,
-  Clock,
   Printer,
   X,
   Warehouse,
@@ -23,24 +22,16 @@ import {
 import { motion, AnimatePresence } from "motion/react";
 
 interface InterStoreTransfersTabProps {
-  user: User;
   inventory: MaterialInventoryItem[];
   transfers: InterStoreTransferRecord[];
+  warehouses: WarehouseRegistry[];
   onRefresh: () => void;
 }
 
-const WAREHOUSE_OPTIONS = [
-  "Central Warehouse (Main Campus)",
-  "Science & Engineering Lab Store",
-  "Health Sciences & Clinic Store",
-  "Dormitory & Facilities Depot",
-  "Masha Satellite Campus Store"
-];
-
 export function InterStoreTransfersTab({
-  user,
   inventory,
   transfers,
+  warehouses,
   onRefresh
 }: InterStoreTransfersTabProps) {
   const [searchQuery, setSearchQuery] = useState("");
@@ -50,12 +41,18 @@ export function InterStoreTransfersTab({
   const [submitting, setSubmitting] = useState(false);
 
   // Form State
-  const [sourceWarehouse, setSourceWarehouse] = useState(WAREHOUSE_OPTIONS[0]);
-  const [destinationWarehouse, setDestinationWarehouse] = useState(WAREHOUSE_OPTIONS[1]);
+  const [sourceWarehouse, setSourceWarehouse] = useState("");
+  const [destinationWarehouse, setDestinationWarehouse] = useState("");
   const [selectedItemId, setSelectedItemId] = useState("");
   const [transferQty, setTransferQty] = useState<number>(1);
   const [transferReason, setTransferReason] = useState("");
   const [gatePassRef, setGatePassRef] = useState("");
+
+  useEffect(() => {
+    const activeNames = warehouses.filter((w) => w.isActive).map((w) => w.name);
+    if (!activeNames.includes(sourceWarehouse)) setSourceWarehouse(activeNames[0] || "");
+    if (!activeNames.includes(destinationWarehouse)) setDestinationWarehouse(activeNames[1] || "");
+  }, [warehouses, sourceWarehouse, destinationWarehouse]);
 
   const filteredTransfers = transfers.filter((t) => {
     const matchesQuery =
@@ -85,15 +82,9 @@ export function InterStoreTransfersTab({
       alert("Please select an item to transfer.");
       return;
     }
-    if (transferQty > itemObj.quantityInStock) {
-      alert(`Cannot transfer ${transferQty} ${itemObj.unit}. Available in stock is ${itemObj.quantityInStock}.`);
-      return;
-    }
-
     const payload: any = {
       sourceWarehouse,
       destinationWarehouse,
-      initiatedBy: `${user.fullName} (${user.role === "MATERIAL_MANAGER" ? "Store Officer" : "Department Rep"})`,
       reason: transferReason.trim() || "Institutional inter-store operational transfer",
       items: [
         {
@@ -104,7 +95,6 @@ export function InterStoreTransfersTab({
           unit: itemObj.unit
         }
       ],
-      status: "IN_TRANSIT",
       remarks: `Dispatched from ${sourceWarehouse} to ${destinationWarehouse}.`
     };
     if (gatePassRef.trim()) payload.gatePassRef = gatePassRef.trim();
@@ -123,8 +113,8 @@ export function InterStoreTransfersTab({
       setGatePassRef("");
 
       alert(
-        `Model 21 Inter-Store Transfer Voucher ${saved?.transferNumber ?? ""} issued! ` +
-        `Transfer Out / Transfer In entries were recorded in the Bin Card.`
+        `Model 21 Transfer ${saved?.transferNumber ?? ""} initiated. ` +
+        "An independent destination storekeeper must confirm receipt before the paired ledger entries post."
       );
     } catch (error: any) {
       console.error("[Transfer] failed:", error);
@@ -138,17 +128,12 @@ export function InterStoreTransfersTab({
     }
   };
 
-  // ✅ FIXED: awaited, so a backend failure is no longer reported as success
   const handleConfirmReceived = async (transferId: string) => {
-    const receiverName = prompt("Enter the name of the storekeeper receiving this transfer:", user.fullName);
-    if (!receiverName) return;
-
     try {
-      await CampusDatabase.updateInterStoreTransferStatus(transferId, "COMPLETED", receiverName);
+      await CampusDatabase.receiveInterStoreTransfer(transferId);
       onRefresh();
-      alert("Transfer confirmed as COMPLETED and received into destination warehouse ledger.");
+      alert("Destination receipt confirmed; source debit and destination credit were posted together.");
     } catch (error: any) {
-      console.error("[Transfer confirm] failed:", error);
       alert(
         `Failed to confirm receipt: ${
           error?.response?.data ? JSON.stringify(error.response.data) : error?.message || "Unknown error"
@@ -171,14 +156,15 @@ export function InterStoreTransfersTab({
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Reallocate materials between Central Warehouse, Science Labs, Health Clinic, and Masha Sub-Campus.
+            Carry balances between active registered university warehouses with source-stock validation.
           </p>
         </div>
         <div className="flex items-center space-x-2">
           <button
             type="button"
+            disabled={warehouses.filter((warehouse) => warehouse.isActive).length < 2}
             onClick={() => setShowNewModal(true)}
-            className="flex items-center space-x-2 px-4 py-2 bg-primary hover:bg-primary-dark text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
+            className="flex items-center space-x-2 px-4 py-2 bg-primary hover:bg-primary-dark disabled:opacity-50 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>New Transfer (Model 21)</span>
@@ -310,7 +296,7 @@ export function InterStoreTransfersTab({
                             type="button"
                             onClick={() => handleConfirmReceived(rec.id)}
                             className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition flex items-center space-x-1"
-                            title="Confirm Receipt into Destination Store"
+                            title="Confirm receipt at the destination store"
                           >
                             <Check className="w-3 h-3" />
                             <span>Confirm Receipt</span>
@@ -358,24 +344,26 @@ export function InterStoreTransfersTab({
                   <div className="space-y-1">
                     <label className="font-bold text-slate-800 dark:text-slate-200">Source Store (መነሻ) *</label>
                     <select
+                      required
                       value={sourceWarehouse}
                       onChange={(e) => setSourceWarehouse(e.target.value)}
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                     >
-                      {WAREHOUSE_OPTIONS.map((w) => (
-                        <option key={w} value={w}>{w}</option>
+                      {warehouses.filter((w) => w.isActive).map((w) => (
+                        <option key={w.id} value={w.name}>{w.name}</option>
                       ))}
                     </select>
                   </div>
                   <div className="space-y-1">
                     <label className="font-bold text-slate-800 dark:text-slate-200">Destination Store (መድረሻ) *</label>
                     <select
+                      required
                       value={destinationWarehouse}
                       onChange={(e) => setDestinationWarehouse(e.target.value)}
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                     >
-                      {WAREHOUSE_OPTIONS.map((w) => (
-                        <option key={w} value={w}>{w}</option>
+                      {warehouses.filter((w) => w.isActive).map((w) => (
+                        <option key={w.id} value={w.name}>{w.name}</option>
                       ))}
                     </select>
                   </div>

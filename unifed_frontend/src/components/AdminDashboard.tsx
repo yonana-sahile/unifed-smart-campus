@@ -1,5 +1,5 @@
-import { useState, useEffect, useMemo } from "react";
-import type { User, AuditLog } from "../types";
+import { useState, useEffect, useMemo, type FormEvent } from "react";
+import type { User, AuditLog, MMSDepartment, MMSItemCategory } from "../types";
 import { CampusDatabase } from "../services/api";
 import { UniversityTopBar, AcademicFooter } from "./UniversityHeader";
 import { SmartClearancePortal } from "./SmartClearancePortal";
@@ -50,6 +50,17 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
 
   // 👈 ADDED INVENTORY STATE
   const [inventoryItems, setInventoryItems] = useState<any[]>([]);
+  const [mmsDepartments, setMmsDepartments] = useState<MMSDepartment[]>([]);
+  const [mmsCategories, setMmsCategories] = useState<MMSItemCategory[]>([]);
+  const [newDepartment, setNewDepartment] = useState({ code: "", name: "", dashboardTitle: "", isShared: false, categories: [] as number[] });
+  const [newCategory, setNewCategory] = useState({
+    code: "", name: "", requiresChemicalControls: false, requiresAssetControls: false,
+    requiresExpiryTracking: false, requiresBatchTracking: false,
+    requiresStorageCondition: false, requiresSpecification: false,
+  });
+  const [unitCategoryEditorId, setUnitCategoryEditorId] = useState("");
+  const [unitCategoryEditorValues, setUnitCategoryEditorValues] = useState<number[]>([]);
+  const [mmsAssignment, setMmsAssignment] = useState({ userId: "", role: "STOREKEEPER", unitId: "", categoryIds: [] as number[] });
 
   // New user form
   const [newUserFullName, setNewUserFullName] = useState("");
@@ -68,21 +79,98 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
   const loadData = async () => {
     setLoading(true);
     try {
-      const [usersData, logsData, invData] = await Promise.all([
+      const [usersData, logsData, invData, departmentData, categoryData] = await Promise.all([
         CampusDatabase.getUsers().catch(() => []),
         CampusDatabase.getAuditLogs().catch(() => []),
         Promise.resolve(CampusDatabase.getInventoryItems()), // 👈 ADDED INVENTORY FETCH
+        CampusDatabase.getMMSDepartments().catch(() => []),
+        CampusDatabase.getMMSItemCategories().catch(() => []),
       ]);
 
       setUsers(Array.isArray(usersData) ? usersData : []);
       setAuditLogs(Array.isArray(logsData) ? logsData : []);
       setInventoryItems(invData || []); // 👈 SET INVENTORY
+      setMmsDepartments(Array.isArray(departmentData) ? departmentData : []);
+      setMmsCategories(Array.isArray(categoryData) ? categoryData : []);
     } catch (error) {
       console.error("Failed to load admin data:", error);
     } finally {
       setLoading(false);
     }
   };
+
+  const createMMSDepartment = async (event: FormEvent) => {
+    event.preventDefault();
+    try {
+      await CampusDatabase.addMMSDepartment({ ...newDepartment, code: newDepartment.code.trim().toUpperCase(), isActive: true });
+      setNewDepartment({ code: "", name: "", dashboardTitle: "", isShared: false, categories: [] });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to register department.");
+    }
+  };
+
+  const createMMSCategory = async (event: FormEvent) => {
+    event.preventDefault();
+    try {
+      await CampusDatabase.addMMSItemCategory({ ...newCategory, code: newCategory.code.trim().toUpperCase(), isActive: true });
+      setNewCategory({
+        code: "", name: "", requiresChemicalControls: false, requiresAssetControls: false,
+        requiresExpiryTracking: false, requiresBatchTracking: false,
+        requiresStorageCondition: false, requiresSpecification: false,
+      });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to register item category.");
+    }
+  };
+
+  const toggleMMSDepartment = async (department: MMSDepartment) => {
+    try {
+      await CampusDatabase.updateMMSDepartment(department.id, { isActive: !department.isActive });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to update department status.");
+    }
+  };
+
+  const toggleMMSCategory = async (category: MMSItemCategory) => {
+    try {
+      await CampusDatabase.updateMMSItemCategory(category.id, { isActive: !category.isActive });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to update category status.");
+    }
+  };
+
+  const saveUnitCategories = async () => {
+    if (!unitCategoryEditorId) return;
+    try {
+      await CampusDatabase.updateMMSDepartment(Number(unitCategoryEditorId), { categories: unitCategoryEditorValues });
+      await loadData();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to update operational unit categories.");
+    }
+  };
+
+  const assignMMSUser = async (event: FormEvent) => {
+    event.preventDefault();
+    const assignedUser = users.find((entry) => entry.id === mmsAssignment.userId);
+    if (!assignedUser || !mmsAssignment.unitId) return;
+    try {
+      await CampusDatabase.patchUser(assignedUser.id, {
+        role: mmsAssignment.role,
+        mmsUnit: Number(mmsAssignment.unitId),
+        mmsAllowedCategories: mmsAssignment.categoryIds,
+      });
+      await loadData();
+      alert(`Assigned ${assignedUser.fullName} to the selected MMS operational unit.`);
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to assign MMS user.");
+    }
+  };
+
+  const selectedUnit = mmsDepartments.find((department) => department.id === Number(mmsAssignment.unitId));
 
   const handleAddUser = async () => {
     if (!newUserFullName || !newUserEmail) {
@@ -876,6 +964,93 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
                     </div>
                   </div>
 
+                  <div className="grid gap-4 lg:grid-cols-2">
+                    <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
+                      <h4 className="mb-3 text-xs font-bold uppercase tracking-wide text-slate-800">Department & Lab Registry</h4>
+                      <form onSubmit={createMMSDepartment} className="mb-3 flex flex-wrap gap-2">
+                        <input required placeholder="Code (e.g. PHYSICS)" value={newDepartment.code} onChange={(event) => setNewDepartment({ ...newDepartment, code: event.target.value })} className="min-w-28 flex-1 rounded-lg border px-2 py-2 text-xs" />
+                        <input required placeholder="Department or lab name" value={newDepartment.name} onChange={(event) => setNewDepartment({ ...newDepartment, name: event.target.value })} className="min-w-36 flex-1 rounded-lg border px-2 py-2 text-xs" />
+                        <input placeholder="Dashboard title (optional)" value={newDepartment.dashboardTitle} onChange={(event) => setNewDepartment({ ...newDepartment, dashboardTitle: event.target.value })} className="min-w-44 flex-1 rounded-lg border px-2 py-2 text-xs" />
+                        <button className="rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white">Add</button>
+                        <label className="flex items-center gap-1 text-[11px]"><input type="checkbox" checked={newDepartment.isShared} onChange={(event) => setNewDepartment({ ...newDepartment, isShared: event.target.checked })} />Shared store</label>
+                        <label className="w-full space-y-1 text-[11px]">
+                          <span>Categories available to this operational unit</span>
+                          <select multiple value={newDepartment.categories.map(String)} onChange={(event) => setNewDepartment({
+                            ...newDepartment,
+                            categories: Array.from(event.target.selectedOptions, (option) => Number(option.value)),
+                          })} className="min-h-20 w-full rounded-lg border px-2 py-2">
+                            {mmsCategories.filter((category) => category.isActive).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+                          </select>
+                        </label>
+                      </form>
+                      <div className="mb-2 flex gap-2">
+                        <select value={unitCategoryEditorId} onChange={(event) => {
+                          const department = mmsDepartments.find((entry) => entry.id === Number(event.target.value));
+                          setUnitCategoryEditorId(event.target.value);
+                          setUnitCategoryEditorValues(department?.categories || []);
+                        }} className="min-w-0 flex-1 rounded-lg border px-2 py-2 text-xs">
+                          <option value="">Edit unit categories</option>
+                          {mmsDepartments.map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}
+                        </select>
+                        <button type="button" disabled={!unitCategoryEditorId} onClick={() => void saveUnitCategories()} className="rounded-lg border px-3 py-2 text-xs font-bold disabled:opacity-50">Save categories</button>
+                      </div>
+                      {unitCategoryEditorId && <select multiple value={unitCategoryEditorValues.map(String)} onChange={(event) => setUnitCategoryEditorValues(Array.from(event.target.selectedOptions, (option) => Number(option.value)))} className="mb-2 min-h-20 w-full rounded-lg border px-2 py-2 text-xs">
+                        {mmsCategories.filter((category) => category.isActive).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+                      </select>}
+                      <div className="max-h-36 space-y-1 overflow-y-auto">
+                        {mmsDepartments.map((department) => <div key={department.id} className="flex justify-between gap-2 text-xs"><span>{department.name} {department.dashboardTitle && <span className="text-slate-500">— {department.dashboardTitle}</span>} <span className="text-slate-400">({department.code})</span></span><button type="button" onClick={() => void toggleMMSDepartment(department)} className="font-bold text-amber-700">{department.isActive ? "Deactivate" : "Activate"}</button></div>)}
+                      </div>
+                    </section>
+                    <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
+                      <h4 className="mb-3 text-xs font-bold uppercase tracking-wide text-slate-800">Item Category Registry</h4>
+                      <form onSubmit={createMMSCategory} className="mb-3 flex flex-wrap gap-2">
+                        <input required placeholder="Category code" value={newCategory.code} onChange={(event) => setNewCategory({ ...newCategory, code: event.target.value })} className="min-w-28 flex-1 rounded-lg border px-2 py-2 text-xs" />
+                        <input required placeholder="Category name" value={newCategory.name} onChange={(event) => setNewCategory({ ...newCategory, name: event.target.value })} className="min-w-36 flex-1 rounded-lg border px-2 py-2 text-xs" />
+                        <button className="rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white">Add</button>
+                        <label className="flex items-center gap-1 text-[11px]"><input type="checkbox" checked={newCategory.requiresChemicalControls} onChange={(event) => setNewCategory({ ...newCategory, requiresChemicalControls: event.target.checked })} />Chemical / clinical fields</label>
+                        <label className="flex items-center gap-1 text-[11px]"><input type="checkbox" checked={newCategory.requiresAssetControls} onChange={(event) => setNewCategory({ ...newCategory, requiresAssetControls: event.target.checked })} />Equipment fields</label>
+                        <label className="flex items-center gap-1 text-[11px]"><input type="checkbox" checked={newCategory.requiresExpiryTracking} onChange={(event) => setNewCategory({ ...newCategory, requiresExpiryTracking: event.target.checked })} />Expiry tracking</label>
+                        <label className="flex items-center gap-1 text-[11px]"><input type="checkbox" checked={newCategory.requiresBatchTracking} onChange={(event) => setNewCategory({ ...newCategory, requiresBatchTracking: event.target.checked })} />Batch / lot tracking</label>
+                        <label className="flex items-center gap-1 text-[11px]"><input type="checkbox" checked={newCategory.requiresStorageCondition} onChange={(event) => setNewCategory({ ...newCategory, requiresStorageCondition: event.target.checked })} />Storage condition</label>
+                        <label className="flex items-center gap-1 text-[11px]"><input type="checkbox" checked={newCategory.requiresSpecification} onChange={(event) => setNewCategory({ ...newCategory, requiresSpecification: event.target.checked })} />Specification / size</label>
+                      </form>
+                      <div className="max-h-36 space-y-1 overflow-y-auto">
+                        {mmsCategories.map((category) => <div key={category.id} className="flex justify-between gap-2 text-xs"><span>{category.name} <span className="text-slate-400">({category.code})</span></span><button type="button" onClick={() => void toggleMMSCategory(category)} className="font-bold text-amber-700">{category.isActive ? "Deactivate" : "Activate"}</button></div>)}
+                      </div>
+                    </section>
+                  </div>
+                  <section className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
+                    <h4 className="mb-3 text-xs font-bold uppercase tracking-wide text-slate-800">MMS User Unit Assignment</h4>
+                    <form onSubmit={assignMMSUser} className="grid gap-3 md:grid-cols-2">
+                      <label className="space-y-1 text-xs"><span className="font-semibold">Existing user</span>
+                        <select required value={mmsAssignment.userId} onChange={(event) => setMmsAssignment({ ...mmsAssignment, userId: event.target.value })} className="w-full rounded-lg border px-2 py-2">
+                          <option value="">Select user</option>
+                          {users.map((entry) => <option key={entry.id} value={entry.id}>{entry.fullName} ({entry.username}) — {entry.role}</option>)}
+                        </select>
+                      </label>
+                      <label className="space-y-1 text-xs"><span className="font-semibold">MMS platform role</span>
+                        <select value={mmsAssignment.role} onChange={(event) => setMmsAssignment({ ...mmsAssignment, role: event.target.value })} className="w-full rounded-lg border px-2 py-2">
+                          {["STOREKEEPER", "PROCUREMENT_FINANCE", "SAFETY_OFFICER", "SECURITY_GUARD"].map((roleName) => <option key={roleName} value={roleName}>{roleName.replace(/_/g, " ")}</option>)}
+                        </select>
+                      </label>
+                      <label className="space-y-1 text-xs"><span className="font-semibold">Operational unit</span>
+                        <select required value={mmsAssignment.unitId} onChange={(event) => setMmsAssignment({ ...mmsAssignment, unitId: event.target.value, categoryIds: [] })} className="w-full rounded-lg border px-2 py-2">
+                          <option value="">Select active unit</option>
+                          {mmsDepartments.filter((department) => department.isActive).map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}
+                        </select>
+                      </label>
+                      <label className="space-y-1 text-xs"><span className="font-semibold">Optional narrower category scope</span>
+                        <select multiple value={mmsAssignment.categoryIds.map(String)} onChange={(event) => setMmsAssignment({
+                          ...mmsAssignment,
+                          categoryIds: Array.from(event.target.selectedOptions, (option) => Number(option.value)),
+                        })} className="min-h-20 w-full rounded-lg border px-2 py-2" disabled={!selectedUnit}>
+                          {mmsCategories.filter((category) => category.isActive && selectedUnit?.categories.includes(category.id)).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+                        </select>
+                      </label>
+                      <button className="rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white md:col-span-2">Save MMS assignment</button>
+                    </form>
+                  </section>
+
                   {/* High-level KPIs */}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div className="p-5 bg-white border border-slate-200 rounded-2xl shadow-xs space-y-1">
@@ -891,7 +1066,7 @@ export function AdminDashboard({ user, onLogout }: { user: User; onLogout: () =>
                       <div className="text-2xl font-bold font-mono text-slate-900 tabular-nums">
                         {inventoryItems.length} <span className="text-xs font-normal text-slate-400">Items</span>
                       </div>
-                      <span className="text-[11px] text-slate-500">Central, ICT, Lab & Chemical Stores</span>
+                      <span className="text-[11px] text-slate-500">{mmsDepartments.filter((department) => department.isActive).length} active departments and labs</span>
                     </div>
 
                     <div className="p-5 bg-white border border-slate-200 rounded-2xl shadow-xs space-y-1">

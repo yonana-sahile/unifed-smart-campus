@@ -2,7 +2,9 @@ import { useState, FormEvent } from "react";
 import {
   HazardousMaterialRecord,
   MaterialInventoryItem,
-  User
+  User,
+  MMSDepartment,
+  MMSItemCategory
 } from "../../types";
 import { CampusDatabase } from "../../services/api"; // 👈 UPDATED THIS LINE
 import { EthiopianFlag, UniversitySeal } from "../UniversityHeader";
@@ -30,6 +32,8 @@ import { motion, AnimatePresence } from "motion/react";
 interface ChemicalSafetyTabProps {
   user: User;
   inventory: MaterialInventoryItem[];
+  departments: MMSDepartment[];
+  categories: MMSItemCategory[];
   hazardousMaterials: HazardousMaterialRecord[];
   onRefresh: () => void;
 }
@@ -68,6 +72,8 @@ const UN_CLASS_CONFIG: Record<
 export function ChemicalSafetyTab({
   user,
   inventory,
+  departments,
+  categories,
   hazardousMaterials,
   onRefresh
 }: ChemicalSafetyTabProps) {
@@ -89,9 +95,11 @@ export function ChemicalSafetyTab({
   const [emergencyNeutralizer, setEmergencyNeutralizer] = useState("Dry chemical powder or sand buffer.");
   const [ppeRequired, setPpeRequired] = useState("Chemical Splash Goggles, Nitrile Gloves, Fume Hood");
   const [expirationDate, setExpirationDate] = useState("2027-12-31");
+  const [department, setDepartment] = useState("");
+  const [linkedInventoryItemId, setLinkedInventoryItemId] = useState("");
 
-  const chemicalInventoryItems = inventory.filter(
-    (i) => i.category === "CHEMICALS_REAGENTS" || i.category === "LAB_APPARATUS"
+  const chemicalInventoryItems = inventory.filter((item) =>
+    categories.some((category) => category.code === item.category && category.requiresChemicalControls)
   );
 
   const filteredRecords = hazardousMaterials.filter((m) => {
@@ -104,13 +112,16 @@ export function ChemicalSafetyTab({
     return matchesQuery && matchesStatus;
   });
 
-  const handleCreateHazmat = (e: FormEvent) => {
+  const handleCreateHazmat = async (e: FormEvent) => {
     e.preventDefault();
     if (!chemicalName.trim() || !casNumber.trim()) return;
+    const linkedItem = chemicalInventoryItems.find((item) => String(item.id) === linkedInventoryItemId);
 
     const newRecord: HazardousMaterialRecord = {
       id: `HAZ-${Date.now()}`,
-      itemCode: `MMS-CHM-${String(hazardousMaterials.length + 1).padStart(3, "0")}`,
+      itemId: linkedItem ? String(linkedItem.id) : undefined,
+      department,
+      itemCode: linkedItem?.itemCode || `MMS-CHM-${String(hazardousMaterials.length + 1).padStart(3, "0")}`,
       chemicalName: chemicalName.trim(),
       amharicName: amharicName.trim() || chemicalName.trim(),
       casNumber: casNumber.trim(),
@@ -127,9 +138,13 @@ export function ChemicalSafetyTab({
       inspectionStatus: volume > maxThreshold ? "CRITICAL_ACTION_REQUIRED" : "SAFE"
     };
 
-    CampusDatabase.addHazardousMaterial(newRecord);
-    setShowNewModal(false);
-    onRefresh();
+    try {
+      await CampusDatabase.addHazardousMaterial(newRecord);
+      setShowNewModal(false);
+      onRefresh();
+    } catch (error: any) {
+      alert(error?.response?.data ? JSON.stringify(error.response.data) : "Failed to register hazardous material.");
+    }
   };
 
   return (
@@ -375,6 +390,20 @@ export function ChemicalSafetyTab({
               </div>
 
               <form onSubmit={handleCreateHazmat} className="p-6 space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Department / Laboratory</label>
+                  <select required value={department} onChange={(event) => { setDepartment(event.target.value); setLinkedInventoryItemId(""); }} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white">
+                    <option value="">Select registered department / lab</option>
+                    {departments.filter((entry) => entry.isActive).map((entry) => <option key={entry.id} value={entry.code}>{entry.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">Linked university catalog item (optional)</label>
+                  <select value={linkedInventoryItemId} onChange={(event) => setLinkedInventoryItemId(event.target.value)} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white">
+                    <option value="">No catalog link</option>
+                    {chemicalInventoryItems.filter((item) => item.department === department || departments.some((entry) => entry.code === item.department && entry.isShared)).map((item) => <option key={item.id} value={String(item.id)}>{item.itemCode} · {item.name}</option>)}
+                  </select>
+                </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">

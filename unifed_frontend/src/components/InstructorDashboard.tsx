@@ -1,7 +1,9 @@
 import { useState, useEffect, ChangeEvent, FormEvent } from "react";
 import {
   User, Course, CourseMaterial, Announcement, Assignment, Submission, Exam, ExamAttempt, Grade, Question,
-  MaterialInventoryItem, MaterialRequisition
+  MaterialInventoryItem, MaterialRequisition,
+  MMSDepartment,
+  MMSItemCategory
 } from "../types";
 import { CampusDatabase } from "../services/api";
 import { UniversityTopBar, AcademicFooter, UniversitySeal } from "./UniversityHeader";
@@ -157,6 +159,8 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
 
   // ✅ Store Requisitions State
   const [storeCatalog, setStoreCatalog] = useState<MaterialInventoryItem[]>([]);
+  const [storeDepartments, setStoreDepartments] = useState<MMSDepartment[]>([]);
+  const [storeCategories, setStoreCategories] = useState<MMSItemCategory[]>([]);
   const [myStoreRequisitions, setMyStoreRequisitions] = useState<MaterialRequisition[]>([]);
   const [showNewRequisitionModal, setShowNewRequisitionModal] = useState(false);
   const [activeRequisitionVoucher, setActiveRequisitionVoucher] = useState<MaterialRequisition | null>(null);
@@ -165,6 +169,8 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   const [reqPurpose, setReqPurpose] = useState("Course Lab Practical Sessions & Hardware Prototyping");
   const [reqUrgency, setReqUrgency] = useState<"ROUTINE" | "URGENT" | "CRITICAL">("ROUTINE");
   const [reqSelectedItemId, setReqSelectedItemId] = useState("");
+  const [reqDepartment, setReqDepartment] = useState(user.department || "");
+  const [reqCategory, setReqCategory] = useState("ALL");
   const [reqItemQty, setReqItemQty] = useState<number>(5);
   const [reqRemarks, setReqRemarks] = useState("");
   const [reqSubmitting, setReqSubmitting] = useState(false);
@@ -186,30 +192,46 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
   // ✅ FIX: safely filter this instructor's / department's requisitions
   const filterMyRequisitions = (list: any): MaterialRequisition[] => {
     const arr: any[] = Array.isArray(list) ? list : [];
-    const dept = (user.department || "software").toLowerCase();
+    const dept = (user.department || "").trim().toLowerCase();
     return arr.filter(
       (r: any) =>
         String(r?.requesterId ?? "") === String(user.id) ||
-        String(r?.department ?? "").toLowerCase().includes(dept)
+        (Boolean(dept) && String(r?.department ?? "").toLowerCase() === dept)
     );
   };
 
   // ✅ FIX: getInventoryItems() returns a Promise — always await it
   const refreshStoreData = async () => {
     try {
-      const [reqData, catalogData] = await Promise.all([
+      const [reqData, catalogData, departmentData, categoryData] = await Promise.all([
         Promise.resolve(CampusDatabase.getMaterialRequisitions()).catch(() => []),
         Promise.resolve(CampusDatabase.getInventoryItems()).catch(() => []),
+        Promise.resolve(CampusDatabase.getMMSDepartments()).catch(() => []),
+        Promise.resolve(CampusDatabase.getMMSItemCategories()).catch(() => []),
       ]);
       setMyStoreRequisitions(filterMyRequisitions(reqData));
       setStoreCatalog(Array.isArray(catalogData) ? (catalogData as MaterialInventoryItem[]) : []);
+      const activeDepartments = (Array.isArray(departmentData) ? departmentData : []).filter((entry: MMSDepartment) => entry.isActive);
+      setStoreDepartments(activeDepartments);
+      setStoreCategories((Array.isArray(categoryData) ? categoryData : []).filter((entry: MMSItemCategory) => entry.isActive));
+      const matchingDepartment = activeDepartments.find((entry: MMSDepartment) =>
+        [entry.code, entry.name].some((value) => value.trim().toLowerCase() === (user.department || "").trim().toLowerCase())
+      );
+      if (matchingDepartment) setReqDepartment(matchingDepartment.code);
     } catch (err) {
       console.error("❌ [refreshStoreData] failed:", err);
     }
   };
 
+  const availableStoreCatalog = storeCatalog.filter((item) =>
+    (item.department === reqDepartment || storeDepartments.some((department) => department.code === item.department && department.isShared))
+      && storeCategories.some((category) => category.code === item.category)
+      && (reqCategory === "ALL" || item.category === reqCategory)
+  );
+
   useEffect(() => {
     loadData();
+    void refreshStoreData();
 
     const handleMaterialsChange = async () => {
       const data = await CampusDatabase.getMaterials();
@@ -1130,7 +1152,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
     }
 
     // select values are strings, backend ids may be numbers → compare as strings
-    const itemObj = storeCatalog.find((i) => String(i.id) === String(reqSelectedItemId));
+    const itemObj = availableStoreCatalog.find((i) => String(i.id) === String(reqSelectedItemId));
     if (!itemObj) {
       alert("Selected item was not found in the store catalog. Please reselect the item.");
       return;
@@ -1141,7 +1163,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
       requesterId: String(user.id),
       requesterName: user.fullName,
       requesterRole: user.role,
-      department: user.department || "Software Engineering",
+      department: reqDepartment,
       urgency: reqUrgency,
       purpose: reqPurpose.trim() || `Course Materials for ${getActiveCourse()?.courseCode || "Department"}`,
       items: [
@@ -1219,7 +1241,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
         user={user}
         onLogout={onLogout}
         portalTitle="Faculty Academic Management Console"
-        portalSubtitle="Department of Software Engineering • Academic Staff Directorate"
+        portalSubtitle={`${user.department || "Academic Department"} • Academic Staff Directorate`}
         badgeText={user.department ? `${user.department} FACULTY` : "FACULTY"}
         badgeType="faculty"
         onToggleMobileNav={() => setIsMobileNavOpen((prev) => !prev)}
@@ -1807,7 +1829,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                     <div className="text-xl font-bold font-mono text-slate-900 tabular-nums">
                       {myStoreRequisitions.length}
                     </div>
-                    <span className="text-[10px] text-slate-400">Software Engineering</span>
+                    <span className="text-[10px] text-slate-400">{user.department || "Department not registered"}</span>
                   </div>
 
                   <div className="p-4 bg-white border border-slate-200 rounded-2xl shadow-xs space-y-1">
@@ -1909,7 +1931,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                     <span>Available Store Catalog Items (የሚገኙ እቃዎች)</span>
                   </h4>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {storeCatalog.map((item) => (
+                    {availableStoreCatalog.map((item) => (
                       <div
                         key={item.id}
                         className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1.5 flex flex-col justify-between"
@@ -3304,6 +3326,25 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
 
               <form onSubmit={handleSubmitStoreRequisition} className="p-6 space-y-4 text-xs max-h-[80vh] overflow-y-auto">
                 <div className="space-y-1">
+                  <label className="font-bold text-slate-800">Department / Laboratory *</label>
+                  <select required value={reqDepartment} onChange={(event) => { setReqDepartment(event.target.value); setReqSelectedItemId(""); }} className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900">
+                    <option value="">Select your registered department / lab</option>
+                    {storeDepartments.filter((department) =>
+                      [department.code, department.name].some((value) => value.trim().toLowerCase() === (user.department || "").trim().toLowerCase())
+                    ).map((department) => <option key={department.id} value={department.code}>{department.name}</option>)}
+                  </select>
+                  {!storeDepartments.some((department) =>
+                    [department.code, department.name].some((value) => value.trim().toLowerCase() === (user.department || "").trim().toLowerCase())
+                  ) && <p className="text-[11px] text-amber-700">Your staff department must be registered and active before submitting a requisition.</p>}
+                </div>
+                <div className="space-y-1">
+                  <label className="font-bold text-slate-800">Item Category</label>
+                  <select value={reqCategory} onChange={(event) => { setReqCategory(event.target.value); setReqSelectedItemId(""); }} className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900">
+                    <option value="ALL">All registered categories</option>
+                    {storeCategories.map((category) => <option key={category.id} value={category.code}>{category.name}</option>)}
+                  </select>
+                </div>
+                <div className="space-y-1">
                   <label className="font-bold text-slate-800">Select Item From University Store *</label>
                   <select
                     required
@@ -3312,7 +3353,7 @@ export default function InstructorDashboard({ user, onLogout }: InstructorDashbo
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 focus:outline-none"
                   >
                     <option value="">-- Choose item --</option>
-                    {storeCatalog.map((it) => (
+                    {availableStoreCatalog.map((it) => (
                       <option key={it.id} value={String(it.id)}>
                         {it.itemCode} - {it.name} (Stock: {it.quantityInStock} {it.unit})
                       </option>

@@ -1,9 +1,10 @@
-import { useState, FormEvent } from "react";
+import { useState, useEffect, FormEvent } from "react";
 import {
   PropertyReturnRecord,
   MaterialInventoryItem,
   User,
-  MaintenanceWorkOrder
+  MaintenanceWorkOrder,
+  WarehouseRegistry
 } from "../../types";
 import { CampusDatabase } from "../../services/api"; // 👈 UPDATED THIS LINE
 import { EthiopianFlag, UniversitySeal } from "../UniversityHeader";
@@ -28,21 +29,15 @@ interface PropertyReturnsTabProps {
   user: User;
   inventory: MaterialInventoryItem[];
   returns: PropertyReturnRecord[];
+  warehouses: WarehouseRegistry[];
   onRefresh: () => void | Promise<void>;
 }
-
-const WAREHOUSE_OPTIONS = [
-  "Central Warehouse (Main Campus)",
-  "Science & Engineering Lab Store",
-  "Health Sciences & Clinic Store",
-  "Dormitory & Facilities Depot",
-  "Masha Satellite Campus Store"
-];
 
 export function PropertyReturnsTab({
   user,
   inventory,
   returns,
+  warehouses,
   onRefresh
 }: PropertyReturnsTabProps) {
   const [searchQuery, setSearchQuery] = useState("");
@@ -56,7 +51,7 @@ export function PropertyReturnsTab({
   const [returnerName, setReturnerName] = useState("");
   const [returnerId, setReturnerId] = useState("");
   const [department, setDepartment] = useState("Software Engineering");
-  const [warehouseLocation, setWarehouseLocation] = useState(WAREHOUSE_OPTIONS[0]);
+  const [warehouseLocation, setWarehouseLocation] = useState("");
   const [reason, setReason] = useState<PropertyReturnRecord["reason"]>("SEMESTER_COMPLETION");
   const [selectedItemId, setSelectedItemId] = useState("");
   const [customItemName, setCustomItemName] = useState("");
@@ -64,6 +59,11 @@ export function PropertyReturnsTab({
   const [itemCondition, setItemCondition] = useState<"REUSABLE_GOOD" | "MINOR_REPAIR_NEEDED" | "SCRAP_UNUSABLE">("REUSABLE_GOOD");
   const [restockDecision, setRestockDecision] = useState<"RESTOCK_TO_STORE" | "SEND_TO_MAINTENANCE" | "SCRAP_DISPOSAL">("RESTOCK_TO_STORE");
   const [notes, setNotes] = useState("");
+
+  useEffect(() => {
+    const activeNames = warehouses.filter((warehouse) => warehouse.isActive).map((warehouse) => warehouse.name);
+    if (!activeNames.includes(warehouseLocation)) setWarehouseLocation(activeNames[0] || "");
+  }, [warehouses, warehouseLocation]);
 
   const filteredReturns = returns.filter((r) => {
     const matchesQuery =
@@ -420,12 +420,14 @@ export function PropertyReturnsTab({
                   <div className="space-y-1">
                     <label className="font-bold text-slate-800 dark:text-slate-200">Receiving Store *</label>
                     <select
+                      required
                       value={warehouseLocation}
                       onChange={(e) => setWarehouseLocation(e.target.value)}
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                     >
-                      {WAREHOUSE_OPTIONS.map((w) => (
-                        <option key={w} value={w}>{w}</option>
+                      <option value="">Select an active warehouse</option>
+                      {warehouses.filter((warehouse) => warehouse.isActive).map((warehouse) => (
+                        <option key={warehouse.id} value={warehouse.name}>{warehouse.name}</option>
                       ))}
                     </select>
                   </div>
